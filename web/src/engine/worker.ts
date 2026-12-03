@@ -267,6 +267,9 @@ class Slot {
   hidden = false;
   /** The order book heatmap's worker, drawing under this chart: told where the price pane stands after every frame. */
   heat: MessagePort | null = null;
+  /** Optional page sub-pane (e.g. L/S ratio) synced to the chart's visible `[from, to]` ms range. */
+  view: MessagePort | null = null;
+  private viewKey = '';
   /** The footprint as last handed in: a later one may keep the start of it (`keep`) and send the rest. */
   fp = new Float64Array();
   /** The ticker's perpetual on each exchange, whose liquidations the feed shows. */
@@ -617,6 +620,8 @@ class Slot {
     this.watchLiquidations([]);
     this.openInterest.stop();
     this.levels?.stop();
+    this.view?.close();
+    this.view = null;
     this.detach();
     this.engine.free();
   }
@@ -1296,6 +1301,35 @@ class Slot {
     this.pushLive();
   }
 
+  /** Sends visible `[from, to]` (ms) + plot width `axisX` to an attached view sub-pane when changed. */
+  emitView(force = false, axisX?: number): void {
+    if (!this.view) return;
+    const e = this.engine;
+    const to = e.edge_time();
+    const times = this.formulaBars?.time;
+    const live = this.liveBar?.time;
+    const len = times?.length ?? 0;
+    const n = len + (live !== undefined ? 1 : 0);
+    if (to === undefined || n < 2) {
+      if (force || this.viewKey !== '') {
+        this.viewKey = '';
+        this.view.postMessage(null);
+      }
+      return;
+    }
+    const at = (i: number) => (i < len ? times![i]! : live!);
+    const l0 = e.visible_from();
+    const i = Math.max(0, Math.min(n - 2, Math.floor(l0)));
+    const from = Math.round(at(i) + (l0 - i) * (at(i + 1) - at(i)));
+    if (!(to > from)) return;
+    const ax = axisX ?? (e.legend() as { axisX: number }).axisX;
+    const key = `${from}|${to}|${ax}`;
+    if (force || key !== this.viewKey) {
+      this.viewKey = key;
+      this.view.postMessage({ from, to, axisX: ax });
+    }
+  }
+
   frame(now: number): void {
     this.flushLive();
     this.narrow();
@@ -1308,6 +1342,7 @@ class Slot {
       }
       const e = this.engine;
       this.heat?.postMessage([e.visible_from(), e.right_room(), e.bar_time_at(0) ?? NaN, e.bar_time_at(1e9) ?? NaN, e.price_at(0), e.price_at(500), e.price_at(1000), legend.axisX, ...legend.panes.map((p: { top: number }) => p.top)]);
+      this.emitView(false, legend.axisX);
       this.flushEvents();
     }
     if (this.metaDirty) {
@@ -1588,6 +1623,11 @@ function handle(msg: ToWorker): void {
       slot.engine.set_theme_value('background', msg.bg);
       slot.markMeta();
       break;
+    case 'viewPort':
+      slot.view?.close();
+      slot.view = msg.port;
+      slot.emitView(true);
+      break;
     case 'visible':
       slot.show(msg.value);
       schedule();
@@ -1682,6 +1722,9 @@ function handle(msg: ToWorker): void {
       break;
     case 'flow':
       slot.engine.set_flow(Float64Array.from(msg.marks.flatMap((m) => [m.at, m.price, m.usd])));
+      break;
+    case 'whales':
+      slot.engine.set_whales(msg.flat);
       break;
     case 'replayPick':
       slot.replayPick(msg.x);

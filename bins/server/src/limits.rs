@@ -41,6 +41,8 @@ pub const WRITES: Rate = Rate { name: "writes", per_min: 120.0, burst: 60.0 };
 pub const NEW_OWNERS: Rate = Rate { name: "new-owners", per_min: 0.5, burst: 20.0 };
 /// Open interest a chart polls, which may start a coin recording.
 pub const OPEN_INTEREST: Rate = Rate { name: "open-interest", per_min: 120.0, burst: 60.0 };
+/// Multi-venue long/short ratio fetches, which fan out to upstream exchanges on cache miss.
+pub const LONG_SHORT: Rate = Rate { name: "long-short", per_min: 60.0, burst: 20.0 };
 /// Relayed exchange REST calls from one address.
 pub const RELAY_REST: Rate = Rate { name: "relay-rest", per_min: 240.0, burst: 120.0 };
 /// Relayed calls to one exchange host from everyone: well inside the lightest
@@ -165,6 +167,8 @@ pub async fn middleware(State(state): State<AppState>, req: Request, next: Next)
             Some(RELAY_OPENS)
         } else if path.starts_with("/open-interest") {
             Some(OPEN_INTEREST)
+        } else if path.starts_with("/long-short") {
+            Some(LONG_SHORT)
         } else if matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH | Method::DELETE) {
             Some(WRITES)
         } else {
@@ -219,5 +223,14 @@ mod tests {
         // Behind Cloudflare, nginx's address is Cloudflare's; the visitor's is in its header.
         h.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.4"));
         assert_eq!(client(&h).as_deref(), Some("198.51.100.4"));
+    }
+
+    #[test]
+    fn long_short_rate_caps_burst_and_refills_per_second() {
+        let limits = Limits::default();
+        let t0 = Instant::now();
+        assert!((0..20).all(|_| limits.take_at(LONG_SHORT, "198.51.100.9", t0)));
+        assert!(!limits.take_at(LONG_SHORT, "198.51.100.9", t0), "20-request burst spent");
+        assert!(limits.take_at(LONG_SHORT, "198.51.100.9", t0 + Duration::from_secs(1)), "60/min refills 1/s");
     }
 }

@@ -548,16 +548,18 @@ impl ChartEngine {
             }
             None => set(&o, "live", JsValue::NULL),
         }
-        match l.flow {
+        let mark_js = |hit: Option<(usize, f32, f32)>| match hit {
             Some((index, x, y)) => {
                 let m = obj();
                 set(&m, "index", index as f64);
                 set(&m, "x", f64::from(x));
                 set(&m, "y", f64::from(y));
-                set(&o, "flow", m);
+                JsValue::from(m)
             }
-            None => set(&o, "flow", JsValue::NULL),
-        }
+            None => JsValue::NULL,
+        };
+        set(&o, "flow", mark_js(l.flow));
+        set(&o, "whale", mark_js(l.whale));
         match l.footprint {
             Some(cell) => {
                 let c = obj();
@@ -627,6 +629,29 @@ impl ChartEngine {
             .map(|c| tradoor_render::chart::FlowMark { at: c[0] as i64, price: c[1], usd: c[2] })
             .collect();
         self.chart.set_flow(marks);
+    }
+
+    /// Whale marks on the price pane, flat stride-6: `[at, price, end_price, usd, flags, index, …]`.
+    pub fn set_whales(&mut self, flat: &[f64]) {
+        let marks = flat
+            .chunks_exact(6)
+            .filter(|c| c[1].is_finite() && c[1] > 0.0 && c[3].is_finite() && c[3] > 0.0)
+            .map(|c| {
+                let flags = c[4] as u32;
+                tradoor_render::chart::WhaleMark {
+                    at: c[0] as i64,
+                    price: c[1],
+                    end_price: if c[2].is_finite() && c[2] > 0.0 { c[2] } else { 0.0 },
+                    usd: c[3],
+                    kind: tradoor_render::chart::WhaleKind::from_u8((flags & 0x7) as u8),
+                    buy: ((flags >> 3) & 1) != 0,
+                    mark: ((flags >> 4) & 0xff) as u8,
+                    count: ((flags >> 12) & 0xffff).max(1) as u16,
+                    index: c[5] as u32,
+                }
+            })
+            .collect();
+        self.chart.set_whales(marks);
     }
 
     /// Volume by price, flat: for each bar, its time, how many levels follow,

@@ -36,9 +36,14 @@ async fn main() -> anyhow::Result<()> {
     let mut db = Db::connect(&args.database_url).await.context("connecting to Postgres")?;
     db.migrate().await?;
     let ingest = Ingest::new(DataDir::new(&args.data_dir), Config { binance_spot_rest: args.binance_spot_rest.clone(), ..Config::default() })?;
+    let mut shutdown = spawn_shutdown_watcher();
 
     loop {
         for tracked in db.tracked_markets().await? {
+            if *shutdown.borrow() {
+                tracing::info!("shutting down");
+                return Ok(());
+            }
             let id = db.start_run("recorder", Some(&tracked.market)).await?;
             let result = ingest.sync_market(&tracked.market, tracked.history_from, now_ms(), Some(&mut db)).await;
             let stats = result.as_ref().map(|s| serde_json::to_value(s).unwrap_or_default()).unwrap_or_default();
@@ -51,12 +56,85 @@ async fn main() -> anyhow::Result<()> {
         if args.once {
             return Ok(());
         }
+        if *shutdown.borrow() {
+            tracing::info!("shutting down");
+            return Ok(());
+        }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(args.interval)) => {}
-            _ = tokio::signal::ctrl_c() => {
+            _ = wait_shutdown(&mut shutdown) => {
                 tracing::info!("shutting down");
                 return Ok(());
             }
         }
+    }
+}
+
+/// Register SIGINT/SIGTERM listeners once at startup so a signal arriving while
+/// a sync pass is running is never lost between loop iterations.
+fn spawn_shutdown_watcher() -> tokio::sync::watch::Receiver<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    #[cfg(unix)]
+    let terminate_sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    tokio::spawn(async move {
+        let ctrl_c = async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        #[cfg(unix)]
+        let terminate = async move {
+            if let Some(mut sig) = terminate_sig {
+                sig.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+        tokio::select! {
+            () = ctrl_c => {},
+            () = terminate => {},
+        }
+        let _ = tx.send(true);
+    });
+    rx
+}
+
+async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_arriving_while_busy_is_not_lost() {
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        // Simulate SIGTERM arriving while sync_market is running (before wait_shutdown is awaited).
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_millis(100), wait_shutdown(&mut rx))
+            .await
+            .expect("pre-delivered shutdown must wake immediately");
+    }
+
+    #[tokio::test]
+    async fn shutdown_arriving_during_idle_sleep_wakes_immediately() {
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = tx.send(true);
+        });
+        tokio::time::timeout(Duration::from_millis(200), wait_shutdown(&mut rx))
+            .await
+            .expect("shutdown during idle must wake promptly");
     }
 }

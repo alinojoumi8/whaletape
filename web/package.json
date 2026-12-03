@@ -15,7 +15,7 @@
     {
       "name": "app js",
       "path": ["dist/assets/index-*.js", "dist/assets/solid-*.js", "dist/assets/store-*.js", "dist/assets/api-*.js", "dist/assets/markets-*.js", "dist/assets/prefs-*.js"],
-      "limit": "69 kB"
+      "limit": "69.5 kB"
     },
     {
       "name": "engine worker js",
@@ -36,7 +36,7 @@
     {
       "name": "engine wasm",
       "path": "dist/assets/tradoor_wasm_bg-*.wasm",
-      "limit": "160 kB",
+      "limit": "163 kB",
       "gzip": true
     },
     {

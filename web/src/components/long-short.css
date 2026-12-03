@@ -1,0 +1,219 @@
+/* Lazy styles for Top-Trader Long/Short Ratio sub-pane (LongShortPane.tsx). */
+
+.ls-pane {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: .6875rem;
+  user-select: none;
+}
+
+.ls-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 2px 4px 2px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  white-space: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.ls-head::-webkit-scrollbar {
+  display: none;
+}
+
+.ls-title {
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: .01em;
+}
+
+.ls-meta {
+  color: var(--dim);
+  font-size: .625rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.ls-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: var(--surface);
+  font-size: .625rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+}
+.ls-pill.bull {
+  border-color: color-mix(in oklab, var(--bull) 40%, var(--border));
+  background: color-mix(in oklab, var(--bull) 9%, var(--surface));
+}
+.ls-pill.bear {
+  border-color: color-mix(in oklab, var(--bear) 40%, var(--border));
+  background: color-mix(in oklab, var(--bear) 9%, var(--surface));
+}
+.ls-pill-ratio {
+  font-weight: 700;
+}
+.ls-pill.bull .ls-pill-ratio {
+  color: var(--bull);
+}
+.ls-pill.bear .ls-pill-ratio {
+  color: var(--bear);
+}
+.ls-pill-split {
+  color: var(--muted);
+}
+
+.ls-venues {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ls-vbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 5px;
+  height: 18px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: .625rem;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.ls-vbtn:hover {
+  color: var(--text);
+  border-color: color-mix(in oklab, var(--text) 35%, var(--border));
+}
+.ls-vbtn.off {
+  opacity: 0.38;
+  text-decoration: line-through;
+}
+.ls-vbtn.unavail {
+  opacity: 0.48;
+  border-style: dashed;
+}
+
+.ls-vdot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.ls-vdot.geoblock {
+  background: transparent !important;
+  border: 1px solid var(--warn);
+}
+.ls-vdot.down {
+  background: transparent !important;
+  border: 1px solid var(--dim);
+}
+
+.ls-vval {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.ls-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  color: var(--dim);
+  font-size: .875rem;
+  line-height: 1;
+  border-radius: 2px;
+}
+.ls-close:hover {
+  color: var(--text);
+  background: var(--surface-3);
+}
+
+.ls-canvas-wrap {
+  position: relative;
+  height: 92px;
+  width: 100%;
+  overflow: hidden;
+  background: var(--surface);
+  cursor: crosshair;
+}
+
+.ls-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.ls-status {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  pointer-events: none;
+  color: var(--dim);
+  font-size: .625rem;
+}
+.ls-status.error {
+  color: var(--warn);
+  pointer-events: auto;
+}
+.ls-retry {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: .625rem;
+}
+.ls-retry:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.ls-tip {
+  position: absolute;
+  top: 4px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--surface) 92%, transparent);
+  font-size: .625rem;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  white-space: nowrap;
+}
+.ls-tip-time {
+  color: var(--dim);
+}
+.ls-tip-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.ls-tip-swatch {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+}

@@ -196,6 +196,9 @@ impl Flat {
         }
         let dpr = f64::from(frame.dpr);
         let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+        if frame.background.a < 255 {
+            ctx.clear_rect(0.0, 0.0, f64::from(frame.width), f64::from(frame.height));
+        }
         ctx.set_fill_style_str(&frame.background.css());
         ctx.fill_rect(0.0, 0.0, f64::from(frame.width), f64::from(frame.height));
         fill_triangles(ctx, frame);

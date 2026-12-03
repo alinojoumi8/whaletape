@@ -1,0 +1,670 @@
+/**
+ * Whale Watcher workspace panel (Track 1):
+ *  - Live cross-venue aggressive prints, multi-level sweeps, L2 whale walls / absorption / spoofs,
+ *    and large liquidations across all reachable Tradoor exchanges.
+ *  - Filters: min USD, scope (coin / market / watchlist), side, spot/perp, event kinds, and venues.
+ *  - Hover-to-pause feed, link-group sync, audio/desktop alerts (`alert-ring.ts`),
+ *    1-click plot-on-chart toggle, and click-to-jump-to-chart (`showSpan`).
+ */
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from 'solid-js';
+import { chartControllers } from '../app/ui';
+import { catalog } from '../lib/api';
+import { useDismiss } from '../lib/dismiss';
+import { ExchangeLogo, exchangeOfVenue } from '../lib/exchanges';
+import { formatPrice, formatTurnover, priceDecimals } from '../lib/format';
+import { tl } from '../lib/i18n';
+import { Icon } from '../lib/icons';
+import { isMarket, parseMarket, symbolOf, venueLabel } from '../lib/markets';
+import { tfMs } from '../lib/timeframes';
+import { formatClock } from '../lib/timezone';
+import {
+  fetchWhalePositions,
+  fetchWhaleWatches,
+  holdWhaleBook,
+  holdWhaleCoin,
+  saveWhaleWatch,
+  setWhaleAlertThreshold,
+  whaleCoinOf,
+  whaleEvents,
+  whaleServerLive,
+  whaleVenueStatus,
+  type CoinVenueInfo,
+} from '../lib/whale-kit';
+import {
+  ALL_WHALE_KINDS,
+  hasExchangeLogo,
+  isStablecoinFlowFor,
+  KIND_LABEL,
+  KIND_SHORT,
+  readWhalePanel,
+  shortWallet,
+  whaleVenueName,
+  writeWhalePanel,
+  type HlWhalePosition,
+  type HlWhaleSnapshot,
+  type WhaleEvent,
+  type WhaleKind,
+  type WhalePanelConfig,
+} from '../lib/whale-types';
+import type { ChartPanelState, WhalesPanelState } from '../workspace/model';
+import { doc, marketOf, patchPanel, setPanelMarket, targetChart, timeframeOf } from '../workspace/store';
+import { MarketButton } from './common';
+import '../components/whales.css';
+
+const MIN_PRESETS = [25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 5_000_000] as const;
+const ALERT_PRESETS = [0, 250_000, 500_000, 1_000_000, 5_000_000] as const;
+const TG_PRESETS = [0, 100_000, 250_000, 500_000, 1_000_000, 5_000_000] as const;
+const MAX_ROWS = 200;
+
+function sizeTier(usd: number, minUsd: number): 0 | 1 | 2 | 3 {
+  const base = Math.max(minUsd, 50_000);
+  if (usd >= base * 10) return 3;
+  if (usd >= base * 4) return 2;
+  if (usd >= base * 2) return 1;
+  return 0;
+}
+
+export default function WhalesPanel(props: { panel: WhalesPanelState }) {
+  const id = props.panel.id;
+  const market = () => marketOf(props.panel);
+  const cfg = createMemo(() => readWhalePanel(props.panel.cfg));
+  const updateCfg = (patch: Partial<WhalePanelConfig>) => {
+    const c = cfg();
+    const next: WhalePanelConfig = {
+      minUsd: patch.minUsd ?? c.minUsd,
+      scope: patch.scope ?? c.scope,
+      side: patch.side ?? c.side,
+      marketKind: patch.marketKind ?? c.marketKind,
+      hiddenKinds: patch.hiddenKinds ?? c.hiddenKinds,
+      hiddenVenues: patch.hiddenVenues ?? c.hiddenVenues,
+      alertUsd: patch.alertUsd ?? c.alertUsd,
+    };
+    patchPanel(id, { cfg: writeWhalePanel(next) });
+  };
+  const [coin, setCoin] = createSignal(whaleCoinOf(market()));
+  const [tick, setTick] = createSignal(2);
+  const [venues, setVenues] = createSignal<CoinVenueInfo[]>([]);
+  const [filtersOpen, setFiltersOpen] = createSignal(false);
+  const [paused, setPaused] = createSignal(false);
+  const [frozen, setFrozen] = createSignal<WhaleEvent[]>([]);
+  const [hlSnap, setHlSnap] = createSignal<HlWhaleSnapshot | null>(null);
+  const [hlView, setHlView] = createSignal(false);
+  const [tgState, setTgState] = createSignal<{
+    configured: boolean;
+    linked: boolean;
+    watches: Record<string, { thresholdUsd: number; notify: boolean }>;
+  } | null>(null);
+  const [tgBusy, setTgBusy] = createSignal(false);
+  useDismiss(filtersOpen, () => setFiltersOpen(false));
+
+  // Lazily fetch server Telegram whale watch state only when the filter popover opens.
+  createEffect(() => {
+    if (!filtersOpen()) return;
+    let alive = true;
+    void fetchWhaleWatches()
+      .then((res) => {
+        if (!alive) return;
+        const map: Record<string, { thresholdUsd: number; notify: boolean }> = {};
+        for (const w of res.watches) map[w.coin] = { thresholdUsd: w.thresholdUsd, notify: w.notify };
+        setTgState({ configured: res.telegramConfigured, linked: res.telegramLinked, watches: map });
+      })
+      .catch(() => {});
+    onCleanup(() => {
+      alive = false;
+    });
+  });
+
+  const tgCoinUsd = () => {
+    const w = tgState()?.watches[coin()];
+    return w && w.notify ? w.thresholdUsd : 0;
+  };
+
+  const setTgAlertUsd = async (usd: number) => {
+    const c = coin();
+    const notify = usd > 0;
+    const threshold = notify ? Math.max(100_000, usd) : Math.max(100_000, tgCoinUsd() || 250_000);
+    setTgBusy(true);
+    try {
+      const saved = await saveWhaleWatch(c, threshold, notify);
+      setTgState((prev) =>
+        prev
+          ? {
+              ...prev,
+              watches: { ...prev.watches, [saved.coin]: { thresholdUsd: saved.thresholdUsd, notify: saved.notify } },
+            }
+          : prev,
+      );
+    } catch {
+      // ignore transient error
+    } finally {
+      setTgBusy(false);
+    }
+  };
+
+  // Keep normalized coin & price decimals in sync with market.
+  createEffect(() => {
+    const m = market();
+    setCoin(whaleCoinOf(m));
+    let alive = true;
+    void catalog().then((c) => {
+      if (!alive) return;
+      setCoin(whaleCoinOf(m, c.products));
+      const p = c.byMarket.get(m);
+      if (p) setTick(p.priceDecimals ?? priceDecimals(p.lastPrice ?? 0));
+    });
+    onCleanup(() => {
+      alive = false;
+    });
+  });
+
+  // Collect watchlist markets when scope === 'watchlist'.
+  const watchlistMarkets = createMemo(() => {
+    const wl = Object.values(doc.panels).find((p) => p.type === 'watchlist');
+    if (!wl || wl.type !== 'watchlist') return [market()];
+    const list = wl.markets.filter((m) => isMarket(m) && !m.startsWith('index:')).slice(0, 6);
+    return list.length > 0 ? list : [market()];
+  });
+
+  const watchlistCoins = createMemo(() => new Set(watchlistMarkets().map((m) => whaleCoinOf(m))));
+
+  // Hold cross-venue streams for active coin (or top watchlist coins) + active market L2 book tracker.
+  createEffect(() => {
+    if (cfg().scope === 'watchlist') {
+      const holds = watchlistMarkets().map((m) => holdWhaleCoin(m));
+      setVenues(holds[0]?.venues() ?? []);
+      onCleanup(() => {
+        for (const h of holds) h.release();
+      });
+      return;
+    }
+    const held = holdWhaleCoin(market(), coin());
+    createEffect(() => setVenues(held.venues()));
+    onCleanup(() => held.release());
+  });
+
+  createEffect(() => {
+    onCleanup(holdWhaleBook(market(), coin()));
+  });
+
+  // Wire global alert threshold from panel setting.
+  createEffect(() => {
+    setWhaleAlertThreshold(cfg().alertUsd);
+  });
+
+  // Poll tracked Hyperliquid whale positions best-effort every 45s.
+  createEffect(() => {
+    const queryCoin = cfg().scope === 'watchlist' ? undefined : coin();
+    let alive = true;
+    const load = () => {
+      void fetchWhalePositions(queryCoin)
+        .then((snap) => {
+          if (alive && snap && Array.isArray(snap.positions)) setHlSnap(snap);
+        })
+        .catch(() => {});
+    };
+    load();
+    const timer = setInterval(load, 45_000);
+    onCleanup(() => {
+      alive = false;
+      clearInterval(timer);
+    });
+  });
+
+  const hlPositions = createMemo((): HlWhalePosition[] => hlSnap()?.positions ?? []);
+
+  const hiddenKinds = () => cfg().hiddenKinds;
+  const hiddenVenues = () => cfg().hiddenVenues;
+
+  const liveFiltered = createMemo(() => {
+    const m = market();
+    const c = coin();
+    const conf = cfg();
+    const scope = conf.scope;
+    const wlCoins = watchlistCoins();
+    const wlHasMajor = wlCoins.has('BTC') || wlCoins.has('ETH');
+    const min = conf.minUsd;
+    const side = conf.side;
+    const mk = conf.marketKind;
+    const hk = conf.hiddenKinds;
+    const hv = conf.hiddenVenues;
+    const out: WhaleEvent[] = [];
+    for (const ev of whaleEvents()) {
+      if (scope === 'market' && ev.market !== m) continue;
+      if (scope === 'coin' && ev.coin !== c && !isStablecoinFlowFor(ev, c)) continue;
+      if (scope === 'watchlist' && !wlCoins.has(ev.coin) && !(wlHasMajor && ev.kind === 'onchain_flow' && (ev.coin === 'USDT' || ev.coin === 'USDC'))) continue;
+      if (ev.usd < min) continue;
+      if (side !== 'all' && ev.side !== side) continue;
+      if (mk !== 'all' && ev.marketKind !== mk) continue;
+      if (hk.has(ev.kind)) continue;
+      if (hv.has(ev.venue)) continue;
+      out.push(ev);
+      if (out.length >= MAX_ROWS) break;
+    }
+    return out;
+  });
+
+  const rows = () => (paused() ? frozen() : liveFiltered());
+  const bufferedCount = createMemo(() => {
+    if (!paused()) return 0;
+    const topId = frozen()[0]?.id;
+    const list = liveFiltered();
+    if (!topId) return list.length;
+    const idx = list.findIndex((e) => e.id === topId);
+    return idx === -1 ? list.length : idx;
+  });
+
+  const stats = createMemo(() => {
+    let buy = 0;
+    let sell = 0;
+    for (const ev of liveFiltered()) {
+      if (ev.side === 'buy') buy += ev.usd;
+      else sell += ev.usd;
+    }
+    const total = buy + sell;
+    return { buy, sell, delta: buy - sell, buyPct: total > 0 ? (buy / total) * 100 : 50 };
+  });
+
+  const liveVenueCount = createMemo(() => venues().filter((v) => whaleVenueStatus[v.market] === 'live').length);
+
+  /** Find the best chart panel to sync/jump to (same link group first, else targetChart). */
+  const linkedChart = (): ChartPanelState | null => {
+    const charts = Object.values(doc.panels).filter((p): p is ChartPanelState => p.type === 'chart');
+    if (props.panel.link) {
+      const match = charts.find((c) => c.link === props.panel.link);
+      if (match) return match;
+    }
+    const tgt = targetChart();
+    return tgt?.type === 'chart' ? tgt : charts[0] ?? null;
+  };
+
+  const chartWhalesOn = () => linkedChart()?.whales === true;
+
+  const toggleChartOverlay = () => {
+    const chart = linkedChart();
+    if (!chart) return;
+    patchPanel(chart.id, { whales: !chart.whales });
+  };
+
+  const jumpToEvent = (ev: WhaleEvent) => {
+    const chart = linkedChart();
+    if (!chart) return;
+    // Enable chart whale overlay if not already visible so the user immediately sees the mark.
+    if (!chart.whales) patchPanel(chart.id, { whales: true });
+    // If the chart is on a different coin and the event's market is a real chartable market, switch to it.
+    const chartCoin = whaleCoinOf(marketOf(chart));
+    if (isMarket(ev.market) && chartCoin !== ev.coin) {
+      setPanelMarket(chart.id, ev.market);
+    }
+    const bar = tfMs(timeframeOf(chart));
+    const pad = Math.max(bar * 20, 15 * 60_000);
+    const ctrl = chartControllers.get(chart.id);
+    if (ctrl) ctrl.showSpan(ev.at - pad, ev.at + pad);
+  };
+
+  const jumpToHlPosition = (pos: HlWhalePosition) => {
+    const chart = linkedChart();
+    if (!chart) return;
+    if (!chart.whales) patchPanel(chart.id, { whales: true });
+    const hlMarket = `hyperliquid-perp:${pos.coin}USD`;
+    const chartCoin = whaleCoinOf(marketOf(chart));
+    if (chartCoin !== pos.coin && isMarket(hlMarket)) {
+      setPanelMarket(chart.id, hlMarket);
+    }
+  };
+
+  const toggleKind = (kind: WhaleKind) => {
+    const next = new Set(hiddenKinds());
+    if (next.has(kind)) next.delete(kind);
+    else next.add(kind);
+    updateCfg({ hiddenKinds: next });
+  };
+
+  const toggleVenue = (venue: string) => {
+    const next = new Set(hiddenVenues());
+    if (next.has(venue)) next.delete(venue);
+    else next.add(venue);
+    updateCfg({ hiddenVenues: next });
+  };
+
+  const setAlertUsd = (usd: number) => {
+    updateCfg({ alertUsd: usd });
+    if (usd > 0 && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      void Notification.requestPermission().catch(() => {});
+    }
+  };
+
+  const pauseFeed = () => {
+    setFrozen(liveFiltered());
+    setPaused(true);
+  };
+
+  const resumeFeed = () => {
+    setPaused(false);
+  };
+
+  const activeFilterCount = createMemo(
+    () =>
+      (cfg().side !== 'all' ? 1 : 0) +
+      (cfg().marketKind !== 'all' ? 1 : 0) +
+      hiddenKinds().size +
+      hiddenVenues().size,
+  );
+
+  return (
+    <div class="panelcol whales">
+      <div class="toolbar">
+        <MarketButton panelId={id} market={market()} venue={false} />
+        <select
+          data-tip="Watch this market, all venues for this coin, or your watchlist"
+          value={cfg().scope}
+          onChange={(e) => updateCfg({ scope: e.currentTarget.value as WhalePanelConfig['scope'] })}
+        >
+          <option value="coin">{coin()} all</option>
+          <option value="market">{tl('Market')}</option>
+          <option value="watchlist">{tl('Watchlist')}</option>
+        </select>
+        <select
+          data-tip="Minimum USD notional"
+          value={cfg().minUsd}
+          onChange={(e) => updateCfg({ minUsd: Number(e.currentTarget.value) })}
+        >
+          <For each={MIN_PRESETS}>{(v) => <option value={v}>≥ ${formatTurnover(v)}</option>}</For>
+        </select>
+        <span class="spacer" />
+        <button
+          class="tb"
+          classList={{ on: chartWhalesOn() }}
+          data-tip="Toggle whale markers on the linked chart"
+          onClick={toggleChartOverlay}
+        >
+          <Icon name="droplet" size={12} />
+          <span class="tb-word">{tl('Chart')}</span>
+        </button>
+        <button
+          class="tb"
+          classList={{ on: filtersOpen() || activeFilterCount() > 0 }}
+          data-tip="Filter event kinds, side, market type, venues & alerts"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={() => setFiltersOpen((v) => !v)}
+        >
+          <Icon name="filter" size={12} />
+          <Show when={activeFilterCount() > 0}>
+            <span class="dim">{activeFilterCount()}</span>
+          </Show>
+        </button>
+      </div>
+
+      <div class="wh-bar">
+        <span class="bull num">B ${formatTurnover(stats().buy)}</span>
+        <span class="wh-split" data-tip="Buy vs Sell whale volume in feed">
+          <i class="buy" style={{ width: `${stats().buyPct}%` }} />
+          <i class="sell" style={{ width: `${100 - stats().buyPct}%` }} />
+        </span>
+        <span class="bear num">S ${formatTurnover(stats().sell)}</span>
+        <span
+          class="dim num"
+          data-tip={whaleServerLive() ? 'Connected print venues · Server 48h history & SSE active' : 'Connected print venues'}
+        >
+          {liveVenueCount()}/{venues().length || 1}
+          <Show when={whaleServerLive()}> · 48h</Show>
+        </span>
+        <Show when={hlPositions().length > 0}>
+          <button
+            class="wh-hl-tab"
+            classList={{ on: hlView() }}
+            data-tip="Toggle tracked Hyperliquid whale open positions & liquidation levels"
+            onClick={() => setHlView((v) => !v)}
+          >
+            HL <span class="num">{hlPositions().length}</span>
+          </button>
+        </Show>
+        <Show when={paused() && !hlView()}>
+          <span class="wh-paused">
+            {tl('PAUSED')}
+            {bufferedCount() > 0 ? ` +${bufferedCount()}` : ''}
+          </span>
+        </Show>
+      </div>
+
+      <Show when={filtersOpen()}>
+        <div class="wh-pop" onPointerDown={(e) => e.stopPropagation()}>
+          <div class="wh-menu-row">
+            <span class="dim">{tl('Side')}</span>
+            <span class="wh-seg">
+              <For each={['all', 'buy', 'sell'] as const}>
+                {(s) => (
+                  <button classList={{ on: cfg().side === s }} onClick={() => updateCfg({ side: s })}>
+                    {s === 'all' ? tl('All') : s === 'buy' ? tl('Buy') : tl('Sell')}
+                  </button>
+                )}
+              </For>
+            </span>
+          </div>
+          <div class="wh-menu-row">
+            <span class="dim">{tl('Market')}</span>
+            <span class="wh-seg">
+              <For each={['all', 'spot', 'perp', 'onchain'] as const}>
+                {(mk) => (
+                  <button classList={{ on: cfg().marketKind === mk }} onClick={() => updateCfg({ marketKind: mk })}>
+                    {mk === 'all' ? tl('All') : mk === 'spot' ? tl('Spot') : mk === 'perp' ? tl('Perp') : tl('Chain')}
+                  </button>
+                )}
+              </For>
+            </span>
+          </div>
+          <div class="wh-menu-row">
+            <span class="dim">{tl('Sound alert')}</span>
+            <select value={cfg().alertUsd} onChange={(e) => setAlertUsd(Number(e.currentTarget.value))}>
+              <For each={ALERT_PRESETS}>{(v) => <option value={v}>{v === 0 ? tl('Off') : `≥ $${formatTurnover(v)}`}</option>}</For>
+            </select>
+          </div>
+          <Show when={tgState()?.configured}>
+            <div class="wh-menu-row">
+              <span class="dim" data-tip="Server Telegram alerts (≥$100K floor, 60s cooldown per coin)">
+                {tl('Telegram')} ({coin()})
+              </span>
+              <Show
+                when={tgState()!.linked}
+                fallback={
+                  <span class="dim" style={{ 'font-size': '10px' }}>
+                    {tl('Link in Settings')}
+                  </span>
+                }
+              >
+                <select disabled={tgBusy()} value={tgCoinUsd()} onChange={(e) => void setTgAlertUsd(Number(e.currentTarget.value))}>
+                  <For each={TG_PRESETS}>{(v) => <option value={v}>{v === 0 ? tl('Off') : `≥ $${formatTurnover(v)}`}</option>}</For>
+                </select>
+              </Show>
+            </div>
+          </Show>
+          <div>
+            <div class="dim" style={{ 'margin-bottom': '4px' }}>
+              {tl('Signals')}
+            </div>
+            <div class="wh-kinds">
+              <For each={ALL_WHALE_KINDS}>
+                {(k) => (
+                  <label class="wh-check">
+                    <input type="checkbox" checked={!hiddenKinds().has(k)} onChange={() => toggleKind(k)} />
+                    <span>{tl(KIND_LABEL[k])}</span>
+                  </label>
+                )}
+              </For>
+            </div>
+          </div>
+          <Show when={venues().length > 0}>
+            <div>
+              <div class="dim" style={{ 'margin-bottom': '4px' }}>
+                {tl('Venues')}
+              </div>
+              <div class="wh-venues-grid">
+                <For each={venues()}>
+                  {(v) => {
+                    const st = () => whaleVenueStatus[v.market] ?? 'connecting';
+                    return (
+                      <button
+                        class="wh-vchip"
+                        classList={{ off: hiddenVenues().has(v.venue) }}
+                        onClick={() => toggleVenue(v.venue)}
+                      >
+                        <i class={`wh-vdot ${st()}`} />
+                        <ExchangeLogo exchange={exchangeOfVenue(v.venue)} size={10} />
+                        <span>{venueLabel(v.market)}</span>
+                      </button>
+                    );
+                  }}
+                </For>
+              </div>
+            </div>
+          </Show>
+        </div>
+      </Show>
+
+      <div class="scroll" onMouseEnter={pauseFeed} onMouseLeave={resumeFeed}>
+        <Show
+          when={hlView()}
+          fallback={
+            <Show
+              when={rows().length > 0}
+              fallback={
+                <div class="empty">
+                  {tl('Listening across reachable exchanges, DEXs & on-chain CEX flows for whale activity…')}
+                </div>
+              }
+            >
+              <table class="grid tape">
+                <thead>
+                  <tr>
+                    <th>{tl('Time')}</th>
+                    <th>{tl('Type')}</th>
+                    <th>{tl('Venue')}</th>
+                    <th class="num">{tl('Price')}</th>
+                    <th class="num">{tl('Size')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <For each={rows()}>
+                    {(ev) => {
+                      const bull = ev.side === 'buy';
+                      const tier = sizeTier(ev.usd, cfg().minUsd);
+                      const d = parseMarket(ev.market)?.symbol === symbolOf(market()) ? tick() : priceDecimals(ev.price);
+                      const walletTag = ev.wallet ? shortWallet(ev.wallet) : '';
+                      const tipParts = [ev.label, walletTag ? `Wallet ${ev.wallet}` : '', 'Click to jump on chart'].filter(Boolean);
+                      const stableTag = isStablecoinFlowFor(ev, coin()) ? ev.coin : '';
+                      return (
+                        <tr
+                          classList={{ bull, bear: !bull, t1: tier === 1, t2: tier === 2, t3: tier === 3 }}
+                          data-tip={tipParts.join(' · ')}
+                          onClick={() => jumpToEvent(ev)}
+                        >
+                          <td class="num dim">{formatClock(ev.at)}</td>
+                          <td>
+                            <span class={`wh-badge k-${ev.kind}`} classList={{ bull, bear: !bull }}>
+                              {KIND_SHORT[ev.kind]}
+                              {(ev.prints ?? 1) > 1 ? `×${ev.prints}` : ''}
+                            </span>
+                          </td>
+                          <td>
+                            <div class="wh-cell-stack">
+                              <span class="wh-cell-venue">
+                                <Show when={hasExchangeLogo(ev.venue)}>
+                                  <ExchangeLogo exchange={exchangeOfVenue(ev.venue)} size={11} />
+                                </Show>
+                                <span>{cfg().scope === 'watchlist' ? ev.coin : whaleVenueName(ev.venue)}</span>
+                                <span class="wh-sub">{stableTag || (ev.marketKind === 'spot' ? 'S' : ev.marketKind === 'perp' ? 'P' : 'C')}</span>
+                              </span>
+                              <Show when={walletTag}>
+                                <span class="wh-wbadge num" title={ev.wallet}>
+                                  {walletTag}
+                                </span>
+                              </Show>
+                            </div>
+                          </td>
+                          <td class="num" classList={{ bull, bear: !bull }}>
+                            {formatPrice(ev.price, d)}
+                          </td>
+                          <td class="num" style={{ 'font-weight': tier >= 2 ? '700' : undefined }}>
+                            ${formatTurnover(ev.usd)}
+                          </td>
+                        </tr>
+                      );
+                    }}
+                  </For>
+                </tbody>
+              </table>
+            </Show>
+          }
+        >
+          <div class="wh-hl-drawer">
+            <div class="wh-hl-head">
+              <strong>Hyperliquid Tracked Whales</strong>
+              <span class="dim num">
+                {hlSnap()?.trackedWallets ?? 0} wallets
+                <Show when={typeof hlSnap()?.hlp?.accountValue === 'number' && (hlSnap()!.hlp!.accountValue as number) > 0}>
+                  {' · HLP $'}{formatTurnover(hlSnap()!.hlp!.accountValue as number)}
+                </Show>
+              </span>
+              <button class="wh-hl-tab" onClick={() => setHlView(false)}>
+                {tl('Feed')}
+              </button>
+            </div>
+            <Show
+              when={hlPositions().length > 0}
+              fallback={<div class="empty">{tl('No tracked Hyperliquid whale positions above $50K for this scope.')}</div>}
+            >
+              <table class="grid tape">
+                <thead>
+                  <tr>
+                    <th>{tl('Wallet')}</th>
+                    <th>{tl('Pos')}</th>
+                    <th class="num">{tl('Entry')}</th>
+                    <th class="num">{tl('Liq')}</th>
+                    <th class="num">{tl('Size')}</th>
+                    <th class="num">{tl('uPnL')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <For each={hlPositions()}>
+                    {(p) => {
+                      const isLong = p.side === 'long';
+                      const pnlPos = p.unrealizedPnl >= 0;
+                      const d = priceDecimals(p.entryPx);
+                      return (
+                        <tr
+                          classList={{ bull: isLong, bear: !isLong }}
+                          data-tip={`${p.label || p.wallet} · Account $${formatTurnover(p.accountValue)} · Click to show on chart`}
+                          onClick={() => jumpToHlPosition(p)}
+                        >
+                          <td>
+                            <div class="wh-cell-stack">
+                              <span>{p.label || shortWallet(p.wallet)}</span>
+                              <Show when={p.label}>
+                                <span class="wh-wbadge num">{shortWallet(p.wallet)}</span>
+                              </Show>
+                            </div>
+                          </td>
+                          <td>
+                            <span class="wh-badge" classList={{ bull: isLong, bear: !isLong }}>
+                              {p.coin} {isLong ? 'L' : 'S'}
+                              {p.leverage != null && p.leverage > 0 ? ` ${p.leverage.toFixed(0)}x` : ''}
+                            </span>
+                          </td>
+                          <td class="num">{formatPrice(p.entryPx, d)}</td>
+                          <td class="num dim">{p.liquidationPx && p.liquidationPx > 0 ? formatPrice(p.liquidationPx, d) : '—'}</td>
+                          <td class="num">${formatTurnover(p.notionalUsd)}</td>
+                          <td class="num" classList={{ bull: pnlPos, bear: !pnlPos }}>
+                            {pnlPos ? '+' : '-'}${formatTurnover(Math.abs(p.unrealizedPnl))}
+                          </td>
+                        </tr>
+                      );
+                    }}
+                  </For>
+                </tbody>
+              </table>
+            </Show>
+          </div>
+        </Show>
+      </div>
+    </div>
+  );
+}

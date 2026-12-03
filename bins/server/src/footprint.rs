@@ -18,19 +18,16 @@ use std::time::Duration;
 
 use axum::extract::{Query, State};
 use axum::Json;
-use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::time::{sleep, sleep_until, Instant};
-use tokio_tungstenite::tungstenite::Message;
+use tokio::time::{sleep, Instant};
 use tradoor_codec::varint;
 use tradoor_store::now_ms;
-use tradoor_venues::{MarketRef, Venue};
+use tradoor_venues::Venue;
 
 use crate::api::{ApiError, ApiResult, AppState};
-use crate::catalog::Catalog;
 use crate::dns::Doh;
-use crate::trades::{self, Print};
+use crate::trade_hub::{NormalizedTrade, TradeHub};
 
 /// The markets recorded, and what one price level is worth on each. A level is
 /// the finest a reader would ever want: a dollar on BTC is some forty levels a
@@ -58,10 +55,6 @@ const FLUSH: Duration = Duration::from_secs(10);
 /// smaller than a float, and a thousandth of a coin is below any exchange's
 /// smallest trade.
 const SCALE: f64 = 1_000.0;
-const RETRY_SECS: [u64; 5] = [1, 3, 5, 10, 30];
-const SILENCE: Duration = Duration::from_secs(90);
-const NO_TRADES: Duration = Duration::from_secs(150);
-const PING: Duration = Duration::from_secs(15);
 /// Minutes one request may ask for: a day of them at once, no more.
 const MAX_MINUTES: i64 = 1_440;
 
@@ -128,7 +121,6 @@ pub fn unpack(base: i64, bytes: &[u8]) -> Vec<(i64, f64, f64)> {
 pub struct Footprint {
     pool: deadpool_postgres::Pool,
     doh: Arc<Doh>,
-    catalog: Arc<Catalog>,
     /// Per market, the minutes not yet written down.
     open: Mutex<HashMap<String, BTreeMap<i64, Bar>>>,
     /// Markets whose past is being read back, once a run (footprint_lighter).
@@ -136,13 +128,29 @@ pub struct Footprint {
 }
 
 impl Footprint {
-    pub fn start(pool: deadpool_postgres::Pool, doh: Arc<Doh>, catalog: Arc<Catalog>) -> Arc<Self> {
-        let it = Arc::new(Self { pool, doh, catalog, open: Mutex::new(HashMap::new()), filling: Mutex::new(std::collections::HashSet::new()) });
-        for market in markets() {
-            tokio::spawn(follow(market, it.clone()));
-        }
+    pub fn start(pool: deadpool_postgres::Pool, doh: Arc<Doh>, hub: Arc<TradeHub>) -> Arc<Self> {
+        let it = Arc::new(Self { pool, doh, open: Mutex::new(HashMap::new()), filling: Mutex::new(std::collections::HashSet::new()) });
+        let listener = it.clone();
+        hub.register(
+            "footprint",
+            Arc::new(move |t: &NormalizedTrade| {
+                let Some(tick) = tick_of(&t.market) else { return };
+                let at = if t.venue == Venue::LighterPerp { t.at } else { now_ms() };
+                listener.record(&t.market, tick, t.price, t.qty, t.buy, at);
+                if t.venue == Venue::LighterPerp {
+                    if let Some(id) = t.lighter_id {
+                        if listener.to_fill(&t.market) {
+                            let first = crate::footprint_lighter::Trade { id, price: t.price, qty: t.qty, buy: t.buy, at: t.at };
+                            tokio::spawn(crate::footprint_lighter::fill(listener.clone(), t.market.clone(), t.native.clone(), first));
+                        }
+                    }
+                }
+            }),
+        );
+        let list = markets();
+        hub.set_markets("footprint", list.clone());
         tokio::spawn(keep(it.clone()));
-        tracing::info!(markets = ?markets(), "recording footprint");
+        tracing::info!(markets = ?list, "recording footprint");
         it
     }
 
@@ -155,99 +163,24 @@ impl Footprint {
     }
 
     /// One trade, counted to the level its price falls in.
-    fn record(&self, market: &str, tick: f64, print: &Print<'_>, at: i64) {
-        if !(print.price.is_finite() && print.price > 0.0 && print.qty.is_finite() && print.qty > 0.0) {
+    fn record(&self, market: &str, tick: f64, price: f64, qty: f64, buy: bool, at: i64) {
+        if !(price.is_finite() && price > 0.0 && qty.is_finite() && qty > 0.0) {
             return;
         }
         let Ok(mut open) = self.open.lock() else { return };
         let minute = at - at.rem_euclid(60_000);
-        open.entry(market.to_string()).or_default().entry(minute).or_default().add((print.price / tick).floor() as i64, print.qty, print.buy);
+        open.entry(market.to_string()).or_default().entry(minute).or_default().add((price / tick).floor() as i64, qty, buy);
     }
 
     /// Whether this run is to read `market`'s past back: true the first time it is asked.
     fn to_fill(&self, market: &str) -> bool {
         self.filling.lock().is_ok_and(|mut f| f.insert(market.to_string()))
     }
-}
 
-/// Keeps one exchange connected for as long as the server runs.
-async fn follow(market: String, it: Arc<Footprint>) {
-    let Some(venue) = MarketRef::parse(&market).map(|m| m.venue) else { return };
-    let urls = trades::stream_urls(venue);
-    if urls.is_empty() {
-        return;
-    }
-    let (mut attempt, mut at) = (0, 0);
-    loop {
-        let url = urls[at % urls.len()];
-        if let Err(e) = session(&market, venue, url, &it).await {
-            tracing::warn!(venue = venue.id(), url, error = %e, "footprint stream lost");
-            sleep(Duration::from_secs(RETRY_SECS[attempt.min(RETRY_SECS.len() - 1)])).await;
-            (attempt, at) = (attempt + 1, at + 1);
-        } else {
-            attempt = 0;
-        }
-    }
-}
-
-async fn session(market: &str, venue: Venue, url: &str, it: &Arc<Footprint>) -> anyhow::Result<()> {
-    let symbol = MarketRef::parse(market).map(|m| m.symbol).unwrap_or_default();
-    let tick = tick_of(market).unwrap_or(1.0);
-    let theirs = if trades::renames(venue) {
-        it.catalog.native_names(venue, std::slice::from_ref(&symbol)).await.get(&symbol).cloned().unwrap_or_else(|| symbol.clone())
-    } else {
-        symbol.clone()
-    };
-    let connect = it.doh.connect_ws(url);
-    let mut ws = tokio::time::timeout(Duration::from_secs(15), connect).await.map_err(|_| anyhow::anyhow!("connecting timed out"))??;
-    // Lighter's trades come on a channel of their own, with ids the fill starts from.
-    let lighter = venue == Venue::LighterPerp;
-    let frames = if lighter { vec![crate::footprint_lighter::subscribe(&theirs)] } else { trades::subscribe(venue, std::slice::from_ref(&theirs)) };
-    for frame in frames {
-        ws.send(Message::text(frame)).await?;
-    }
-    tracing::info!(venue = venue.id(), symbol = %theirs, tick, "recording footprint");
-    let (mut heard, mut traded) = (Instant::now(), Instant::now());
-    let mut ping = tokio::time::interval(PING);
-    loop {
-        tokio::select! {
-            frame = ws.next() => {
-                let Some(frame) = frame else { return Ok(()) };
-                heard = Instant::now();
-                let text = match frame? {
-                    Message::Text(text) => text.to_string(),
-                    Message::Close(_) => return Ok(()),
-                    _ => continue,
-                };
-                let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
-                if lighter {
-                    for t in crate::footprint_lighter::live(&value) {
-                        traded = Instant::now();
-                        it.record(market, tick, &Print { symbol: &theirs, price: t.price, qty: t.qty, buy: t.buy, at: t.at }, t.at);
-                        if it.to_fill(market) {
-                            tokio::spawn(crate::footprint_lighter::fill(it.clone(), market.to_string(), theirs.clone(), t));
-                        }
-                    }
-                    continue;
-                }
-                let mut prints = Vec::new();
-                trades::read_prints(venue, &value, &mut prints);
-                let now = now_ms();
-                for print in &prints {
-                    if print.symbol != theirs {
-                        continue;
-                    }
-                    traded = Instant::now();
-                    it.record(market, tick, print, now);
-                }
-            }
-            _ = ping.tick() => {
-                if let Some(frame) = trades::ping(venue) {
-                    ws.send(Message::text(frame)).await?;
-                }
-            }
-            () = sleep_until(heard + SILENCE) => anyhow::bail!("nothing heard for {} seconds", SILENCE.as_secs()),
-            () = sleep_until(traded + NO_TRADES) => anyhow::bail!("no trade in {} seconds", NO_TRADES.as_secs()),
+    /// Flush finished footprint minutes to Postgres on graceful shutdown.
+    pub async fn flush(&self) {
+        if let Err(e) = flush(self).await {
+            tracing::warn!(error = %e, "flushing footprint minutes on shutdown");
         }
     }
 }
@@ -360,10 +293,8 @@ pub async fn bars(State(state): State<AppState>, Query(ask): Query<Ask>) -> ApiR
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn print<'a>(symbol: &'a str, price: f64, qty: f64, buy: bool) -> Print<'a> {
-        Print { symbol, price, qty, buy, at: 0 }
-    }
+    use crate::trades;
+    use tradoor_venues::MarketRef;
 
     #[test]
     fn a_trade_lands_in_the_level_its_price_falls_in() {
@@ -372,16 +303,15 @@ mod tests {
                 .create_pool(Some(deadpool_postgres::Runtime::Tokio1), tokio_postgres::NoTls)
                 .unwrap(),
             doh: crate::dns::Doh::new().unwrap(),
-            catalog: Arc::new(crate::catalog::Catalog::new("https://api.binance.com".into(), &crate::dns::Doh::new().unwrap()).unwrap()),
             open: Mutex::new(HashMap::new()),
             filling: Mutex::new(std::collections::HashSet::new()),
         };
         let at = 1_800_000_000_000;
-        it.record("binance-perp:BTCUSDT", 1.0, &print("BTCUSDT", 84_000.7, 0.5, true), at);
-        it.record("binance-perp:BTCUSDT", 1.0, &print("BTCUSDT", 84_000.2, 0.25, false), at + 500);
-        it.record("binance-perp:BTCUSDT", 1.0, &print("BTCUSDT", 84_003.0, 1.5, true), at + 1_000);
+        it.record("binance-perp:BTCUSDT", 1.0, 84_000.7, 0.5, true, at);
+        it.record("binance-perp:BTCUSDT", 1.0, 84_000.2, 0.25, false, at + 500);
+        it.record("binance-perp:BTCUSDT", 1.0, 84_003.0, 1.5, true, at + 1_000);
         // The next minute is a column of its own.
-        it.record("binance-perp:BTCUSDT", 1.0, &print("BTCUSDT", 84_010.0, 2.0, true), at + 61_000);
+        it.record("binance-perp:BTCUSDT", 1.0, 84_010.0, 2.0, true, at + 61_000);
 
         let open = it.open.lock().unwrap();
         let bars = open.get("binance-perp:BTCUSDT").unwrap();

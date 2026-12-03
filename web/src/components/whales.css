@@ -1,0 +1,362 @@
+/* Lazy styles for WhaleChart tooltip/settings and WhalesPanel. */
+
+.wh-tip {
+  position: absolute;
+  z-index: 8;
+  width: 248px;
+  padding: 8px 9px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  box-shadow: 0 8px 24px #000a;
+  font-size: .6875rem;
+  pointer-events: none;
+}
+.wh-tip.bull { border-color: color-mix(in oklab, var(--bull) 55%, var(--border)); }
+.wh-tip.bear { border-color: color-mix(in oklab, var(--bear) 55%, var(--border)); }
+
+.wh-tip-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+.wh-tip-usd {
+  margin-left: auto;
+  font-size: .8125rem;
+  font-weight: 700;
+}
+.wh-tip.bull .wh-tip-usd { color: var(--bull); }
+.wh-tip.bear .wh-tip-usd { color: var(--bear); }
+
+.wh-tip-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 10px;
+  font-size: .65rem;
+}
+.wh-tip-grid .v {
+  text-align: right;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.wh-tip-note {
+  margin-top: 5px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+  font-size: .625rem;
+  color: var(--dim);
+}
+.wh-tip-list {
+  margin-top: 5px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: .625rem;
+}
+.wh-tip-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.wh-tip-row .num { margin-left: auto; }
+
+/* Chart toolbar popover */
+.wh-menu {
+  position: absolute;
+  top: 26px;
+  right: 8px;
+  z-index: 32;
+  width: 248px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  box-shadow: 0 8px 28px #000a;
+  font-size: .6875rem;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wh-menu-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.wh-seg {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.wh-seg button {
+  padding: 2px 7px;
+  font-size: .625rem;
+  color: var(--dim);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+.wh-seg button.on {
+  background: var(--surface-2);
+  color: var(--text);
+  font-weight: 600;
+}
+.wh-kinds {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 8px;
+}
+.wh-check {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: .65rem;
+  color: var(--text);
+  cursor: pointer;
+}
+.wh-check input { margin: 0; accent-color: var(--primary); }
+
+/* Badges */
+.wh-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  height: 15px;
+  border-radius: 2px;
+  font-size: .5625rem;
+  font-weight: 700;
+  letter-spacing: .03em;
+  background: var(--surface-2);
+  color: var(--dim);
+  border: 1px solid var(--border);
+}
+.wh-badge.bull { color: var(--bull); border-color: color-mix(in oklab, var(--bull) 40%, var(--border)); }
+.wh-badge.bear { color: var(--bear); border-color: color-mix(in oklab, var(--bear) 40%, var(--border)); }
+.wh-badge.k-sweep { background: color-mix(in oklab, var(--primary) 12%, var(--surface-2)); }
+.wh-badge.k-wall { border-style: solid; }
+.wh-badge.k-spoof { border-style: dashed; }
+.wh-badge.k-absorption { font-weight: 800; }
+.wh-badge.k-onchain_flow { background: color-mix(in oklab, var(--primary) 16%, var(--surface-2)); }
+
+.wh-wallet {
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: .6rem;
+  color: var(--dim);
+}
+.wh-cell-stack {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 1px;
+  line-height: 1.15;
+}
+.wh-wbadge {
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: .53rem;
+  color: var(--dim);
+  opacity: 0.85;
+}
+
+/* Hyperliquid tracked whale positions overlay chip & popover (WhaleChart) */
+.wh-hl-anchor {
+  position: absolute;
+  top: 6px;
+  right: 72px;
+  z-index: 12;
+}
+.wh-hl-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--surface) 88%, transparent);
+  color: var(--dim);
+  font-size: .6rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wh-hl-chip:hover,
+.wh-hl-chip.on {
+  color: var(--text);
+  border-color: var(--primary);
+  background: var(--surface);
+}
+.wh-hl-pop {
+  position: absolute;
+  top: 24px;
+  right: 0;
+  width: 268px;
+  padding: 8px 9px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  box-shadow: 0 8px 28px #000a;
+  font-size: .65rem;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wh-hl-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.wh-hl-item {
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wh-hl-top,
+.wh-hl-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.wh-hl-sub {
+  font-size: .6rem;
+}
+
+/* WhalesPanel HL Whales tab button & drawer */
+.wh-hl-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--surface);
+  color: var(--dim);
+  font-size: .58rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wh-hl-tab:hover,
+.wh-hl-tab.on {
+  color: var(--text);
+  border-color: var(--primary);
+  background: color-mix(in oklab, var(--primary) 16%, var(--surface));
+}
+.wh-hl-drawer {
+  display: flex;
+  flex-direction: column;
+}
+.wh-hl-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  font-size: .64rem;
+}
+
+/* Whales Panel */
+.whales { position: relative; }
+.wh-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: .625rem;
+}
+.wh-split {
+  flex: 1;
+  min-width: 48px;
+  height: 4px;
+  border-radius: 2px;
+  overflow: hidden;
+  display: flex;
+  background: var(--border);
+}
+.wh-split .buy { background: var(--bull); height: 100%; }
+.wh-split .sell { background: var(--bear); height: 100%; }
+.wh-paused {
+  padding: 1px 5px;
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--primary) 18%, transparent);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.wh-pop {
+  position: absolute;
+  top: 26px;
+  right: 4px;
+  left: 4px;
+  max-width: 340px;
+  margin-left: auto;
+  z-index: 30;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  box-shadow: 0 8px 28px #000a;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: .6875rem;
+}
+.wh-venues-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.wh-vchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: .625rem;
+  cursor: pointer;
+}
+.wh-vchip.off { opacity: 0.4; text-decoration: line-through; }
+.wh-vdot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--dim);
+}
+.wh-vdot.live { background: var(--bull); }
+.wh-vdot.retrying, .wh-vdot.stalled { background: var(--bear); }
+
+.whales table.tape tbody tr {
+  cursor: pointer;
+}
+.whales table.tape tbody tr:hover {
+  background: color-mix(in oklab, var(--surface-2) 85%, transparent);
+}
+.whales table.tape tbody tr.t1.bull { background: color-mix(in oklab, var(--bull) 8%, transparent); }
+.whales table.tape tbody tr.t2.bull { background: color-mix(in oklab, var(--bull) 16%, transparent); }
+.whales table.tape tbody tr.t3.bull { background: color-mix(in oklab, var(--bull) 26%, transparent); }
+.whales table.tape tbody tr.t1.bear { background: color-mix(in oklab, var(--bear) 8%, transparent); }
+.whales table.tape tbody tr.t2.bear { background: color-mix(in oklab, var(--bear) 16%, transparent); }
+.whales table.tape tbody tr.t3.bear { background: color-mix(in oklab, var(--bear) 26%, transparent); }
+
+.wh-cell-venue {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.wh-sub {
+  font-size: .5625rem;
+  color: var(--dim);
+}

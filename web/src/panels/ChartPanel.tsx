@@ -57,6 +57,8 @@ const DrawingSheet = lazy(() => import('../components/DrawingSheet').then((m) =>
 const TimeframeMenu = lazy(() => import('../components/TimeframeMenu').then((m) => ({ default: m.TimeframeMenu })));
 const FootprintLens = lazy(() => import('../components/FootprintLens').then((m) => ({ default: m.FootprintLens })));
 const Heatmap = lazy(() => import('../components/Heatmap').then((m) => ({ default: m.Heatmap })));
+const WhaleChart = lazy(() => import('../components/WhaleChart'));
+const LongShortPane = lazy(() => import('../components/LongShortPane'));
 const StrategyTester = lazy(() => import('../components/StrategyTester').then((m) => ({ default: m.StrategyTester })));
 
 
@@ -355,6 +357,11 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   /** The heatmap's settings, open under its button. */
   const [heatMenu, setHeatMenu] = createSignal(false);
   const heatOn = () => props.panel.heat === true && !props.training && !tpoShown() && !footprintOn() && !isRatio(market()) && !forceFlatRenderer();
+  const [whaleMenu, setWhaleMenu] = createSignal(false);
+  const whalesOn = () => props.panel.whales === true && !props.training && !isRatio(market());
+  const lsAvail = () => !isRatio(market()) && !market().startsWith('index:');
+  const lsOn = () => props.panel.lsRatio === true && !props.training && lsAvail();
+  const [lsRange, setLsRange] = createSignal<{ from: number; to: number; axisX?: number } | null>(null);
   const lineOn = () => props.panel.line === true && !tpoShown() && !footprintOn();
   /** What the chart draws its bars as. TPO is one type: its period is picked in its quick settings. */
   const chartType = () => (tpoShown() ? 'tpo' : footprintOn() ? 'footprint' : lineOn() ? 'line' : 'candles');
@@ -901,6 +908,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
       },
       resetView: () => send({ t: 'resetView', id: sid }),
       showRange: (days) => send({ t: 'range', id: sid, days }),
+      showSpan: (from, to) => send({ t: 'span', id: sid, from, to }),
       undo,
       redo,
       capture,
@@ -1015,6 +1023,16 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   const tpoSet = (key: string, value: string) => patchPanel(id, { tpoSettings: withTpoValue(props.panel.tpoSettings, key, value) });
   const tpoOn = (key: string) => tpoValue(props.panel.tpoSettings, key) === '1';
   createEffect(() => send({ t: 'paneWeights', id: sid, value: props.panel.paneWeights }));
+  createEffect(() => {
+    if (!lsOn()) return void setLsRange(null);
+    const ch = new MessageChannel();
+    ch.port2.onmessage = (e: MessageEvent<{ from: number; to: number; axisX?: number } | null>) => setLsRange(e.data);
+    send({ t: 'viewPort', id: sid, port: ch.port1 }, [ch.port1]);
+    onCleanup(() => {
+      ch.port2.close();
+      send({ t: 'viewPort', id: sid, port: null });
+    });
+  });
   createEffect(() => send({ t: 'pctApart', id: sid, value: props.panel.pctApart === true }));
   createEffect(() => send({ t: 'footprintShown', id: sid, value: footprintOn() }));
   // The mode and what else a column carries, as the engine reads them.
@@ -1787,13 +1805,22 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
           <span class="tb-word">{tl(chartTypes().find((t) => t.value === chartType())?.label ?? 'Candles')}</span>
           <Icon name="chevron" size={10} />
         </button>
-{/* Gone on a footprint or TPO chart, whose cells and profiles the heatmap would only crowd. */}
-        <Show when={!tpoShown() && !footprintOn()}>
-                <button class="tb heat-btn" classList={{ on: heatOn() }} onPointerDown={(e) => e.stopPropagation()} onClick={() => (heatOn() ? setHeatMenu((v) => !v) : patchPanel(id, { heat: true }))}>
-          <Icon name="flame" size={13} />
-          <span class="tb-word">{tl('Heatmap')}</span>
-        </button>
-        </Show>
+          {/* Gone on a footprint or TPO chart, whose cells and profiles the heatmap would only crowd. */}
+          <Show when={!tpoShown() && !footprintOn()}>
+            <button class="tb heat-btn" classList={{ on: heatOn() }} onPointerDown={(e) => e.stopPropagation()} onClick={() => (heatOn() ? setHeatMenu((v) => !v) : patchPanel(id, { heat: true }))}>
+              <Icon name="flame" size={13} />
+              <span class="tb-word">{tl('Heatmap')}</span>
+            </button>
+          </Show>
+          <button class="tb" classList={{ on: whalesOn() }} onPointerDown={(e) => e.stopPropagation()} onClick={() => (whalesOn() ? setWhaleMenu((v) => !v) : patchPanel(id, { whales: true }))}>
+            <Icon name="droplet" size={13} />
+            <span class="tb-word">{tl('Whales')}</span>
+          </button>
+          <Show when={lsAvail()}>
+            <button class="tb" classList={{ on: lsOn() }} data-tip="Long/Short Ratio" onPointerDown={(e) => e.stopPropagation()} onClick={() => patchPanel(id, { lsRatio: !props.panel.lsRatio })}>
+              <span>L/S</span>
+            </button>
+          </Show>
         </Show>
         <Show when={footprintOn()}>
           <span class="sep" />
@@ -2202,6 +2229,9 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
           <Show when={heatOn()}>
             <Heatmap sid={sid} panel={props.panel} gl={chart.gl} box={box} menu={heatMenu()} onMenu={setHeatMenu} />
           </Show>
+          <Show when={whalesOn()}>
+            <WhaleChart sid={sid} panel={props.panel} replayAt={replayAt()} hovered={legend()?.whale ?? null} box={box} menu={whaleMenu()} onMenu={setWhaleMenu} />
+          </Show>
           <Show when={hoveredCell()}>
             {(h) => (
               <FootprintLens cell={h()} box={box} market={market()} />
@@ -2504,6 +2534,10 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
         </div>
         <Show when={tester()?.open && testerBeside()}>{testerView()}</Show>
       </div>
+
+      <Show when={lsOn()}>
+        <LongShortPane market={market()} timeframe={timeframe()} range={lsRange()} onClose={() => patchPanel(id, { lsRatio: false })} />
+      </Show>
 
       <Show when={studyEditing()?.panelId === id && studyEditing()!.id} keyed>
         {(target) => <StudySettings panel={props.panel} target={target} meta={(study) => studies().find((s) => s.id === study)} anchor={box} onClose={() => setStudyEditing(null)} />}

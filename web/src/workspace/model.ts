@@ -14,7 +14,7 @@ const isSectionItem = (v: unknown): v is string => typeof v === 'string' && isSe
 import { allTimeframes, FAVORITE_TIMEFRAMES, isTimeframe, TIMEFRAMES, tfLonger, tfMs } from '../lib/timeframes';
 
 /** What a new panel can be. `tpo` is a preset: a chart drawn as TPO profiles. */
-export type PanelType = 'chart' | 'watchlist' | 'tpo' | 'values' | 'liquidations' | 'flow' | 'signals' | 'alerts' | 'dom' | 'tape' | 'econ' | 'trade' | 'positions';
+export type PanelType = 'chart' | 'watchlist' | 'tpo' | 'values' | 'liquidations' | 'flow' | 'whales' | 'signals' | 'alerts' | 'dom' | 'tape' | 'econ' | 'trade' | 'positions';
 
 /** How a footprint level reads, named as every footprint chart names them. */
 export const FOOTPRINT_MODES: readonly { value: string; label: string }[] = [
@@ -64,8 +64,8 @@ export function tpoFits(period: string, timeframe: string): boolean {
 export type LinkColor = 'green' | 'blue' | 'red' | 'yellow';
 
 export const LINK_COLORS: readonly LinkColor[] = ['green', 'blue', 'red', 'yellow'];
-export const PANEL_TYPES: readonly PanelType[] = ['chart', 'watchlist', 'tpo', 'values', 'dom', 'tape', 'trade', 'positions', 'liquidations', 'flow', 'signals', 'alerts', 'econ'];
-export const PANEL_TITLE: Record<PanelType, string> = { chart: 'Chart', watchlist: 'Watchlist', tpo: 'TPO', values: 'Values', liquidations: 'Liquidations', flow: 'Flow', signals: 'Signal', alerts: 'Alerts', dom: 'DOM', tape: 'Tape', econ: 'US Economic Calendar', trade: 'Trade · Testnet', positions: 'Positions · Testnet' };
+export const PANEL_TYPES: readonly PanelType[] = ['chart', 'watchlist', 'tpo', 'values', 'dom', 'tape', 'trade', 'positions', 'liquidations', 'flow', 'whales', 'signals', 'alerts', 'econ'];
+export const PANEL_TITLE: Record<PanelType, string> = { chart: 'Chart', watchlist: 'Watchlist', tpo: 'TPO', values: 'Values', liquidations: 'Liquidations', flow: 'Flow', whales: 'Whales', signals: 'Signal', alerts: 'Alerts', dom: 'DOM', tape: 'Tape', econ: 'US Economic Calendar', trade: 'Trade · Testnet', positions: 'Positions · Testnet' };
 
 interface PanelBase {
   id: string;
@@ -119,6 +119,11 @@ export interface ChartPanelState extends PanelBase {
   /** The order book heatmap under the candles, and its settings, `key=value;…` (lib/heatmap). */
   heat?: boolean;
   heatSettings?: string;
+  /** Engine-native Whale Watcher marks over the candles, and compact settings `key=value;…` (lib/whale-types). */
+  whales?: boolean;
+  whalesSettings?: string;
+  /** Optional Top-Trader Long/Short Ratio sub-pane beneath the chart. */
+  lsRatio?: boolean;
   /** The strategy tester under the chart, where it has been opened: kept as stored, and read
    *  with every value checked by lib/backtest-state readBacktest before anything uses it. */
   backtest?: unknown;
@@ -180,6 +185,12 @@ export interface FlowPanelState extends PanelBase {
   order: string[];
 }
 
+export interface WhalesPanelState extends PanelBase {
+  type: 'whales';
+  /** Filter and alert settings, read and validated lazily by WhalesPanel (`lib/whale-types`). */
+  cfg?: string;
+}
+
 /** Patterns the server's screener found; see panels/SignalsPanel. */
 export interface SignalsPanelState extends PanelBase {
   type: 'signals';
@@ -216,7 +227,7 @@ export interface PositionsPanelState extends PanelBase {
   type: 'positions';
 }
 
-export type Panel = ChartPanelState | WatchlistPanelState | ValuesPanelState | LiquidationsPanelState | FlowPanelState | SignalsPanelState | AlertsPanelState | DomPanelState | TapePanelState | EconPanelState | TradePanelState | PositionsPanelState;
+export type Panel = ChartPanelState | WatchlistPanelState | ValuesPanelState | LiquidationsPanelState | FlowPanelState | WhalesPanelState | SignalsPanelState | AlertsPanelState | DomPanelState | TapePanelState | EconPanelState | TradePanelState | PositionsPanelState;
 
 export interface SplitNode {
   kind: 'split';
@@ -331,8 +342,8 @@ export function newPanel(type: PanelType, from?: Partial<Pick<PanelBase, 'link' 
     case 'econ':
       return { ...base, type, scope: 'all' };
     case 'trade':
-      return { ...base, type };
     case 'positions':
+    case 'whales':
       return { ...base, type };
   }
 }
@@ -427,6 +438,9 @@ function readPanel(id: string, raw: unknown): Panel | null {
     p.heat = raw.heat === true;
     // Every setting and every exchange of Aggregate: some 300 characters, with room.
     if (typeof raw.heatSettings === 'string' && raw.heatSettings.length <= 2_000) p.heatSettings = raw.heatSettings;
+    p.whales = raw.whales === true;
+    if (typeof raw.whalesSettings === 'string' && raw.whalesSettings.length <= 400) p.whalesSettings = raw.whalesSettings;
+    if (raw.lsRatio === true) p.lsRatio = true;
     p.paneWeights = str(raw.paneWeights, '');
     // A TPO panel from before TPO was a chart style keeps its weekly split, as
     // does a chart saved while TPO was an on/off switch.
@@ -479,6 +493,8 @@ function readPanel(id: string, raw: unknown): Panel | null {
   } else if (p.type === 'flow') {
     if (typeof raw.coin === 'string' && /^[A-Z0-9]{1,20}$/.test(raw.coin)) p.coin = raw.coin;
     if (Array.isArray(raw.order)) p.order = [...new Set(raw.order.filter((c: unknown): c is string => typeof c === 'string' && /^[A-Z0-9]{1,20}$/.test(c)))].slice(0, 20);
+  } else if (p.type === 'whales' && typeof raw.cfg === 'string' && raw.cfg.length <= 600) {
+    p.cfg = raw.cfg;
   } else if (p.type === 'signals') {
     if (raw.side === 'bear' || raw.side === 'bull') p.side = raw.side;
     if (raw.view === 'record') p.view = 'record';

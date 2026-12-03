@@ -109,7 +109,7 @@ fn apply(side: &mut Side, levels: Option<&Value>) {
 impl Book {
     /// The book from a snapshot, and the changes heard while it was asked for:
     /// those it already holds dropped, the rest applied if they follow on from it.
-    fn snapshot(&mut self, body: &Value, buffered: &[Value]) -> bool {
+    pub(crate) fn snapshot(&mut self, body: &Value, buffered: &[Value]) -> bool {
         let Some(id) = body.get("lastUpdateId").and_then(Value::as_i64) else { return false };
         (self.bids, self.asks, self.last, self.at_snapshot) = (Side::new(), Side::new(), None, false);
         apply(&mut self.bids, body.get("bids"));
@@ -138,7 +138,7 @@ impl Book {
     }
 
     /// A change from the stream: false when one was missed and the book is no longer whole.
-    fn change(&mut self, change: &Value) -> bool {
+    pub(crate) fn change(&mut self, change: &Value) -> bool {
         let Some(last) = self.last else { return false };
         let (Some(to), Some(prev)) = (change.get("u").and_then(Value::as_i64), change.get("pu").and_then(Value::as_i64)) else { return true };
         if to <= last {
@@ -155,9 +155,27 @@ impl Book {
         true
     }
 
-    fn mid(&self) -> Option<f64> {
+    pub(crate) fn mid(&self) -> Option<f64> {
         let (bid, ask) = (*self.bids.keys().next_back()?, *self.asks.keys().next()?);
         (bid < ask).then(|| (bid + ask) as f64 / 200.0)
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.last.is_some()
+    }
+
+    pub(crate) fn bids(&self) -> &Side {
+        &self.bids
+    }
+
+    pub(crate) fn asks(&self) -> &Side {
+        &self.asks
+    }
+
+    pub(crate) fn trim_far(&mut self, mid: f64, reach: f64) {
+        let (lo, hi) = (((mid * (1.0 - reach)) * 100.0) as i64, ((mid * (1.0 + reach)) * 100.0) as i64);
+        self.bids.retain(|p, _| *p >= lo);
+        self.asks.retain(|p, _| *p <= hi);
     }
 
     /// The book summed into rows of STEP around the price: a column, or none while it is not whole.
@@ -254,6 +272,19 @@ impl Heatmap {
             }
         }
         done
+    }
+
+    /// Flush open fine and minute heatmap blocks to Postgres on graceful shutdown.
+    pub async fn flush(&self) {
+        let open: Vec<(Res, Vec<Column>)> = match self.open.lock() {
+            Ok(o) => vec![(FINE, o.fine.clone()), (MINUTE, o.minute.clone())],
+            Err(_) => return,
+        };
+        for (res, block) in open {
+            if let Err(e) = write(&self.pool, res, &block).await {
+                tracing::warn!(error = %e, "flushing heatmap columns on shutdown");
+            }
+        }
     }
 }
 
@@ -407,9 +438,9 @@ pub async fn columns(State(state): State<AppState>, Query(ask): Query<Ask>) -> A
     let span = res.block * res.ms;
     let client = state.pool.get().await?;
     let (k0, k1) = (ask.from.div_euclid(res.ms), ask.to.div_euclid(res.ms));
-    let mut held: BTreeMap<i64, Column> = BTreeMap::new();
     // What was recorded, and at minutes the bands of Binance's archive behind it, where nothing was.
     let markets: &[&str] = if res.ms == MINUTE.ms { &[MARKET, crate::heatmap_history::BANDS] } else { &[MARKET] };
+    let mut raw_blocks: Vec<Vec<u8>> = Vec::new();
     for market in markets {
         let rows = client
             .query(
@@ -417,12 +448,26 @@ pub async fn columns(State(state): State<AppState>, Query(ask): Query<Ask>) -> A
                 &[market, &(res.ms as i32), &(ask.from - span), &ask.to],
             )
             .await?;
-        for c in rows.iter().filter_map(|r| unpack(r.get::<_, &[u8]>(0))).flatten().filter(|c| (k0..=k1).contains(&c.k)) {
-            held.entry(c.k).or_insert(c);
+        for r in rows {
+            raw_blocks.push(r.get::<_, Vec<u8>>(0));
         }
     }
-    let held: Vec<Column> = held.into_values().collect();
-    let body = pack(&heat::fold(&held, ask.every / res.ms));
+    drop(client);
+    let step_cols = ask.every / res.ms;
+    let body = tokio::task::spawn_blocking(move || {
+        let mut held: BTreeMap<i64, Column> = BTreeMap::new();
+        for blob in &raw_blocks {
+            if let Some(cols) = unpack(blob) {
+                for c in cols.into_iter().filter(|c| (k0..=k1).contains(&c.k)) {
+                    held.entry(c.k).or_insert(c);
+                }
+            }
+        }
+        let held: Vec<Column> = held.into_values().collect();
+        pack(&heat::fold(&held, step_cols))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("heatmap fold join error: {e}"))?;
     Ok(([(header::CONTENT_TYPE, "application/octet-stream"), (header::HeaderName::from_static("x-heat-step"), STEP.to_string().as_str()), (header::CACHE_CONTROL, "no-store")], body).into_response())
 }
 

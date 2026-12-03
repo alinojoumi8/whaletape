@@ -298,6 +298,79 @@ impl Catalog {
         state.as_ref().is_some_and(|c| c.by_venue.iter().flat_map(|(_, p)| p).any(|p| p.kind == "perp" && (p.base == coin || coin_of(&p.symbol) == coin)))
     }
 
+    /// Whether any tradable exchange venue in the catalogue lists `coin` (spot or perp).
+    pub async fn lists_coin(&self, coin: &str) -> bool {
+        let coin = coin.trim().to_ascii_uppercase();
+        if coin.is_empty() {
+            return false;
+        }
+        self.get().await;
+        let state = self.state.lock().await;
+        state.as_ref().is_some_and(|c| lists_coin_from(&c.by_venue, &coin))
+    }
+
+    /// Resolve the best canonical market id (e.g. `hyperliquid-perp:BTCUSD`,
+    /// `binance-perp:BTCUSDT`) for `(venue_id, coin)` from the live catalogue.
+    pub async fn resolve_venue_market(&self, venue_id: &str, coin: &str) -> Option<String> {
+        let coin = coin.trim().to_ascii_uppercase();
+        if coin.is_empty() {
+            return None;
+        }
+        self.get().await;
+        let state = self.state.lock().await;
+        state.as_ref().and_then(|c| resolve_venue_market_from(&c.by_venue, venue_id, &coin))
+    }
+
+    /// Resolve up to one best USD/USDT/USDC market per `(venue, coin)` across every
+    /// streamable spot and perpetual venue in the catalogue, ranked by 24h turnover.
+    pub async fn markets_for_coins(&self, coins: &[String]) -> Vec<String> {
+        self.get().await;
+        let state = self.state.lock().await;
+        let Some(cached) = state.as_ref() else { return Vec::new() };
+        let wanted: std::collections::HashSet<&str> = coins.iter().map(|c| c.as_str()).collect();
+        let mut out = Vec::new();
+        for (venue, products) in &cached.by_venue {
+            if crate::trades::stream_urls(*venue).is_empty() {
+                continue;
+            }
+            let mut best_by_coin: HashMap<&str, (&str, f64, u8)> = HashMap::new();
+            for p in products {
+                if !matches!(p.quote.as_str(), "USDT" | "USD" | "USDC") {
+                    continue;
+                }
+                let base_upper = p.base.as_str();
+                let sym_coin = coin_of(&p.symbol);
+                let matched = wanted
+                    .get(base_upper)
+                    .or_else(|| wanted.get(sym_coin))
+                    .or_else(|| base_upper.strip_prefix("1000").and_then(|c| wanted.get(c)))
+                    .or_else(|| base_upper.strip_prefix('k').and_then(|c| wanted.get(c)))
+                    .copied();
+                let Some(coin) = matched else { continue };
+                let quote_rank: u8 = match p.quote.as_str() {
+                    "USDT" => 3,
+                    "USD" => 2,
+                    "USDC" => 1,
+                    _ => 0,
+                };
+                let vol = p.quote_volume_24h.unwrap_or(0.0);
+                let replace = match best_by_coin.get(coin) {
+                    None => true,
+                    Some((_, prev_vol, prev_rank)) => (vol > *prev_vol + 1.0) || ((vol - *prev_vol).abs() <= 1.0 && quote_rank > *prev_rank),
+                };
+                if replace {
+                    best_by_coin.insert(coin, (&p.market, vol, quote_rank));
+                }
+            }
+            for (_, (market, _, _)) in best_by_coin {
+                out.push(market.to_string());
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// The serialised catalogue, read again when older than the TTL — which
     /// `keep_fresh` sees to first.
     pub async fn get(&self) -> Arc<Bytes> {
@@ -394,13 +467,131 @@ fn compress(plain: &[u8]) -> Vec<u8> {
     out
 }
 
+fn product_matches_coin(p: &Product, coin: &str) -> bool {
+    p.base == coin
+        || coin_of(&p.symbol) == coin
+        || p.base.strip_prefix("1000") == Some(coin)
+        || p.native.as_deref().and_then(|n| n.strip_prefix('k')).is_some_and(|c| c.eq_ignore_ascii_case(coin))
+}
+
+fn lists_coin_from(by_venue: &[(Venue, Vec<Product>)], coin: &str) -> bool {
+    if coin.is_empty() {
+        return false;
+    }
+    by_venue
+        .iter()
+        .filter(|(venue, _)| *venue != Venue::Index)
+        .flat_map(|(_, products)| products)
+        .any(|p| product_matches_coin(p, coin))
+}
+
+fn resolve_venue_market_from(by_venue: &[(Venue, Vec<Product>)], venue_id: &str, coin: &str) -> Option<String> {
+    if coin.is_empty() {
+        return None;
+    }
+    let (_, products) = by_venue.iter().find(|(v, _)| v.id() == venue_id)?;
+    let mut best: Option<(&str, bool, f64, u8)> = None;
+    for p in products {
+        if !matches!(p.quote.as_str(), "USDT" | "USD" | "USDC") || !product_matches_coin(p, coin) {
+            continue;
+        }
+        let exact = p.base == coin || coin_of(&p.symbol) == coin;
+        let quote_rank: u8 = match p.quote.as_str() {
+            "USDT" => 3,
+            "USD" => 2,
+            "USDC" => 1,
+            _ => 0,
+        };
+        let vol = p.quote_volume_24h.unwrap_or(0.0);
+        let replace = match best {
+            None => true,
+            Some((_, prev_exact, prev_vol, prev_rank)) => {
+                (exact && !prev_exact)
+                    || (exact == prev_exact && ((vol > prev_vol + 1.0) || ((vol - prev_vol).abs() <= 1.0 && quote_rank > prev_rank)))
+            }
+        };
+        if replace {
+            best = Some((p.market.as_str(), exact, vol, quote_rank));
+        }
+    }
+    best.map(|(market, _, _, _)| market.to_string())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn prod(venue: Venue, market: &str, symbol: &str, base: &str, quote: &str, native: Option<&str>, vol: Option<f64>) -> Product {
+        Product {
+            market: market.to_string(),
+            venue: venue.id(),
+            symbol: symbol.to_string(),
+            base: base.to_string(),
+            quote: quote.to_string(),
+            kind: venue.kind().as_str(),
+            native: native.map(str::to_string),
+            name: None,
+            price_decimals: None,
+            quote_volume_24h: vol,
+            last_price: None,
+            change_pct: None,
+            class: None,
+        }
+    }
+
     #[test]
     fn a_coin_is_its_symbol_less_the_quote() {
         assert_eq!(super::coin_of("BTCUSDT"), "BTC");
         assert_eq!(super::coin_of("1000PEPEUSDC"), "1000PEPE");
         assert_eq!(super::coin_of("ETHUSD"), "ETH");
         assert_eq!(super::coin_of("USDT"), "USDT", "a bare quote stays itself");
+    }
+
+    #[test]
+    fn lists_coin_and_resolves_canonical_venue_markets() {
+        let by_venue = vec![
+            (
+                Venue::BinancePerp,
+                vec![
+                    prod(Venue::BinancePerp, "binance-perp:BTCUSDT", "BTCUSDT", "BTC", "USDT", None, Some(10_000_000.0)),
+                    prod(Venue::BinancePerp, "binance-perp:1000PEPEUSDT", "1000PEPEUSDT", "1000PEPE", "USDT", None, Some(5_000_000.0)),
+                    prod(Venue::BinancePerp, "binance-perp:KASUSDT", "KASUSDT", "KAS", "USDT", None, Some(1_000_000.0)),
+                ],
+            ),
+            (
+                Venue::HyperliquidPerp,
+                vec![
+                    prod(Venue::HyperliquidPerp, "hyperliquid-perp:BTCUSD", "BTCUSD", "BTC", "USD", Some("BTC"), Some(8_000_000.0)),
+                    prod(Venue::HyperliquidPerp, "hyperliquid-perp:KPEPEUSD", "KPEPEUSD", "KPEPE", "USD", Some("kPEPE"), Some(2_000_000.0)),
+                ],
+            ),
+            (
+                Venue::DeribitPerp,
+                vec![
+                    prod(Venue::DeribitPerp, "deribit-perp:BTCUSD", "BTCUSD", "BTC", "USD", Some("BTC-PERPETUAL"), Some(2_200_000_000.0)),
+                    prod(Venue::DeribitPerp, "deribit-perp:BTCUSDC", "BTCUSDC", "BTC", "USDC", Some("BTC_USDC-PERPETUAL"), Some(150_000_000.0)),
+                    prod(Venue::DeribitPerp, "deribit-perp:SOLUSDC", "SOLUSDC", "SOL", "USDC", Some("SOL_USDC-PERPETUAL"), Some(680_000_000.0)),
+                ],
+            ),
+            (
+                Venue::Index,
+                vec![prod(Venue::Index, "index:TOTAL", "TOTAL", "TOTAL", "USD", None, None)],
+            ),
+        ];
+
+        assert!(lists_coin_from(&by_venue, "BTC"));
+        assert!(lists_coin_from(&by_venue, "PEPE"));
+        assert!(lists_coin_from(&by_venue, "1000PEPE"));
+        assert!(lists_coin_from(&by_venue, "SOL"));
+        assert!(!lists_coin_from(&by_venue, "FAKECOIN999"));
+        assert!(!lists_coin_from(&by_venue, "AS"), "KAS must not match AS via k-prefix");
+        assert!(!lists_coin_from(&by_venue, "TOTAL"), "index series are not tradable coins");
+
+        assert_eq!(resolve_venue_market_from(&by_venue, "hyperliquid-perp", "BTC").as_deref(), Some("hyperliquid-perp:BTCUSD"));
+        assert_eq!(resolve_venue_market_from(&by_venue, "hyperliquid-perp", "PEPE").as_deref(), Some("hyperliquid-perp:KPEPEUSD"));
+        assert_eq!(resolve_venue_market_from(&by_venue, "deribit-perp", "BTC").as_deref(), Some("deribit-perp:BTCUSD"));
+        assert_eq!(resolve_venue_market_from(&by_venue, "deribit-perp", "SOL").as_deref(), Some("deribit-perp:SOLUSDC"));
+        assert_eq!(resolve_venue_market_from(&by_venue, "binance-perp", "BTC").as_deref(), Some("binance-perp:BTCUSDT"));
+        assert_eq!(resolve_venue_market_from(&by_venue, "binance-perp", "FAKECOIN999"), None);
     }
 }

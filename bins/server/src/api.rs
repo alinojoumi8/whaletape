@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -13,7 +13,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tradoor_store::DataDir;
 
-use crate::{account, alerts, catalog::Catalog, drawings, econ, favourites, flow, footprint, footprint_history, heatmap, indices, journal, limits, liquidations, open_interest, relay, session, signals, telegram, training, workspaces};
+use crate::{account, alerts, catalog::Catalog, drawings, econ, favourites, flow, footprint, footprint_history, heatmap, indices, journal, limits, liquidations, long_short, open_interest, relay, session, signals, telegram, training, whale_hyperliquid, whales, workspaces};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -35,6 +35,12 @@ pub struct AppState {
     pub open_interest: Option<Arc<open_interest::Recorder>>,
     /// The net taker flow of the markets followed.
     pub flow: Option<Arc<flow::Flow>>,
+    /// Server-side cross-venue whale watcher & 48h history.
+    pub whales: Option<Arc<whales::Whales>>,
+    /// Keyless Hyperliquid tracked whale positions & resting orders.
+    pub hl_whales: Option<Arc<whale_hyperliquid::HyperliquidWhales>>,
+    /// Multi-venue Top-Trader Long/Short Account Ratio aggregator.
+    pub long_short: Arc<long_short::LongShort>,
     /// Absent when no Telegram bot token was given.
     pub telegram: Option<Arc<telegram::Telegram>>,
     /// The exchanges' market data, for browsers on networks that block them.
@@ -49,6 +55,8 @@ pub struct AppState {
     pub sessions: Arc<session::Sessions>,
     /// The US economic calendar, read in the background.
     pub econ: Arc<econ::Calendar>,
+    /// Broadcasts `true` on SIGINT/SIGTERM so long-lived SSE streams close immediately.
+    pub shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 /// An error with the status it answers with. The message goes to the client,
@@ -181,6 +189,12 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/telegram/{chat_id}", delete(telegram::unlink))
         .route("/liquidations/{ticker}", get(liquidations::stats))
         .route("/liquidations/{ticker}/live", get(liquidations::live))
+        .route("/whales", get(whales::list))
+        .route("/whales/live", get(whales::live))
+        .route("/whales/positions", get(whale_positions))
+        .route("/whales/watch", get(whales::get_watches))
+        .route("/whales/watch/{coin}", axum::routing::put(whales::set_watch))
+        .route("/long-short", get(long_short_ratio))
         .route("/open-interest", get(open_interest::candles))
         .route("/index/candles", get(indices::candles))
         .route("/index/latest", get(indices::latest))
@@ -291,6 +305,36 @@ async fn history(State(state): State<AppState>) -> ApiResult<Json<serde_json::Va
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!({ "markets": markets })))
+}
+
+#[derive(serde::Deserialize)]
+struct PositionsQuery {
+    coin: Option<String>,
+}
+
+async fn whale_positions(State(state): State<AppState>, Query(q): Query<PositionsQuery>) -> ApiResult<Json<serde_json::Value>> {
+    let coin = q.coin.as_deref().map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty());
+    if let Some(c) = &coin {
+        if !whales::valid_coin(c) {
+            return Err(ApiError::bad_request("coin must be 1 to 20 uppercase letters/digits, like BTC"));
+        }
+    }
+    let Some(hl) = state.hl_whales.as_ref() else {
+        return Ok(Json(json!({ "trackedWallets": 0, "updatedAt": 0, "hlp": null, "positions": [], "orders": [] })));
+    };
+    Ok(Json(hl.snapshot(coin.as_deref())))
+}
+
+#[derive(serde::Deserialize)]
+struct LongShortQuery {
+    coin: Option<String>,
+    period: Option<String>,
+}
+
+async fn long_short_ratio(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<LongShortQuery>) -> ApiResult<Response> {
+    let coin = q.coin.as_deref().unwrap_or("").trim().to_ascii_uppercase();
+    let period = q.period.as_deref().unwrap_or("5m").trim();
+    state.long_short.fetch_cached(&coin, period, &state.catalog, &headers).await
 }
 
 #[cfg(test)]

@@ -19,26 +19,23 @@
 //! followers was here in the last two weeks; then its streams are closed, so
 //! what the server reads stays what someone wants.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::time::{sleep, sleep_until, Instant};
-use tokio_tungstenite::tungstenite::Message;
+use tokio::time::{sleep, Instant};
 use tradoor_core::format::{format_price, format_turnover};
 use tradoor_store::now_ms;
-use tradoor_venues::{MarketRef, Venue};
+use tradoor_venues::MarketRef;
 
 use crate::api::{owner, ApiError, ApiResult, AppState};
 use crate::catalog::Catalog;
-use crate::dns::Doh;
 use crate::telegram::{self, Telegram};
-use crate::trades::{self, Print};
+use crate::trade_hub::{NormalizedTrade, TradeHub};
 
 /// The markets followed, and what a minute's flow is measured against on each
 /// until the reader says otherwise. The sizes differ by two orders of magnitude
@@ -90,10 +87,6 @@ const KEPT_MS: i64 = 48 * 3_600_000;
 const WEIGH: Duration = Duration::from_secs(5);
 /// How often minutes are written down, and the readers' settings read back.
 const FLUSH: Duration = Duration::from_secs(10);
-const RETRY_SECS: [u64; 5] = [1, 3, 5, 10, 30];
-const SILENCE: Duration = Duration::from_secs(90);
-const NO_TRADES: Duration = Duration::from_secs(150);
-const PING: Duration = Duration::from_secs(15);
 /// Crossings kept per reader.
 const EVENTS_KEPT: i64 = 500;
 /// A threshold below this is noise, and above it is nobody's alert.
@@ -143,13 +136,6 @@ fn round_size(usd: f64) -> f64 {
     power * if lead < 1.5 { 1.0 } else if lead < 3.5 { 2.0 } else if lead < 7.5 { 5.0 } else { 10.0 }
 }
 
-/// What a trade was worth. Everywhere but OKX's swaps a size is coins, and the
-/// money is price times size; there it is contracts of a hundredth of a coin,
-/// so a print of fifty is half a coin and not fifty of them.
-fn notional(venue: Venue, price: f64, qty: f64, contract: f64) -> f64 {
-    if venue == Venue::OkxPerp { price * qty * contract } else { price * qty }
-}
-
 /// A coin recorded besides BTC: on which markets, and whether it is one of
 /// those followed always.
 #[derive(Clone, Debug)]
@@ -188,11 +174,10 @@ impl Live {
 
 pub struct Flow {
     pool: deadpool_postgres::Pool,
-    doh: Arc<Doh>,
+    /// Shared multiplexed per-venue trade stream hub.
+    hub: Arc<TradeHub>,
     /// The exchanges' own names for the markets followed.
     catalog: Arc<Catalog>,
-    /// Reaches the exchanges past a blocked resolver, for what is not streamed.
-    http: reqwest::Client,
     telegram: Option<Arc<Telegram>>,
     /// Per market, the minute in hand. Written down every few seconds.
     live: Mutex<HashMap<String, Live>>,
@@ -202,43 +187,72 @@ pub struct Flow {
     watches: Mutex<Vec<Watch>>,
     /// Markets already reported, per reader and side, until the flow calms.
     said: Mutex<HashMap<(String, String, bool), ()>>,
-    /// The coins in one contract, where a size is counted in contracts.
-    contracts: Mutex<HashMap<String, f64>>,
     /// The coins recorded besides BTC, as last read from `flow_follow`.
     coins: Mutex<Vec<Followed>>,
-    /// The stream reading each market followed, to close when it is not.
-    streams: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    /// Fast membership set of markets currently tracked by `Flow`.
+    followed_set: Mutex<HashSet<String>>,
     /// What a minute's flow usually comes to on each market, over the last day.
     typical: Mutex<HashMap<String, f64>>,
 }
 
 impl Flow {
-    pub fn start(pool: deadpool_postgres::Pool, doh: Arc<Doh>, catalog: Arc<Catalog>, telegram: Option<Arc<Telegram>>) -> Arc<Self> {
-        let http = reqwest::Client::builder().dns_resolver(doh.resolver()).timeout(Duration::from_secs(20)).build().unwrap_or_default();
+    pub fn start(pool: deadpool_postgres::Pool, hub: Arc<TradeHub>, catalog: Arc<Catalog>, telegram: Option<Arc<Telegram>>) -> Arc<Self> {
+        let initial = btc_markets();
+        let initial_set: HashSet<String> = initial.iter().cloned().collect();
         let flow = Arc::new(Self {
             pool,
-            doh,
+            hub: hub.clone(),
             catalog,
-            http,
             telegram,
             live: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             watches: Mutex::new(Vec::new()),
             said: Mutex::new(HashMap::new()),
-            contracts: Mutex::new(HashMap::new()),
             coins: Mutex::new(Vec::new()),
-            streams: Mutex::new(HashMap::new()),
+            followed_set: Mutex::new(initial_set),
             typical: Mutex::new(HashMap::new()),
         });
-        if let Ok(mut streams) = flow.streams.lock() {
-            for market in btc_markets() {
-                streams.insert(market.clone(), tokio::spawn(follow(market, flow.clone())).abort_handle());
-            }
-        }
+        let listener = flow.clone();
+        hub.register(
+            "flow",
+            Arc::new(move |t: &NormalizedTrade| {
+                if !listener.is_followed(&t.market) {
+                    return;
+                }
+                // An exchange's clock can be a little ahead; the minute a
+                // trade lands in is ours, so the panel and the table agree.
+                listener.record(&t.market, t.price, t.buy, t.usd, now_ms());
+            }),
+        );
+        hub.set_markets("flow", initial.clone());
         tokio::spawn(keep(flow.clone()));
         tokio::spawn(weigh(flow.clone()));
-        tracing::info!(markets = ?btc_markets(), "watching flow");
+        tracing::info!(markets = ?initial, "watching flow");
         flow
+    }
+
+    fn is_followed(&self, market: &str) -> bool {
+        self.followed_set.lock().is_ok_and(|s| s.contains(market))
+    }
+
+    /// Coins currently followed by `Flow` (always BTC, plus permanent & reader-followed coins).
+    pub fn followed_coins(&self) -> Vec<String> {
+        let mut out = vec![ALWAYS.to_string()];
+        if let Ok(coins) = self.coins.lock() {
+            for c in coins.iter() {
+                if !out.contains(&c.coin) {
+                    out.push(c.coin.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Flush buffered flow minutes to Postgres on graceful shutdown.
+    pub async fn flush(&self) {
+        if let Err(e) = write_minutes(self).await {
+            tracing::warn!(error = %e, "flushing flow minutes on shutdown");
+        }
     }
 
     /// How many coins readers asked for are recorded now: the server's room is `MAX_COINS`.
@@ -302,20 +316,10 @@ impl Flow {
             *held = coins;
         }
         let wanted = self.followed();
-        let Ok(mut streams) = self.streams.lock() else { return Ok(()) };
-        streams.retain(|market, stream| {
-            let keep = wanted.contains(market);
-            if !keep {
-                stream.abort();
-                tracing::info!(market, "flow no longer followed");
-            }
-            keep
-        });
-        for market in wanted {
-            if !streams.contains_key(&market) {
-                streams.insert(market.clone(), tokio::spawn(follow(market, self.clone())).abort_handle());
-            }
+        if let Ok(mut set) = self.followed_set.lock() {
+            *set = wanted.iter().cloned().collect();
         }
+        self.hub.set_markets("flow", wanted);
         Ok(())
     }
 
@@ -346,7 +350,7 @@ impl Flow {
     }
 
     /// One trade, counted to the side that took it.
-    fn record(&self, market: &str, print: &Print<'_>, usd: f64, at: i64) {
+    fn record(&self, market: &str, price: f64, buy: bool, usd: f64, at: i64) {
         let Ok(mut live) = self.live.lock() else { return };
         let entry = live.entry(market.to_string()).or_default();
         let minute = at - at.rem_euclid(60_000);
@@ -354,39 +358,20 @@ impl Flow {
             entry.minute = minute;
             (entry.buy, entry.sell, entry.trades) = (0.0, 0.0, 0);
         }
-        if print.buy {
+        if buy {
             entry.buy += usd;
         } else {
             entry.sell += usd;
         }
         entry.trades += 1;
-        entry.price = print.price;
-        entry.recent.push_back((at, if print.buy { usd } else { -usd }));
+        entry.price = price;
+        entry.recent.push_back((at, if buy { usd } else { -usd }));
         while entry.recent.front().is_some_and(|(t, _)| *t < at - WINDOW_MS) {
             entry.recent.pop_front();
         }
         if let Ok(mut pending) = self.pending.lock() {
             pending.insert((market.to_string(), minute), (entry.buy, entry.sell, entry.trades, entry.price));
         }
-    }
-
-    /// The coins in one OKX swap contract, asked for once and kept: a size
-    /// there is contracts, and a hundredth of a coin is not a coin.
-    async fn contract_size(&self, native: &str) -> f64 {
-        if let Some(size) = self.contracts.lock().ok().and_then(|c| c.get(native).copied()) {
-            return size;
-        }
-        let sizes = async {
-            let body = self.http.get("https://www.okx.com/api/v5/public/instruments?instType=SWAP").send().await.ok()?.text().await.ok()?;
-            Some(crate::liquidations::parse_okx_sizes(&serde_json::from_str::<Value>(&body).ok()?))
-        }
-        .await
-        .unwrap_or_default();
-        let size = sizes.get(native).copied().unwrap_or(1.0);
-        if let Ok(mut held) = self.contracts.lock() {
-            held.extend(sizes);
-        }
-        size
     }
 
     /// The flow of the last minute on each market followed, with the last price.
@@ -401,82 +386,6 @@ impl Flow {
                 (market, entry.map_or(0.0, |e| e.delta(since)), entry.map_or(0.0, |e| e.price))
             })
             .collect()
-    }
-}
-
-/// Keeps one exchange connected for as long as the server runs.
-async fn follow(market: String, flow: Arc<Flow>) {
-    let Some(venue) = MarketRef::parse(&market).map(|m| m.venue) else { return };
-    let urls = trades::stream_urls(venue);
-    if urls.is_empty() {
-        return;
-    }
-    let (mut attempt, mut at) = (0, 0);
-    loop {
-        let url = urls[at % urls.len()];
-        if let Err(e) = session(&market, venue, url, &flow).await {
-            tracing::warn!(venue = venue.id(), url, error = %e, "flow stream lost");
-            sleep(Duration::from_secs(RETRY_SECS[attempt.min(RETRY_SECS.len() - 1)])).await;
-            (attempt, at) = (attempt + 1, at + 1);
-        } else {
-            attempt = 0;
-        }
-    }
-}
-
-async fn session(market: &str, venue: Venue, url: &str, flow: &Flow) -> anyhow::Result<()> {
-    let symbol = MarketRef::parse(market).map(|m| m.symbol).unwrap_or_default();
-    // Asked for in the exchange's own name, and answered in it: OKX says
-    // BTC-USDT-SWAP, Hyperliquid BTC, Kraken PF_XBTUSD.
-    let theirs = if trades::renames(venue) {
-        flow.catalog.native_names(venue, std::slice::from_ref(&symbol)).await.get(&symbol).cloned().unwrap_or_else(|| symbol.clone())
-    } else {
-        symbol.clone()
-    };
-    // What one contract holds, where a size is not coins.
-    let contract = if venue == Venue::OkxPerp { flow.contract_size(&theirs).await } else { 1.0 };
-
-    let connect = flow.doh.connect_ws(url);
-    let mut ws = tokio::time::timeout(Duration::from_secs(15), connect).await.map_err(|_| anyhow::anyhow!("connecting timed out"))??;
-    for frame in trades::subscribe(venue, std::slice::from_ref(&theirs)) {
-        ws.send(Message::text(frame)).await?;
-    }
-    tracing::info!(venue = venue.id(), symbol = %theirs, contract, "reading flow");
-    let (mut heard, mut traded) = (Instant::now(), Instant::now());
-    let mut ping = tokio::time::interval(PING);
-    loop {
-        tokio::select! {
-            frame = ws.next() => {
-                let Some(frame) = frame else { return Ok(()) };
-                heard = Instant::now();
-                let text = match frame? {
-                    Message::Text(text) => text.to_string(),
-                    Message::Close(_) => return Ok(()),
-                    _ => continue,
-                };
-                let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
-                // The borrowed symbols live as long as the frame does.
-                let mut prints = Vec::new();
-                trades::read_prints(venue, &value, &mut prints);
-                let now = now_ms();
-                for print in &prints {
-                    if print.symbol != theirs {
-                        continue;
-                    }
-                    traded = Instant::now();
-                    // An exchange's clock can be a little ahead; the minute a
-                    // trade lands in is ours, so the panel and the table agree.
-                    flow.record(market, print, notional(venue, print.price, print.qty, contract), now);
-                }
-            }
-            _ = ping.tick() => {
-                if let Some(frame) = trades::ping(venue) {
-                    ws.send(Message::text(frame)).await?;
-                }
-            }
-            () = sleep_until(heard + SILENCE) => anyhow::bail!("nothing heard for {} seconds", SILENCE.as_secs()),
-            () = sleep_until(traded + NO_TRADES) => anyhow::bail!("no trade in {} seconds", NO_TRADES.as_secs()),
-        }
     }
 }
 
@@ -847,6 +756,8 @@ pub async fn watch(State(state): State<AppState>, headers: HeaderMap, Path(marke
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trades;
+    use tradoor_venues::Venue;
 
     #[test]
     fn each_market_is_measured_against_its_own_size() {
@@ -879,38 +790,39 @@ mod tests {
 
     #[test]
     fn a_contract_is_not_a_coin() {
-        assert_eq!(notional(Venue::BinancePerp, 80_000.0, 0.5, 1.0), 40_000.0);
-        assert_eq!(notional(Venue::OkxPerp, 80_000.0, 50.0, 0.01), 40_000.0, "fifty contracts of a hundredth of a coin");
+        let notional = |v: Venue, p: f64, q: f64, c: Option<f64>| trades::normalized_coins(v, "BTCUSDT", p, q, c).map(|coins| coins * p);
+        assert_eq!(notional(Venue::BinancePerp, 80_000.0, 0.5, None), Some(40_000.0));
+        assert_eq!(notional(Venue::OkxPerp, 80_000.0, 50.0, Some(0.01)), Some(40_000.0), "fifty contracts of a hundredth of a coin");
+        assert_eq!(notional(Venue::OkxPerp, 80_000.0, 50.0, None), None, "missing contract multiplier fails closed");
         for venue in [Venue::KrakenPerp, Venue::HyperliquidPerp, Venue::BitgetPerp, Venue::KrakenSpot] {
-            assert_eq!(notional(venue, 80_000.0, 0.5, 1.0), 40_000.0, "{} counts its sizes in coins", venue.id());
+            assert_eq!(notional(venue, 80_000.0, 0.5, None), Some(40_000.0), "{} counts its sizes in coins", venue.id());
         }
     }
 
     #[test]
     fn the_window_slides_and_counts_each_side() {
         let doh = crate::dns::Doh::new().unwrap();
+        let catalog = Arc::new(crate::catalog::Catalog::new("https://api.binance.com".into(), &doh).unwrap());
+        let hub = TradeHub::inert(doh, catalog.clone());
         let flow = Flow {
             pool: deadpool_postgres::Config { url: Some("postgres://nobody@127.0.0.1:1/none".into()), ..Default::default() }
                 .create_pool(Some(deadpool_postgres::Runtime::Tokio1), tokio_postgres::NoTls)
                 .unwrap(),
-            catalog: Arc::new(crate::catalog::Catalog::new("https://api.binance.com".into(), &doh).unwrap()),
-            http: reqwest::Client::new(),
-            doh,
+            hub,
+            catalog,
             telegram: None,
             live: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             watches: Mutex::new(Vec::new()),
             said: Mutex::new(HashMap::new()),
-            contracts: Mutex::new(HashMap::new()),
             coins: Mutex::new(Vec::new()),
-            streams: Mutex::new(HashMap::new()),
+            followed_set: Mutex::new(HashSet::new()),
             typical: Mutex::new(HashMap::new()),
         };
         let market = "binance-perp:BTCUSDT";
         let at = 1_800_000_000_000;
-        let print = |price: f64, qty: f64, buy: bool| Print { symbol: "BTCUSDT", price, qty, buy, at };
-        flow.record(market, &print(100.0, 30.0, true), 3_000.0, at);
-        flow.record(market, &print(100.0, 10.0, false), 1_000.0, at + 1_000);
+        flow.record(market, 100.0, true, 3_000.0, at);
+        flow.record(market, 100.0, false, 1_000.0, at + 1_000);
         {
             let live = flow.live.lock().unwrap();
             let entry = live.get(market).unwrap();
@@ -919,7 +831,7 @@ mod tests {
             assert_eq!(entry.delta(at + 500), -1_000.0, "the window drops what fell out of it");
         }
         // A trade a minute later starts the minute afresh and slides the window.
-        flow.record(market, &print(100.0, 1.0, true), 100.0, at + 70_000);
+        flow.record(market, 100.0, true, 100.0, at + 70_000);
         let live = flow.live.lock().unwrap();
         let entry = live.get(market).unwrap();
         assert_eq!((entry.buy, entry.sell, entry.trades), (100.0, 0.0, 1), "a new minute counts from nothing");

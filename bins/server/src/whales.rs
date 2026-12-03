@@ -1,0 +1,1669 @@
+//! Server-side Whale Watcher (Track 1 · Phase 1B):
+//! - Consumes normalized public trades from the shared multiplexed `TradeHub` across
+//!   all reachable spot & perpetual venues for BTC, ETH, SOL, flow-followed coins, and
+//!   user Telegram-watched coins.
+//! - Aggregates aggressive prints & multi-level sweeps (220ms window) in memory.
+//! - Ingests large cross-exchange liquidations from `liquidations::Collector::live`.
+//! - Monitors Binance Perp L2 order books for BTC/ETH/SOL on one multiplexed WebSocket
+//!   to detect resting whale walls, absorption, and spoof pulls.
+//! - Persists events via a 1-second batched `UNNEST` writer with 48h rolling retention.
+//! - Serves cached pre-compressed `GET /api/whales`, rate-limited SSE `GET /api/whales/live`,
+//!   and per-owner Telegram whale alerts (`GET/PUT /api/whales/watch`) with a $100K floor
+//!   and 60s per-(owner, coin) cooldown.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::{sleep, sleep_until, Instant};
+use tokio_tungstenite::tungstenite::Message;
+use tradoor_core::format::{format_price, format_turnover};
+use tradoor_store::now_ms;
+use tradoor_venues::{Kind, MarketRef, Venue};
+
+use crate::api::{owner, ApiError, ApiResult, AppState};
+use crate::catalog::Catalog;
+use crate::dns::Doh;
+use crate::flow::Flow;
+use crate::heatmap::Book;
+use crate::liquidations::{self, Answer};
+use crate::telegram::{self, Telegram};
+use crate::trade_hub::{NormalizedTrade, TradeHub};
+
+const DEFAULT_COINS: [&str; 3] = ["BTC", "ETH", "SOL"];
+/// Minimum notional USD captured on the server so clients can filter freely from $50K upward.
+pub const CAPTURE_MIN_USD: f64 = 50_000.0;
+const SWEEP_WINDOW_MS: i64 = 220;
+const SWEEP_MAX_WINDOW_MS: i64 = 1_500;
+/// Rolling history retention: 48 hours.
+const KEPT_MS: i64 = 48 * 3_600_000;
+/// Batched DB write cadence: at most one `UNNEST` insert per second.
+const WRITE_FLUSH: Duration = Duration::from_secs(1);
+const SWEEP_TICK: Duration = Duration::from_millis(150);
+const SYNC_INTERVAL: Duration = Duration::from_secs(30);
+const TRIM_INTERVAL: Duration = Duration::from_secs(3_600);
+/// Local cache TTL for liquidation `(venue, coin) -> canonical market` resolution.
+const LIQ_MARKET_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+/// Pre-compressed query cache TTL for `GET /api/whales`.
+const QUERY_FRESH: Duration = Duration::from_secs(2);
+const MAX_CACHE_KEYS: usize = 64;
+const MAX_QUERY_LIMIT: i64 = 500;
+const DEFAULT_QUERY_LIMIT: i64 = 200;
+const MAX_PENDING_ROWS: usize = 4_096;
+
+/// Hard server-side Telegram whale alert safeguards.
+pub const TELEGRAM_MIN_THRESHOLD: f64 = 100_000.0;
+pub const TELEGRAM_MAX_THRESHOLD: f64 = 1e10;
+pub const TELEGRAM_COOLDOWN_MS: i64 = 60_000;
+const MAX_WATCHED_COINS: usize = 12;
+pub const MAX_WATCHES_PER_OWNER: i64 = 10;
+
+/// Server-side Binance Perp L2 depth tracking — strictly capped to BTC, ETH, SOL.
+struct BookSpec {
+    coin: &'static str,
+    symbol: &'static str,
+    market: &'static str,
+    min_wall_usd: f64,
+    bucket_step: f64,
+}
+
+const BOOK_SPECS: [BookSpec; 3] = [
+    BookSpec { coin: "BTC", symbol: "BTCUSDT", market: "binance-perp:BTCUSDT", min_wall_usd: 500_000.0, bucket_step: 10.0 },
+    BookSpec { coin: "ETH", symbol: "ETHUSDT", market: "binance-perp:ETHUSDT", min_wall_usd: 250_000.0, bucket_step: 1.0 },
+    BookSpec { coin: "SOL", symbol: "SOLUSDT", market: "binance-perp:SOLUSDT", min_wall_usd: 150_000.0, bucket_step: 0.1 },
+];
+
+const BINANCE_DEPTH_URLS: [&str; 2] = ["wss://fstream.binance.com/public/ws", "wss://fstream.binance.com/ws"];
+const RETRY_SECS: [u64; 5] = [1, 3, 5, 10, 30];
+const BOOK_SILENCE: Duration = Duration::from_secs(30);
+
+/// Normalized whale event matching frontend `WhaleEvent` JSON schema 1:1.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhaleEventRow {
+    pub id: String,
+    pub at: i64,
+    pub coin: String,
+    pub market: String,
+    pub venue: String,
+    pub market_kind: String,
+    pub kind: String,
+    pub side: String,
+    pub price: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_price: Option<f64>,
+    pub qty: f64,
+    pub usd: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prints: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wallet: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WhaleWatch {
+    owner: String,
+    coin: String,
+    threshold_usd: f64,
+    notify: bool,
+}
+
+pub fn valid_coin(coin: &str) -> bool {
+    (1..=20).contains(&coin.len()) && coin.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+pub fn coin_of_symbol(symbol: &str) -> String {
+    let s = symbol.trim().to_ascii_uppercase();
+    for suffix in ["-USDT-SWAP", "-USD-SWAP", "-USDT", "-USDC", "-USD", "-PERP", "USDT", "USDC", "FDUSD", "BUSD", "USD", "PERP"] {
+        if let Some(base) = s.strip_suffix(suffix) {
+            if !base.is_empty() {
+                return if base == "XBT" { "BTC".to_string() } else { base.to_string() };
+            }
+        }
+    }
+    if s == "XBT" { "BTC".to_string() } else { s }
+}
+
+fn market_kind_str(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Spot => "spot",
+        Kind::Perp => "perp",
+    }
+}
+
+// ---------------------------------------------------------------- Sweep Aggregator
+
+#[derive(Clone, Debug)]
+struct SweepWindow {
+    market: String,
+    coin: String,
+    venue: String,
+    market_kind: &'static str,
+    buy: bool,
+    start_at: i64,
+    last_at: i64,
+    start_price: f64,
+    end_price: f64,
+    qty: f64,
+    usd: f64,
+    prints: i32,
+    wallet: Option<String>,
+}
+
+impl SweepWindow {
+    fn into_event(self, min_usd: f64) -> Option<WhaleEventRow> {
+        if !(self.usd.is_finite() && self.usd >= min_usd && self.start_price > 0.0) {
+            return None;
+        }
+        let price_moved = (self.end_price - self.start_price).abs() > self.start_price * 1e-6;
+        let is_sweep = self.prints > 1 && price_moved;
+        let side = if self.buy { "buy" } else { "sell" };
+        let id = format!(
+            "sw:{}:{}:{}:{}:{}",
+            self.market,
+            if self.buy { 'b' } else { 's' },
+            self.start_at,
+            self.prints,
+            self.usd.round() as i64
+        );
+        let label = if is_sweep {
+            let delta = (self.end_price - self.start_price).abs();
+            Some(format!("{} fills across {}", self.prints, format_price(delta, None)))
+        } else if self.prints > 1 {
+            Some(format!("{} prints merged", self.prints))
+        } else {
+            None
+        };
+        Some(WhaleEventRow {
+            id,
+            at: self.last_at,
+            coin: self.coin,
+            market: self.market,
+            venue: self.venue,
+            market_kind: self.market_kind.to_string(),
+            kind: if is_sweep { "sweep".to_string() } else { "print".to_string() },
+            side: side.to_string(),
+            price: self.start_price,
+            end_price: is_sweep.then_some(self.end_price),
+            qty: self.qty,
+            usd: self.usd,
+            prints: (self.prints > 1).then_some(self.prints),
+            label,
+            wallet: self.wallet,
+        })
+    }
+}
+
+pub(crate) struct SweepAggregator {
+    min_usd: f64,
+    open: HashMap<(String, bool), SweepWindow>,
+}
+
+impl SweepAggregator {
+    pub(crate) fn new(min_usd: f64) -> Self {
+        Self { min_usd, open: HashMap::new() }
+    }
+
+    pub(crate) fn push(&mut self, trade: &NormalizedTrade) -> Option<WhaleEventRow> {
+        if !(trade.price.is_finite() && trade.price > 0.0 && trade.qty.is_finite() && trade.qty > 0.0 && trade.usd.is_finite() && trade.usd > 0.0) {
+            return None;
+        }
+        let key = (trade.market.clone(), trade.buy);
+        if let Some(cur) = self.open.get_mut(&key) {
+            let within_gap = trade.at - cur.last_at <= SWEEP_WINDOW_MS;
+            let within_max = trade.at - cur.start_at <= SWEEP_MAX_WINDOW_MS;
+            if within_gap && within_max && trade.at >= cur.start_at - 50 {
+                cur.last_at = cur.last_at.max(trade.at);
+                cur.end_price = trade.price;
+                cur.qty += trade.qty;
+                cur.usd += trade.usd;
+                cur.prints = cur.prints.saturating_add(1);
+                if cur.wallet.is_none() {
+                    cur.wallet = trade.taker_wallet.clone();
+                }
+                return None;
+            }
+        }
+        let flushed = self.open.remove(&key).and_then(|w| w.into_event(self.min_usd));
+        let coin = MarketRef::parse(&trade.market).map_or_else(|| coin_of_symbol(&trade.native), |m| coin_of_symbol(&m.symbol));
+        self.open.insert(
+            key,
+            SweepWindow {
+                market: trade.market.clone(),
+                coin,
+                venue: trade.venue.id().to_string(),
+                market_kind: market_kind_str(trade.venue.kind()),
+                buy: trade.buy,
+                start_at: trade.at,
+                last_at: trade.at,
+                start_price: trade.price,
+                end_price: trade.price,
+                qty: trade.qty,
+                usd: trade.usd,
+                prints: 1,
+                wallet: trade.taker_wallet.clone(),
+            },
+        );
+        flushed
+    }
+
+    pub(crate) fn flush_expired(&mut self, now: i64) -> Vec<WhaleEventRow> {
+        let expired_keys: Vec<(String, bool)> = self
+            .open
+            .iter()
+            .filter_map(|(k, w)| ((now - w.last_at) > SWEEP_WINDOW_MS || (now - w.start_at) > SWEEP_MAX_WINDOW_MS).then(|| k.clone()))
+            .collect();
+        let mut out = Vec::new();
+        for k in expired_keys {
+            if let Some(ev) = self.open.remove(&k).and_then(|w| w.into_event(self.min_usd)) {
+                out.push(ev);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn flush_all(&mut self) -> Vec<WhaleEventRow> {
+        self.open.drain().filter_map(|(_, w)| w.into_event(self.min_usd)).collect()
+    }
+}
+
+// ---------------------------------------------------------------- Server-side L2 Book Wall / Absorption / Spoof Tracker
+
+#[derive(Clone, Debug)]
+struct TrackedWall {
+    is_bid: bool,
+    price: f64,
+    qty: f64,
+    peak_usd: f64,
+    last_usd: f64,
+    filled_usd: f64,
+    first_seen: i64,
+    last_seen: i64,
+    emitted_wall: bool,
+    emitted_absorb: bool,
+}
+
+pub(crate) struct BookWallTracker {
+    coin: &'static str,
+    market: &'static str,
+    min_wall_usd: f64,
+    bucket_step: f64,
+    tracked: HashMap<(bool, i64), TrackedWall>,
+    cooldown: HashMap<(bool, i64), i64>,
+}
+
+impl BookWallTracker {
+    pub(crate) fn new(coin: &'static str, market: &'static str, min_wall_usd: f64, bucket_step: f64) -> Self {
+        Self {
+            coin,
+            market,
+            min_wall_usd,
+            bucket_step,
+            tracked: HashMap::new(),
+            cooldown: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.tracked.clear();
+    }
+
+    pub(crate) fn note_trade(&mut self, price: f64, usd: f64, buy: bool) {
+        if !(price.is_finite() && price > 0.0 && usd.is_finite() && usd > 0.0) {
+            return;
+        }
+        // Taker sell hits resting bids; taker buy hits resting asks.
+        let target_is_bid = !buy;
+        let step = self.bucket_step;
+        let nearest = self
+            .tracked
+            .iter()
+            .filter_map(|(&key, w)| {
+                if w.is_bid != target_is_bid {
+                    return None;
+                }
+                let touches = if target_is_bid {
+                    price <= w.price + step * 0.5 && price >= w.price - step * 1.5
+                } else {
+                    price >= w.price - step * 0.5 && price <= w.price + step * 1.5
+                };
+                touches.then(|| (key, (w.price - price).abs()))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        if let Some((key, _)) = nearest {
+            if let Some(w) = self.tracked.get_mut(&key) {
+                w.filled_usd += usd;
+            }
+        }
+    }
+
+    pub(crate) fn sample(&mut self, bids: &BTreeMap<i64, f64>, asks: &BTreeMap<i64, f64>, mid: f64, now: i64) -> Vec<WhaleEventRow> {
+        if !(mid.is_finite() && mid > 0.0) {
+            return Vec::new();
+        }
+        let lo = mid * 0.985;
+        let hi = mid * 1.015;
+        let mut buckets: HashMap<(bool, i64), (f64, f64, f64)> = HashMap::new(); // (usd, qty, weighted_price_num)
+        for (is_bid, side) in [(true, bids), (false, asks)] {
+            for (&cents, &qty) in side {
+                let price = cents as f64 / 100.0;
+                if price < lo || price > hi || qty <= 0.0 {
+                    continue;
+                }
+                let usd = price * qty;
+                let bucket = (price / self.bucket_step).round() as i64;
+                let entry = buckets.entry((is_bid, bucket)).or_insert((0.0, 0.0, 0.0));
+                entry.0 += usd;
+                entry.1 += qty;
+                entry.2 += price * usd;
+            }
+        }
+        if buckets.is_empty() {
+            return Vec::new();
+        }
+        let mut sizes: Vec<f64> = buckets.values().map(|(usd, _, _)| *usd).collect();
+        sizes.sort_by(|a, b| a.total_cmp(b));
+        let median = sizes[sizes.len() / 2];
+        let wall_cutoff = self.min_wall_usd.max(median * 5.0);
+
+        let mut events = Vec::new();
+        let mut active_keys: HashSet<(bool, i64)> = HashSet::new();
+        let (coin, market, bucket_step) = (self.coin, self.market, self.bucket_step);
+
+        for (&(is_bid, bucket), &(usd, qty, wp)) in &buckets {
+            let price = if usd > 0.0 { wp / usd } else { bucket as f64 * bucket_step };
+            if usd >= wall_cutoff {
+                active_keys.insert((is_bid, bucket));
+                let entry = self.tracked.entry((is_bid, bucket)).or_insert(TrackedWall {
+                    is_bid,
+                    price,
+                    qty,
+                    peak_usd: usd,
+                    last_usd: usd,
+                    filled_usd: 0.0,
+                    first_seen: now,
+                    last_seen: now,
+                    emitted_wall: false,
+                    emitted_absorb: false,
+                });
+                entry.price = price;
+                entry.qty = qty;
+                entry.last_usd = usd;
+                entry.last_seen = now;
+                if usd > entry.peak_usd {
+                    entry.peak_usd = usd;
+                }
+                if !entry.emitted_wall && now - entry.first_seen >= 5_000 {
+                    let cooled = self.cooldown.get(&(is_bid, bucket)).is_none_or(|&t| now - t >= 90_000);
+                    if cooled {
+                        entry.emitted_wall = true;
+                        self.cooldown.insert((is_bid, bucket), now);
+                        let secs = ((now - entry.first_seen) / 1000).max(5);
+                        events.push(build_book_event(
+                            coin,
+                            market,
+                            bucket_step,
+                            "wall",
+                            is_bid,
+                            entry.price,
+                            entry.qty,
+                            entry.last_usd,
+                            now,
+                            format!("Resting {} wall (${}, {}s)", if is_bid { "bid" } else { "ask" }, format_turnover(entry.last_usd), secs),
+                        ));
+                    }
+                }
+                if !entry.emitted_absorb && entry.peak_usd >= self.min_wall_usd && entry.filled_usd >= entry.peak_usd * 0.60 {
+                    entry.emitted_absorb = true;
+                    let pct = ((entry.filled_usd / entry.peak_usd) * 100.0).min(100.0).round() as i32;
+                    events.push(build_book_event(
+                        coin,
+                        market,
+                        bucket_step,
+                        "absorption",
+                        is_bid,
+                        entry.price,
+                        entry.filled_usd / entry.price.max(1e-9),
+                        entry.filled_usd,
+                        now,
+                        format!("Absorbed {}% of ${} {} wall", pct, format_turnover(entry.peak_usd), if is_bid { "bid" } else { "ask" }),
+                    ));
+                }
+            } else if let Some(existing) = self.tracked.get_mut(&(is_bid, bucket)) {
+                if usd >= existing.peak_usd * 0.25 {
+                    existing.last_usd = usd;
+                    existing.last_seen = now;
+                    active_keys.insert((is_bid, bucket));
+                }
+            }
+        }
+
+        // Resolve disappeared / pulled / absorbed walls.
+        let gone_keys: Vec<(bool, i64)> = self
+            .tracked
+            .keys()
+            .copied()
+            .filter(|k| !active_keys.contains(k))
+            .collect();
+        for key in gone_keys {
+            let Some(w) = self.tracked.remove(&key) else { continue };
+            let lived_ms = (now - w.first_seen).max(1);
+            let fill_ratio = w.filled_usd / w.peak_usd.max(1.0);
+            if !w.emitted_absorb && w.peak_usd >= self.min_wall_usd && fill_ratio >= 0.45 {
+                let pct = (fill_ratio * 100.0).min(100.0).round() as i32;
+                events.push(build_book_event(
+                    coin,
+                    market,
+                    bucket_step,
+                    "absorption",
+                    w.is_bid,
+                    w.price,
+                    w.filled_usd / w.price.max(1e-9),
+                    w.filled_usd.max(w.peak_usd * fill_ratio),
+                    now,
+                    format!("Absorbed {}% of ${} {} wall", pct, format_turnover(w.peak_usd), if w.is_bid { "bid" } else { "ask" }),
+                ));
+            } else if lived_ms <= 8_000 && fill_ratio < 0.15 && w.peak_usd >= self.min_wall_usd {
+                let secs = (lived_ms as f64 / 1000.0).max(0.5);
+                events.push(build_book_event(
+                    coin,
+                    market,
+                    bucket_step,
+                    "spoof",
+                    w.is_bid,
+                    w.price,
+                    w.qty,
+                    w.peak_usd,
+                    now,
+                    format!(
+                        "Pulled ${} {} wall in {:.1}s ({}% filled)",
+                        format_turnover(w.peak_usd),
+                        if w.is_bid { "bid" } else { "ask" },
+                        secs,
+                        (fill_ratio * 100.0).round() as i32
+                    ),
+                ));
+            }
+        }
+
+        // Bound cooldown map.
+        if self.cooldown.len() > 256 {
+            self.cooldown.retain(|_, t| now - *t < 300_000);
+        }
+        events
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_book_event(
+    coin: &'static str,
+    market: &'static str,
+    bucket_step: f64,
+    kind: &str,
+    is_bid: bool,
+    price: f64,
+    qty: f64,
+    usd: f64,
+    at: i64,
+    label: String,
+) -> WhaleEventRow {
+    let side = if is_bid { "buy" } else { "sell" };
+    let id = format!("bk:{}:{}:{}:{}:{}", kind, market, side, (price / bucket_step).round() as i64, at / 1000);
+    WhaleEventRow {
+        id,
+        at,
+        coin: coin.to_string(),
+        market: market.to_string(),
+        venue: "binance-perp".to_string(),
+        market_kind: "perp".to_string(),
+        kind: kind.to_string(),
+        side: side.to_string(),
+        price,
+        end_price: None,
+        qty,
+        usd,
+        prints: None,
+        label: Some(label),
+        wallet: None,
+    }
+}
+
+// ---------------------------------------------------------------- Telegram Cooldown Gate
+
+#[derive(Default)]
+pub(crate) struct TelegramGate {
+    last_sent: HashMap<(String, String), i64>,
+}
+
+impl TelegramGate {
+    pub(crate) fn recipients(&mut self, watches: &[WhaleWatch], ev: &WhaleEventRow, now: i64) -> Vec<String> {
+        let mut out = Vec::new();
+        for w in watches {
+            if !w.notify || w.coin != ev.coin {
+                continue;
+            }
+            let effective_floor = w.threshold_usd.max(TELEGRAM_MIN_THRESHOLD);
+            if ev.usd < effective_floor {
+                continue;
+            }
+            let key = (w.owner.clone(), w.coin.clone());
+            if self.last_sent.get(&key).is_some_and(|&t| now - t < TELEGRAM_COOLDOWN_MS) {
+                continue;
+            }
+            self.last_sent.insert(key, now);
+            out.push(w.owner.clone());
+        }
+        if self.last_sent.len() > 2_048 {
+            self.last_sent.retain(|_, t| now - *t < TELEGRAM_COOLDOWN_MS * 4);
+        }
+        out
+    }
+}
+
+pub fn whale_telegram_text(ev: &WhaleEventRow, offset: i32) -> String {
+    let icon = if ev.side == "buy" { "🟢" } else { "🔴" };
+    let side = if ev.side == "buy" { "BUY" } else { "SELL" };
+    let kind = ev.kind.to_ascii_uppercase();
+    let detail = ev.label.as_deref().map(|l| format!("\n{l}")).unwrap_or_default();
+    format!(
+        "{icon} Whale {kind} · {} ${} {side}\n{} @ {} — {}{detail}",
+        ev.coin,
+        format_turnover(ev.usd),
+        ev.venue,
+        format_price(ev.price, None),
+        telegram::stamp(ev.at, offset),
+    )
+}
+
+// ---------------------------------------------------------------- Whales Service
+
+pub struct Whales {
+    pool: deadpool_postgres::Pool,
+    catalog: Arc<Catalog>,
+    hub: Arc<TradeHub>,
+    flow: Option<Arc<Flow>>,
+    telegram: Option<Arc<Telegram>>,
+    sweeps: Mutex<SweepAggregator>,
+    books: Mutex<HashMap<&'static str, BookWallTracker>>,
+    pending: Mutex<Vec<WhaleEventRow>>,
+    watches: Mutex<Vec<WhaleWatch>>,
+    watched_coins: Mutex<Vec<String>>,
+    tg_gate: Mutex<TelegramGate>,
+    tg_tx: Option<mpsc::Sender<WhaleEventRow>>,
+    pub live: broadcast::Sender<WhaleEventRow>,
+    answers: Mutex<HashMap<String, Answer>>,
+    inflight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    market_sync: tokio::sync::Mutex<()>,
+}
+
+impl Whales {
+    pub fn start(
+        pool: deadpool_postgres::Pool,
+        doh: Arc<Doh>,
+        catalog: Arc<Catalog>,
+        hub: Arc<TradeHub>,
+        flow: Option<Arc<Flow>>,
+        liquidations: Option<Arc<liquidations::Collector>>,
+        telegram: Option<Arc<Telegram>>,
+    ) -> Arc<Self> {
+        let mut books = HashMap::new();
+        for spec in &BOOK_SPECS {
+            books.insert(spec.market, BookWallTracker::new(spec.coin, spec.market, spec.min_wall_usd, spec.bucket_step));
+        }
+        let (tg_tx, tg_rx) = if telegram.is_some() {
+            let (tx, rx) = mpsc::channel(512);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let it = Arc::new(Self {
+            pool,
+            catalog,
+            hub: hub.clone(),
+            flow,
+            telegram,
+            sweeps: Mutex::new(SweepAggregator::new(CAPTURE_MIN_USD)),
+            books: Mutex::new(books),
+            pending: Mutex::new(Vec::new()),
+            watches: Mutex::new(Vec::new()),
+            watched_coins: Mutex::new(DEFAULT_COINS.iter().map(|s| (*s).to_string()).collect()),
+            tg_gate: Mutex::new(TelegramGate::default()),
+            tg_tx,
+            live: broadcast::channel(1_024).0,
+            answers: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(HashMap::new()),
+            market_sync: tokio::sync::Mutex::new(()),
+        });
+
+        // Subscribe synchronously to the shared multiplexed TradeHub.
+        let listener = it.clone();
+        hub.register(
+            "whales",
+            Arc::new(move |t: &NormalizedTrade| {
+                // `whale_dex` owns Lighter whale events (trades + liquidations with `lighter#<id>`
+                // account attribution), so skip Lighter here to prevent 2x/3x duplicates.
+                if t.venue == Venue::LighterPerp {
+                    return;
+                }
+                if let Ok(mut books) = listener.books.lock() {
+                    if let Some(tracker) = books.get_mut(t.market.as_str()) {
+                        tracker.note_trade(t.price, t.usd, t.buy);
+                    }
+                }
+                let emitted = listener.sweeps.lock().ok().and_then(|mut s| s.push(t));
+                if let Some(ev) = emitted {
+                    listener.emit(ev);
+                }
+            }),
+        );
+
+        // Background tasks: sweep expiry, batched writer + sync + trim, liquidations, Binance books, Telegram alerts.
+        tokio::spawn(sweep_flusher(it.clone()));
+        tokio::spawn(writer_loop(it.clone()));
+        if let Some(liq) = liquidations {
+            tokio::spawn(liq_listener(it.clone(), liq));
+        }
+        tokio::spawn(binance_books_loop(it.clone(), doh));
+        if let Some(rx) = tg_rx {
+            tokio::spawn(telegram_loop(it.clone(), rx));
+        }
+        tracing::info!("server whale watcher started");
+        it
+    }
+
+    fn emit(&self, ev: WhaleEventRow) {
+        let _ = self.live.send(ev.clone());
+        if let Some(tx) = &self.tg_tx {
+            let _ = tx.try_send(ev.clone());
+        }
+        if let Ok(mut q) = self.pending.lock() {
+            if q.len() < MAX_PENDING_ROWS {
+                q.push(ev);
+            }
+        }
+    }
+
+    /// Expose a shared callback for external Track 2 whale watchers (on-chain, DEX, Hyperliquid)
+    /// to emit normalized `WhaleEventRow`s into the live stream, Telegram alerts, and batched DB writer.
+    pub fn emitter(self: &Arc<Self>) -> Arc<dyn Fn(WhaleEventRow) + Send + Sync> {
+        let it = self.clone();
+        Arc::new(move |ev: WhaleEventRow| it.emit(ev))
+    }
+
+    pub fn tracked_coins(&self) -> Vec<String> {
+        self.watched_coins.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    /// Flush all buffered sweeps and pending DB rows on graceful shutdown.
+    pub async fn flush(&self) {
+        let swept = self.sweeps.lock().map(|mut s| s.flush_all()).unwrap_or_default();
+        if !swept.is_empty() {
+            if let Ok(mut q) = self.pending.lock() {
+                q.extend(swept);
+            }
+        }
+        let batch = self.drain_pending();
+        if !batch.is_empty() {
+            if let Err(e) = write_batch(&self.pool, &batch).await {
+                tracing::warn!(error = %e, rows = batch.len(), "flushing whale events on shutdown");
+            }
+        }
+    }
+
+    fn drain_pending(&self) -> Vec<WhaleEventRow> {
+        match self.pending.lock() {
+            Ok(mut q) => std::mem::take(&mut *q),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn cached_answer(&self, key: &str) -> Option<Answer> {
+        let answers = self.answers.lock().ok()?;
+        answers.get(key).filter(|a| a.at.elapsed() < QUERY_FRESH).cloned()
+    }
+
+    fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let Ok(mut map) = self.inflight.lock() else {
+            return Arc::new(tokio::sync::Mutex::new(()));
+        };
+        if map.len() > MAX_CACHE_KEYS {
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        map.entry(key.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+    }
+
+    fn store_answer(&self, key: String, ans: Answer) {
+        if let Ok(mut answers) = self.answers.lock() {
+            if answers.len() >= MAX_CACHE_KEYS {
+                answers.retain(|_, v| v.at.elapsed() < QUERY_FRESH);
+                if answers.len() >= MAX_CACHE_KEYS {
+                    if let Some(oldest) = answers.iter().min_by_key(|(_, v)| v.at).map(|(k, _)| k.clone()) {
+                        answers.remove(&oldest);
+                    }
+                }
+            }
+            answers.insert(key, ans);
+        }
+    }
+
+    async fn refresh_watches(&self) -> Vec<String> {
+        if let Ok(client) = self.pool.get().await {
+            let sql = if self.telegram.is_some() {
+                "SELECT DISTINCT w.owner, w.coin, w.threshold_usd, w.notify
+                 FROM whale_watch w
+                 JOIN telegram_chat tc ON tc.owner = w.owner
+                 WHERE w.notify = TRUE"
+            } else {
+                "SELECT owner, coin, threshold_usd, notify
+                 FROM whale_watch
+                 WHERE notify = TRUE"
+            };
+            if let Ok(rows) = client.query(sql, &[]).await {
+                let parsed: Vec<WhaleWatch> = rows
+                    .iter()
+                    .map(|r| WhaleWatch {
+                        owner: r.get(0),
+                        coin: r.get(1),
+                        threshold_usd: r.get(2),
+                        notify: r.get(3),
+                    })
+                    .collect();
+                if let Ok(mut w) = self.watches.lock() {
+                    *w = parsed;
+                }
+            }
+        }
+        let flow_coins = self.flow.as_ref().map(|f| f.followed_coins()).unwrap_or_default();
+        let watches = self.watches.lock().map(|w| w.clone()).unwrap_or_default();
+        let coins = select_watched_coins(&flow_coins, &watches, MAX_WATCHED_COINS);
+        if let Ok(mut held) = self.watched_coins.lock() {
+            *held = coins.clone();
+        }
+        coins
+    }
+
+    async fn sync_markets(&self) {
+        let _guard = self.market_sync.lock().await;
+        let coins = self.tracked_coins();
+        let markets = self.catalog.markets_for_coins(&coins).await;
+        if !markets.is_empty() {
+            self.hub.set_markets("whales", markets);
+        }
+    }
+
+    async fn reload_watches_and_markets(&self) {
+        self.refresh_watches().await;
+        self.sync_markets().await;
+    }
+}
+
+/// Choose up to `max_coins` tracked coins: `DEFAULT_COINS`, then active
+/// Telegram-watched coins ranked by distinct watcher popularity
+/// (`COUNT(DISTINCT owner) DESC`, tie-broken alphabetically), then any
+/// remaining slots from `flow_coins`.
+fn select_watched_coins(flow_coins: &[String], watches: &[WhaleWatch], max_coins: usize) -> Vec<String> {
+    let mut coins: Vec<String> = DEFAULT_COINS.iter().map(|c| (*c).to_string()).take(max_coins).collect();
+    let mut watchers_by_coin: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for w in watches.iter().filter(|w| w.notify) {
+        watchers_by_coin.entry(w.coin.as_str()).or_default().insert(w.owner.as_str());
+    }
+    let mut ranked: Vec<(&str, usize)> = watchers_by_coin.into_iter().map(|(c, owners)| (c, owners.len())).collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    for (coin, _) in ranked {
+        if coins.len() >= max_coins {
+            return coins;
+        }
+        if !coins.iter().any(|c| c == coin) {
+            coins.push(coin.to_string());
+        }
+    }
+    for c in flow_coins {
+        if coins.len() >= max_coins {
+            break;
+        }
+        if !coins.contains(c) {
+            coins.push(c.clone());
+        }
+    }
+    coins
+}
+
+async fn sweep_flusher(it: Arc<Whales>) {
+    let mut tick = tokio::time::interval(SWEEP_TICK);
+    loop {
+        tick.tick().await;
+        let now = now_ms();
+        let flushed = it.sweeps.lock().map(|mut s| s.flush_expired(now)).unwrap_or_default();
+        for ev in flushed {
+            it.emit(ev);
+        }
+    }
+}
+
+async fn writer_loop(it: Arc<Whales>) {
+    // Wait briefly so initial catalogue fetch can warm up, then sync immediately.
+    sleep(Duration::from_secs(2)).await;
+    it.reload_watches_and_markets().await;
+
+    let mut synced = Instant::now();
+    let mut trimmed = Instant::now();
+    let mut tick = tokio::time::interval(WRITE_FLUSH);
+    loop {
+        tick.tick().await;
+        let batch = it.drain_pending();
+        if !batch.is_empty() {
+            if let Err(e) = write_batch(&it.pool, &batch).await {
+                tracing::warn!(error = %e, rows = batch.len(), "writing whale events");
+            }
+        }
+        if synced.elapsed() >= SYNC_INTERVAL {
+            synced = Instant::now();
+            it.reload_watches_and_markets().await;
+        }
+        if trimmed.elapsed() >= TRIM_INTERVAL {
+            trimmed = Instant::now();
+            if let Err(e) = trim_old(&it.pool).await {
+                tracing::warn!(error = %e, "trimming whale events");
+            }
+        }
+    }
+}
+
+async fn write_batch(pool: &deadpool_postgres::Pool, rows: &[WhaleEventRow]) -> anyhow::Result<()> {
+    let client = pool.get().await?;
+    let keys: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    let coins: Vec<&str> = rows.iter().map(|r| r.coin.as_str()).collect();
+    let markets: Vec<&str> = rows.iter().map(|r| r.market.as_str()).collect();
+    let venues: Vec<&str> = rows.iter().map(|r| r.venue.as_str()).collect();
+    let mkinds: Vec<&str> = rows.iter().map(|r| r.market_kind.as_str()).collect();
+    let kinds: Vec<&str> = rows.iter().map(|r| r.kind.as_str()).collect();
+    let sides: Vec<&str> = rows.iter().map(|r| r.side.as_str()).collect();
+    let ats: Vec<i64> = rows.iter().map(|r| r.at).collect();
+    let prices: Vec<f64> = rows.iter().map(|r| r.price).collect();
+    let end_prices: Vec<Option<f64>> = rows.iter().map(|r| r.end_price).collect();
+    let qtys: Vec<f64> = rows.iter().map(|r| r.qty).collect();
+    let usds: Vec<f64> = rows.iter().map(|r| r.usd).collect();
+    let prints: Vec<i32> = rows.iter().map(|r| r.prints.unwrap_or(1)).collect();
+    let labels: Vec<Option<&str>> = rows.iter().map(|r| r.label.as_deref()).collect();
+    let wallets: Vec<Option<&str>> = rows.iter().map(|r| r.wallet.as_deref()).collect();
+
+    client
+        .execute(
+            "INSERT INTO whale_event (event_key, coin, market, venue, market_kind, kind, side, at, price, end_price, qty, usd, prints, label, wallet)
+             SELECT * FROM UNNEST(
+                 $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
+                 $8::bigint[], $9::double precision[], $10::double precision[], $11::double precision[],
+                 $12::double precision[], $13::integer[], $14::text[], $15::text[]
+             )
+             ON CONFLICT (event_key) DO NOTHING",
+            &[&keys, &coins, &markets, &venues, &mkinds, &kinds, &sides, &ats, &prices, &end_prices, &qtys, &usds, &prints, &labels, &wallets],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn trim_old(pool: &deadpool_postgres::Pool) -> anyhow::Result<()> {
+    let client = pool.get().await?;
+    let cutoff = now_ms() - KEPT_MS;
+    let gone = client.execute("DELETE FROM whale_event WHERE at < $1", &[&cutoff]).await?;
+    if gone > 0 {
+        tracing::debug!(rows = gone, "trimmed whale events older than 48h");
+    }
+    Ok(())
+}
+
+fn fallback_liq_market(venue: &str, coin: &str, ticker: &str) -> String {
+    if matches!(venue, "hyperliquid-perp" | "lighter-perp" | "kraken-perp" | "deribit-perp" | "bitstamp-perp") {
+        format!("{venue}:{coin}USD")
+    } else {
+        format!("{venue}:{ticker}")
+    }
+}
+
+async fn liq_listener(it: Arc<Whales>, liq: Arc<liquidations::Collector>) {
+    let mut rx = liq.live.subscribe();
+    let mut market_cache: HashMap<(&'static str, String), (String, Instant)> = HashMap::new();
+    loop {
+        match rx.recv().await {
+            Ok((ticker, hit)) => {
+                // `whale_dex` owns Lighter whale events (trades + liquidations with `lighter#<id>`
+                // account attribution), so skip Lighter here to prevent 2x/3x duplicates.
+                if hit.venue == "lighter-perp" {
+                    continue;
+                }
+                let usd = hit.price * hit.qty;
+                if !(usd.is_finite() && usd >= CAPTURE_MIN_USD) {
+                    continue;
+                }
+                let coin = coin_of_symbol(&ticker);
+                let key = (hit.venue, coin.clone());
+                let market = match market_cache.get(&key) {
+                    Some((cached, at)) if at.elapsed() < LIQ_MARKET_CACHE_TTL => cached.clone(),
+                    _ => {
+                        let resolved = match it.catalog.resolve_venue_market(hit.venue, &coin).await {
+                            Some(m) => m,
+                            None => fallback_liq_market(hit.venue, &coin, &ticker),
+                        };
+                        if market_cache.len() >= 512 {
+                            market_cache.retain(|_, (_, at)| at.elapsed() < LIQ_MARKET_CACHE_TTL);
+                        }
+                        market_cache.insert(key, (resolved.clone(), Instant::now()));
+                        resolved
+                    }
+                };
+                let side = if hit.long { "sell" } else { "buy" };
+                let id = format!(
+                    "liq:{}:{}:{}:{}:{}",
+                    hit.venue,
+                    ticker,
+                    hit.time,
+                    if hit.long { 'l' } else { 's' },
+                    usd.round() as i64
+                );
+                it.emit(WhaleEventRow {
+                    id,
+                    at: hit.time,
+                    coin,
+                    market,
+                    venue: hit.venue.to_string(),
+                    market_kind: "perp".to_string(),
+                    kind: "liquidation".to_string(),
+                    side: side.to_string(),
+                    price: hit.price,
+                    end_price: None,
+                    qty: hit.qty,
+                    usd,
+                    prints: None,
+                    label: Some(if hit.long { "Long liquidated".to_string() } else { "Short liquidated".to_string() }),
+                    wallet: None,
+                });
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+async fn telegram_loop(it: Arc<Whales>, mut rx: mpsc::Receiver<WhaleEventRow>) {
+    let Some(telegram) = it.telegram.clone() else { return };
+    while let Some(ev) = rx.recv().await {
+        let watches = it.watches.lock().map(|w| w.clone()).unwrap_or_default();
+        if watches.is_empty() {
+            continue;
+        }
+        let now = now_ms();
+        let owners = it.tg_gate.lock().map(|mut g| g.recipients(&watches, &ev, now)).unwrap_or_default();
+        for owner in owners {
+            let ev_ref = ev.clone();
+            telegram.send_to_owner(&owner, move |offset| whale_telegram_text(&ev_ref, offset)).await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Multiplexed Binance Perp L2 Depth (BTC/ETH/SOL only)
+
+async fn binance_books_loop(it: Arc<Whales>, doh: Arc<Doh>) {
+    let http = reqwest::Client::builder().dns_resolver(doh.resolver()).timeout(Duration::from_secs(15)).build().unwrap_or_default();
+    let (mut attempt, mut at) = (0usize, 0usize);
+    loop {
+        let url = BINANCE_DEPTH_URLS[at % BINANCE_DEPTH_URLS.len()];
+        match binance_books_session(&it, &doh, &http, url).await {
+            Ok(()) => attempt = 0,
+            Err(e) => {
+                tracing::warn!(url, error = %e, "whale L2 depth stream lost");
+                sleep(Duration::from_secs(RETRY_SECS[attempt.min(RETRY_SECS.len() - 1)])).await;
+                attempt += 1;
+                at += 1;
+            }
+        }
+    }
+}
+
+async fn binance_books_session(it: &Arc<Whales>, doh: &Doh, http: &reqwest::Client, url: &str) -> anyhow::Result<()> {
+    // Clear tracked wall state on reconnect so pre-disconnect walls cannot trigger false spoofs.
+    if let Ok(mut trackers) = it.books.lock() {
+        for tracker in trackers.values_mut() {
+            tracker.reset();
+        }
+    }
+    let mut ws = tokio::time::timeout(Duration::from_secs(15), doh.connect_ws(url))
+        .await
+        .map_err(|_| anyhow::anyhow!("connecting timed out"))??;
+    let params: Vec<String> = BOOK_SPECS.iter().map(|s| format!("\"{}@depth@500ms\"", s.symbol.to_ascii_lowercase())).collect();
+    ws.send(Message::text(format!("{{\"method\":\"SUBSCRIBE\",\"params\":[{}],\"id\":1}}", params.join(",")))).await?;
+
+    let mut books: HashMap<&'static str, Book> = BOOK_SPECS.iter().map(|s| (s.symbol, Book::default())).collect();
+    let mut buffered: HashMap<&'static str, Vec<Value>> = BOOK_SPECS.iter().map(|s| (s.symbol, Vec::new())).collect();
+
+    // Fetch all 3 snapshots once 1.5s after subscribing so buffered deltas overlap cleanly.
+    let http_snap = http.clone();
+    let mut asking = Some(Box::pin(async move {
+        sleep(Duration::from_millis(1_500)).await;
+        let mut out: Vec<(&'static str, Value)> = Vec::with_capacity(BOOK_SPECS.len());
+        for spec in &BOOK_SPECS {
+            let snap_url = format!("https://fapi.binance.com/fapi/v1/depth?symbol={}&limit=1000", spec.symbol);
+            let body = http_snap.get(&snap_url).send().await?.error_for_status()?.bytes().await?;
+            out.push((spec.symbol, serde_json::from_slice::<Value>(&body)?));
+        }
+        anyhow::Ok(out)
+    }));
+
+    let mut heard = Instant::now();
+    let mut sample_tick = tokio::time::interval(Duration::from_secs(1));
+
+    loop {
+        tokio::select! {
+            frame = ws.next() => {
+                let Some(frame) = frame else { return Ok(()) };
+                heard = Instant::now();
+                let text = match frame? {
+                    Message::Text(text) => text,
+                    Message::Ping(p) => { ws.send(Message::Pong(p)).await?; continue }
+                    Message::Close(_) => return Ok(()),
+                    _ => continue,
+                };
+                let Ok(change) = serde_json::from_str::<Value>(&text) else { continue };
+                if change.get("e").and_then(Value::as_str) != Some("depthUpdate") {
+                    continue;
+                }
+                let Some(sym) = change.get("s").and_then(Value::as_str) else { continue };
+                let Some(book) = books.get_mut(sym) else { continue };
+                if book.is_ready() {
+                    if !book.change(&change) {
+                        anyhow::bail!("L2 depth change gap on {sym}");
+                    }
+                } else if let Some(buf) = buffered.get_mut(sym) {
+                    if buf.len() < 512 {
+                        buf.push(change);
+                    }
+                }
+            }
+            got = async { asking.as_mut().unwrap().await }, if asking.is_some() => {
+                asking = None;
+                for (sym, snap) in got? {
+                    if let (Some(book), Some(buf)) = (books.get_mut(sym), buffered.get_mut(sym)) {
+                        if !book.snapshot(&snap, buf) {
+                            anyhow::bail!("L2 snapshot alignment failed for {sym}");
+                        }
+                        buf.clear();
+                    }
+                }
+                if let Ok(mut trackers) = it.books.lock() {
+                    for tracker in trackers.values_mut() {
+                        tracker.reset();
+                    }
+                }
+                tracing::info!("whale L2 depth books synced (BTC/ETH/SOL)");
+            }
+            _ = sample_tick.tick() => {
+                let now = now_ms();
+                for spec in &BOOK_SPECS {
+                    let Some(book) = books.get_mut(spec.symbol) else { continue };
+                    let Some(mid) = book.mid() else { continue };
+                    book.trim_far(mid, 0.05);
+                    let emitted = it
+                        .books
+                        .lock()
+                        .ok()
+                        .and_then(|mut map| map.get_mut(spec.market).map(|t| t.sample(book.bids(), book.asks(), mid, now)))
+                        .unwrap_or_default();
+                    for ev in emitted {
+                        it.emit(ev);
+                    }
+                }
+            }
+            () = sleep_until(heard + BOOK_SILENCE) => anyhow::bail!("no L2 depth heard for {}s", BOOK_SILENCE.as_secs()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- HTTP & SSE APIs
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhalesQuery {
+    pub coin: Option<String>,
+    pub market: Option<String>,
+    pub min_usd: Option<f64>,
+    pub limit: Option<i64>,
+    pub since: Option<i64>,
+}
+
+/// `GET /api/whales?coin=&market=&minUsd=&limit=&since=`
+/// Pre-compressed and cached for `QUERY_FRESH` (2s) on default history loads.
+pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<WhalesQuery>) -> ApiResult<Response> {
+    let Some(whales) = state.whales.as_ref() else {
+        return Ok(Json(json!({ "tracked": false, "now": now_ms(), "coins": [], "venues": [], "events": [] })).into_response());
+    };
+    let coin = q.coin.as_deref().map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty());
+    if let Some(c) = &coin {
+        if !valid_coin(c) {
+            return Err(ApiError::bad_request("coin must be 1 to 20 uppercase letters/digits, like BTC or 1000PEPE"));
+        }
+    }
+    let market = q.market.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if let Some(m) = &market {
+        if MarketRef::parse(m).is_none() {
+            return Err(ApiError::bad_request("market must be a canonical market id, like binance-perp:BTCUSDT"));
+        }
+    }
+    let min_usd = q.min_usd.unwrap_or(CAPTURE_MIN_USD);
+    if !(min_usd.is_finite() && min_usd >= 0.0) {
+        return Err(ApiError::bad_request("minUsd must be a non-negative number"));
+    }
+    let limit = q.limit.unwrap_or(DEFAULT_QUERY_LIMIT).clamp(1, MAX_QUERY_LIMIT);
+
+    // Cache requests without an explicit `since` cursor using pre-compressed `Answer`
+    // and per-key singleflight so misses on different coins execute concurrently.
+    if q.since.is_none() {
+        let cache_key = format!(
+            "{}|{}|{}|{}",
+            coin.as_deref().unwrap_or(""),
+            market.as_deref().unwrap_or(""),
+            min_usd.round() as i64,
+            limit
+        );
+        if let Some(hit) = whales.cached_answer(&cache_key) {
+            return Ok(hit.send(&headers));
+        }
+        let gate = whales.key_lock(&cache_key);
+        let _guard = gate.lock().await;
+        if let Some(hit) = whales.cached_answer(&cache_key) {
+            return Ok(hit.send(&headers));
+        }
+        let body = query_events(&state, whales, coin.as_deref(), market.as_deref(), min_usd, limit, None).await?;
+        let ans = Answer::new(body.to_string().into_bytes());
+        whales.store_answer(cache_key, ans.clone());
+        return Ok(ans.send(&headers));
+    }
+
+    let body = query_events(&state, whales, coin.as_deref(), market.as_deref(), min_usd, limit, q.since).await?;
+    Ok(Json(body).into_response())
+}
+
+async fn query_events(
+    state: &AppState,
+    whales: &Whales,
+    coin: Option<&str>,
+    market: Option<&str>,
+    min_usd: f64,
+    limit: i64,
+    since: Option<i64>,
+) -> ApiResult<Value> {
+    let now = now_ms();
+    let since_at = since.unwrap_or(now - KEPT_MS);
+    let client = state.pool.get().await?;
+    let rows = client
+        .query(
+            "SELECT event_key, at, coin, market, venue, market_kind, kind, side, price, end_price, qty, usd, prints, label, wallet
+             FROM whale_event
+             WHERE at >= $1
+               AND usd >= $2
+               AND ($3::text IS NULL OR coin = $3 OR ($3 IN ('BTC', 'ETH') AND kind = 'onchain_flow' AND coin IN ('USDT', 'USDC')))
+               AND ($4::text IS NULL OR market = $4)
+             ORDER BY at DESC, id DESC
+             LIMIT $5",
+            &[&since_at, &min_usd, &coin, &market, &limit],
+        )
+        .await?;
+    let events: Vec<WhaleEventRow> = rows
+        .iter()
+        .map(|r| {
+            let prints: i32 = r.get(12);
+            WhaleEventRow {
+                id: r.get(0),
+                at: r.get(1),
+                coin: r.get(2),
+                market: r.get(3),
+                venue: r.get(4),
+                market_kind: r.get(5),
+                kind: r.get(6),
+                side: r.get(7),
+                price: r.get(8),
+                end_price: r.get(9),
+                qty: r.get(10),
+                usd: r.get(11),
+                prints: (prints > 1).then_some(prints),
+                label: r.get(13),
+                wallet: r.get(14),
+            }
+        })
+        .collect();
+    Ok(json!({
+        "tracked": true,
+        "now": now,
+        "coins": whales.tracked_coins(),
+        "venues": whales.hub.venue_states(),
+        "events": events,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveQuery {
+    pub coin: Option<String>,
+    pub market: Option<String>,
+    pub min_usd: Option<f64>,
+}
+
+/// `GET /api/whales/live?coin=&market=&minUsd=`: live SSE stream of server-captured whales.
+pub async fn live(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<LiveQuery>) -> Result<Response, ApiError> {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    let whales = state.whales.as_ref().ok_or_else(|| ApiError::not_found("whale watcher is disabled on this server"))?.clone();
+    let coin = q.coin.as_deref().map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty());
+    if let Some(c) = &coin {
+        if !valid_coin(c) {
+            return Err(ApiError::bad_request("invalid coin"));
+        }
+    }
+    let market = q.market.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let min_usd = q.min_usd.unwrap_or(CAPTURE_MIN_USD).max(0.0);
+
+    let held = match crate::limits::client(&headers) {
+        Some(ip) => match state.limits.hold("live", &ip, crate::limits::LIVE_STREAMS) {
+            Some(held) => Some(held),
+            None => return Ok(crate::limits::too_many("live streams open")),
+        },
+        None => None,
+    };
+
+    let rx = whales.live.subscribe();
+    let venues_tick = tokio::time::interval(Duration::from_secs(10));
+    let shutdown = state.shutdown.clone();
+    let stream = futures_util::stream::unfold(
+        (rx, venues_tick, whales, coin, market, min_usd, held, shutdown),
+        |(mut rx, mut venues_tick, whales, coin, market, min_usd, held, mut shutdown)| async move {
+            if *shutdown.borrow() {
+                return None;
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return None;
+                        }
+                    }
+                    got = rx.recv() => match got {
+                        Ok(ev) => {
+                            if ev.usd < min_usd { continue; }
+                            if let Some(c) = &coin {
+                                let stable_flow = matches!(c.as_str(), "BTC" | "ETH")
+                                    && ev.kind == "onchain_flow"
+                                    && matches!(ev.coin.as_str(), "USDT" | "USDC");
+                                if ev.coin != *c && !stable_flow {
+                                    continue;
+                                }
+                            }
+                            if let Some(m) = &market { if ev.market != *m { continue; } }
+                            let data = serde_json::to_string(&ev).unwrap_or_default();
+                            return Some((Ok::<Event, std::convert::Infallible>(Event::default().event("whale").data(data)), (rx, venues_tick, whales, coin, market, min_usd, held, shutdown)));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    },
+                    _ = venues_tick.tick() => {
+                        let data = serde_json::to_string(&whales.hub.venue_states()).unwrap_or_default();
+                        return Some((Ok(Event::default().event("venues").data(data)), (rx, venues_tick, whales, coin, market, min_usd, held, shutdown)));
+                    }
+                }
+            }
+        },
+    );
+    Ok(([("x-accel-buffering", "no")], Sse::new(stream).keep_alive(KeepAlive::default())).into_response())
+}
+
+/// `GET /api/whales/watch`: list this browser/account's Telegram whale alert settings.
+pub async fn get_watches(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let owner = owner(&headers)?;
+    let client = state.pool.get().await?;
+    let rows = client
+        .query("SELECT coin, threshold_usd, notify FROM whale_watch WHERE owner = $1 ORDER BY coin", &[&owner])
+        .await?;
+    let telegram_linked = match &state.telegram {
+        Some(tg) => tg.chats(&owner).await.map(|c| !c.is_empty()).unwrap_or(false),
+        None => false,
+    };
+    let watches: Vec<Value> = rows
+        .iter()
+        .map(|r| json!({ "coin": r.get::<_, String>(0), "thresholdUsd": r.get::<_, f64>(1), "notify": r.get::<_, bool>(2) }))
+        .collect();
+    Ok(Json(json!({
+        "telegramConfigured": state.telegram.is_some(),
+        "telegramLinked": telegram_linked,
+        "minThresholdUsd": TELEGRAM_MIN_THRESHOLD,
+        "cooldownMs": TELEGRAM_COOLDOWN_MS,
+        "watches": watches,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchBody {
+    pub threshold_usd: Option<f64>,
+    pub notify: Option<bool>,
+}
+
+/// `PUT /api/whales/watch/{coin}`: configure Telegram whale alerts for one coin (≥$100K floor).
+pub async fn set_watch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(coin): Path<String>,
+    Json(body): Json<WatchBody>,
+) -> ApiResult<Json<Value>> {
+    let owner = owner(&headers)?;
+    let coin = coin.trim().to_ascii_uppercase();
+    if !valid_coin(&coin) {
+        return Err(ApiError::bad_request("coin must be 1 to 20 uppercase letters/digits, like BTC"));
+    }
+    if !state.catalog.lists_coin(&coin).await {
+        return Err(ApiError::bad_request(format!("unlisted coin: {coin}")));
+    }
+    let notify = body.notify.unwrap_or(true);
+    let threshold = body.threshold_usd.unwrap_or(250_000.0);
+    if !(threshold.is_finite() && (TELEGRAM_MIN_THRESHOLD..=TELEGRAM_MAX_THRESHOLD).contains(&threshold)) {
+        return Err(ApiError::bad_request(format!(
+            "thresholdUsd must be between {TELEGRAM_MIN_THRESHOLD} and {TELEGRAM_MAX_THRESHOLD}"
+        )));
+    }
+    let now = now_ms();
+    let mut client = state.pool.get().await?;
+    let tx = client.transaction().await?;
+    tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&owner]).await?;
+    if notify {
+        let counts = tx
+            .query_one(
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE coin <> $2 AND notify = TRUE) FROM whale_watch WHERE owner = $1",
+                &[&owner, &coin],
+            )
+            .await?;
+        let total_watches: i64 = counts.get(0);
+        let other_watches: i64 = counts.get(1);
+        if total_watches == 0 && !crate::limits::new_owner(&state, &headers) {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many new watch owners; wait a moment".into(),
+            ));
+        }
+        if other_watches >= MAX_WATCHES_PER_OWNER {
+            return Err(ApiError::bad_request(format!(
+                "at most {MAX_WATCHES_PER_OWNER} watched coins per owner"
+            )));
+        }
+        tx.execute(
+            "INSERT INTO whale_watch (owner, coin, threshold_usd, notify, updated_at) VALUES ($1, $2, $3, TRUE, $4)
+             ON CONFLICT (owner, coin) DO UPDATE SET threshold_usd = EXCLUDED.threshold_usd, notify = TRUE, updated_at = EXCLUDED.updated_at",
+            &[&owner, &coin, &threshold, &now],
+        )
+        .await?;
+    } else {
+        tx.execute("DELETE FROM whale_watch WHERE owner = $1 AND coin = $2", &[&owner, &coin])
+            .await?;
+    }
+    tx.commit().await?;
+    let tracked = if let Some(whales) = state.whales.clone() {
+        let coins = whales.refresh_watches().await;
+        let is_tracked = coins.iter().any(|c| c == &coin);
+        tokio::spawn(async move {
+            whales.sync_markets().await;
+        });
+        is_tracked
+    } else {
+        false
+    };
+    Ok(Json(json!({ "coin": coin, "thresholdUsd": threshold, "notify": notify, "tracked": tracked })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trade(market: &str, venue: Venue, price: f64, qty: f64, buy: bool, at: i64) -> NormalizedTrade {
+        NormalizedTrade {
+            market: market.to_string(),
+            venue,
+            native: "BTCUSDT".to_string(),
+            price,
+            qty,
+            usd: price * qty,
+            buy,
+            at,
+            lighter_id: None,
+            taker_wallet: None,
+            maker_wallet: None,
+        }
+    }
+
+    #[test]
+    fn sweep_aggregator_merges_220ms_burst_and_classifies_sweep_vs_print() {
+        let mut agg = SweepAggregator::new(50_000.0);
+        let t0 = 1_800_000_000_000;
+        // 3 consecutive buys moving price up within 220ms -> 1 sweep of $90,000.
+        assert!(agg.push(&trade("binance-perp:BTCUSDT", Venue::BinancePerp, 90_000.0, 0.3, true, t0)).is_none());
+        assert!(agg.push(&trade("binance-perp:BTCUSDT", Venue::BinancePerp, 90_005.0, 0.3, true, t0 + 80)).is_none());
+        assert!(agg.push(&trade("binance-perp:BTCUSDT", Venue::BinancePerp, 90_010.0, 0.4, true, t0 + 160)).is_none());
+        // After 220ms gap, expiry flushes it as a single sweep.
+        let flushed = agg.flush_expired(t0 + 500);
+        assert_eq!(flushed.len(), 1);
+        let ev = &flushed[0];
+        assert_eq!(ev.kind, "sweep");
+        assert_eq!(ev.side, "buy");
+        assert_eq!(ev.coin, "BTC");
+        assert_eq!(ev.prints, Some(3));
+        assert_eq!(ev.price, 90_000.0);
+        assert_eq!(ev.end_price, Some(90_010.0));
+        assert!((ev.usd - 90_005.5).abs() < 1.0);
+    }
+
+    #[test]
+    fn book_wall_tracker_detects_wall_absorption_and_spoof() {
+        let mut tracker = BookWallTracker::new("BTC", "binance-perp:BTCUSDT", 500_000.0, 10.0);
+        let t0 = 1_800_000_000_000;
+        let mut bids = BTreeMap::new();
+        let mut asks = BTreeMap::new();
+        // Normal levels around $100,000 (cents = 10_000_000)
+        for i in 1..=10 {
+            bids.insert(10_000_000 - i * 1_000, 0.2); // $20K each
+            asks.insert(10_000_000 + i * 1_000, 0.2); // $20K each
+        }
+        // Large resting bid wall at $99,900: 8 BTC = $799,200
+        bids.insert(9_990_000, 8.0);
+        // Large ask wall at $100,100: 7 BTC = $700,700 (will be spoof-pulled in 3s)
+        asks.insert(10_010_000, 7.0);
+
+        assert!(tracker.sample(&bids, &asks, 100_000.0, t0).is_empty(), "not yet 5s old");
+
+        // At t0 + 3s, ask wall disappears without fills -> spoof!
+        asks.remove(&10_010_000);
+        let evs = tracker.sample(&bids, &asks, 100_000.0, t0 + 3_000);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, "spoof");
+        assert_eq!(evs[0].side, "sell");
+
+        // At t0 + 6s, bid wall still stands -> wall emitted!
+        let evs2 = tracker.sample(&bids, &asks, 100_000.0, t0 + 6_000);
+        assert_eq!(evs2.len(), 1);
+        assert_eq!(evs2[0].kind, "wall");
+        assert_eq!(evs2[0].side, "buy");
+
+        // Taker sells $500K into the bid wall, then wall drops -> absorption!
+        tracker.note_trade(99_900.0, 500_000.0, false);
+        bids.remove(&9_990_000);
+        let evs3 = tracker.sample(&bids, &asks, 100_000.0, t0 + 7_000);
+        assert_eq!(evs3.len(), 1);
+        assert_eq!(evs3[0].kind, "absorption");
+        assert_eq!(evs3[0].side, "buy");
+    }
+
+    #[test]
+    fn telegram_gate_enforces_100k_floor_and_60s_cooldown() {
+        let mut gate = TelegramGate::default();
+        let watches = vec![
+            // Even if DB row had $50K, server enforces hard $100K floor.
+            WhaleWatch { owner: "owner-aaaaaaaaaaaaaaaa".into(), coin: "BTC".into(), threshold_usd: 50_000.0, notify: true },
+            WhaleWatch { owner: "owner-bbbbbbbbbbbbbbbb".into(), coin: "BTC".into(), threshold_usd: 250_000.0, notify: true },
+            WhaleWatch { owner: "owner-cccccccccccccccc".into(), coin: "BTC".into(), threshold_usd: 100_000.0, notify: false },
+        ];
+        let mut ev = WhaleEventRow {
+            id: "test".into(),
+            at: 1_800_000_000_000,
+            coin: "BTC".into(),
+            market: "binance-perp:BTCUSDT".into(),
+            venue: "binance-perp".into(),
+            market_kind: "perp".into(),
+            kind: "sweep".into(),
+            side: "buy".into(),
+            price: 90_000.0,
+            end_price: Some(90_050.0),
+            qty: 1.0,
+            usd: 90_000.0,
+            prints: Some(3),
+            label: None,
+            wallet: None,
+        };
+        assert!(gate.recipients(&watches, &ev, ev.at).is_empty(), "below $100K floor");
+
+        ev.usd = 150_000.0;
+        assert_eq!(gate.recipients(&watches, &ev, ev.at), vec!["owner-aaaaaaaaaaaaaaaa"]);
+        // Within 60s cooldown -> suppressed for owner A, but $300K triggers owner B.
+        ev.usd = 300_000.0;
+        assert_eq!(gate.recipients(&watches, &ev, ev.at + 10_000), vec!["owner-bbbbbbbbbbbbbbbb"]);
+        // After 60s -> owner A eligible again.
+        assert_eq!(gate.recipients(&watches, &ev, ev.at + 61_000), vec!["owner-aaaaaaaaaaaaaaaa"]);
+    }
+
+    #[test]
+    fn sweep_aggregator_propagates_taker_wallet_on_hyperliquid() {
+        let mut agg = SweepAggregator::new(50_000.0);
+        let mut t = trade("hyperliquid-perp:BTCUSD", Venue::HyperliquidPerp, 90_000.0, 1.5, true, 1_800_000_000_000);
+        t.taker_wallet = Some("0xabcdef1234567890abcdef1234567890abcdef12".to_string());
+        assert!(agg.push(&t).is_none());
+        let flushed = agg.flush_all();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].wallet.as_deref(), Some("0xabcdef1234567890abcdef1234567890abcdef12"));
+    }
+
+    #[test]
+    fn coin_of_symbol_strips_quotes_and_maps_xbt() {
+        assert_eq!(coin_of_symbol("BTCUSDT"), "BTC");
+        assert_eq!(coin_of_symbol("BTC-USDT-SWAP"), "BTC");
+        assert_eq!(coin_of_symbol("XBTUSD"), "BTC");
+        assert_eq!(coin_of_symbol("1000PEPEUSDT"), "1000PEPE");
+        assert_eq!(coin_of_symbol("SOLUSDC"), "SOL");
+    }
+
+    #[test]
+    fn note_trade_requires_touching_wall_and_credits_only_single_nearest_wall() {
+        let mut tracker = BookWallTracker::new("BTC", "binance-perp:BTCUSDT", 500_000.0, 10.0);
+        let t0 = 1_800_000_000_000;
+        let mut bids = BTreeMap::new();
+        let mut asks = BTreeMap::new();
+        for i in 1..=10 {
+            bids.insert(10_000_000 - i * 1_000, 0.2);
+            asks.insert(10_000_000 + i * 1_000, 0.2);
+        }
+        // Two adjacent bid walls at $99,900 and $99,910, plus an ask wall at $100,100.
+        bids.insert(9_990_000, 8.0);
+        bids.insert(9_991_000, 8.0);
+        asks.insert(10_010_000, 7.0);
+        assert!(tracker.sample(&bids, &asks, 100_000.0, t0).is_empty());
+
+        // Taker sell $100 above the $99,900 bid wall ($100,000) must credit 0 absorption.
+        tracker.note_trade(100_000.0, 600_000.0, false);
+        assert_eq!(tracker.tracked.get(&(true, 9_990)).unwrap().filled_usd, 0.0);
+        assert_eq!(tracker.tracked.get(&(true, 9_991)).unwrap().filled_usd, 0.0);
+
+        // Taker buy $100 below the $100,100 ask wall ($100,000) must credit 0 absorption.
+        tracker.note_trade(100_000.0, 600_000.0, true);
+        assert_eq!(tracker.tracked.get(&(false, 10_010)).unwrap().filled_usd, 0.0);
+
+        // Taker sell at $99,902 is within range of both $99,900 and $99,910, but MUST credit ONLY nearest ($99,900).
+        tracker.note_trade(99_902.0, 200_000.0, false);
+        assert_eq!(tracker.tracked.get(&(true, 9_990)).unwrap().filled_usd, 200_000.0);
+        assert_eq!(tracker.tracked.get(&(true, 9_991)).unwrap().filled_usd, 0.0);
+
+        // Taker buy touching $100,100 credits the ask wall.
+        tracker.note_trade(100_100.0, 150_000.0, true);
+        assert_eq!(tracker.tracked.get(&(false, 10_010)).unwrap().filled_usd, 150_000.0);
+    }
+
+    #[test]
+    fn book_wall_tracker_reset_prevents_false_spoofs_after_reconnect() {
+        let mut tracker = BookWallTracker::new("BTC", "binance-perp:BTCUSDT", 500_000.0, 10.0);
+        let t0 = 1_800_000_000_000;
+        let mut bids = BTreeMap::new();
+        let mut asks = BTreeMap::new();
+        for i in 1..=10 {
+            bids.insert(10_000_000 - i * 1_000, 0.2);
+            asks.insert(10_000_000 + i * 1_000, 0.2);
+        }
+        asks.insert(10_010_000, 7.0);
+        assert!(tracker.sample(&bids, &asks, 100_000.0, t0).is_empty());
+
+        // Simulate reconnect/resync where the old wall is no longer present.
+        tracker.reset();
+        asks.remove(&10_010_000);
+        let evs = tracker.sample(&bids, &asks, 100_000.0, t0 + 2_000);
+        assert!(evs.is_empty(), "reset must clear pre-disconnect walls so no false spoof fires");
+    }
+
+    #[test]
+    fn fallback_liq_market_uses_canonical_usd_for_usd_perps() {
+        assert_eq!(fallback_liq_market("hyperliquid-perp", "BTC", "BTCUSDT"), "hyperliquid-perp:BTCUSD");
+        assert_eq!(fallback_liq_market("lighter-perp", "ETH", "ETHUSDT"), "lighter-perp:ETHUSD");
+        assert_eq!(fallback_liq_market("kraken-perp", "SOL", "SOLUSDT"), "kraken-perp:SOLUSD");
+        assert_eq!(fallback_liq_market("deribit-perp", "BTC", "BTCUSDT"), "deribit-perp:BTCUSD");
+        assert_eq!(fallback_liq_market("bitstamp-perp", "BTC", "BTCUSDT"), "bitstamp-perp:BTCUSD");
+        assert_eq!(fallback_liq_market("binance-perp", "BTC", "BTCUSDT"), "binance-perp:BTCUSDT");
+    }
+
+    #[test]
+    fn select_watched_coins_ranks_by_distinct_watcher_popularity() {
+        let mut watches = Vec::new();
+        let mut add = |owner: &str, coin: &str, notify: bool| {
+            watches.push(WhaleWatch {
+                owner: owner.to_string(),
+                coin: coin.to_string(),
+                threshold_usd: 250_000.0,
+                notify,
+            });
+        };
+        // Unpopular coin inserted first in DB order (1 watcher)
+        add("o1", "ZCOIN", true);
+        // Popular coin inserted later (3 distinct watchers)
+        add("o1", "DOGE", true);
+        add("o2", "DOGE", true);
+        add("o3", "DOGE", true);
+        // Second most popular (2 distinct watchers)
+        add("o1", "SUI", true);
+        add("o2", "SUI", true);
+        // Disabled watch must not count
+        add("o1", "DEAD", false);
+        add("o2", "DEAD", false);
+        add("o3", "DEAD", false);
+        add("o4", "DEAD", false);
+
+        // Max 5 slots: BTC, ETH, SOL (defaults) + DOGE (3) + SUI (2) -> ZCOIN and DEAD excluded.
+        let picked = select_watched_coins(&[], &watches, 5);
+        assert_eq!(picked, vec!["BTC", "ETH", "SOL", "DOGE", "SUI"]);
+
+        // Watched coins take priority over flow-followed coins; flow fills any remaining slots.
+        let flow = vec!["AVAX".to_string(), "LINK".to_string(), "ARB".to_string(), "DOGE".to_string()];
+        let picked_priority = select_watched_coins(&flow, &watches, 5);
+        assert_eq!(picked_priority, vec!["BTC", "ETH", "SOL", "DOGE", "SUI"]);
+
+        // With 7 slots: defaults (3) + watched (DOGE, SUI, ZCOIN) + remaining flow slot (AVAX).
+        let picked_with_flow = select_watched_coins(&flow, &watches, 7);
+        assert_eq!(picked_with_flow, vec!["BTC", "ETH", "SOL", "DOGE", "SUI", "ZCOIN", "AVAX"]);
+    }
+}

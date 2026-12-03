@@ -1,7 +1,7 @@
 /// <reference lib="deno.ns" />
 /** Moving panels: onto a group, beside it, and among a strip's tabs. */
 import { assertEquals } from 'jsr:@std/assert@1';
-import { defaultWorkspace, movePanel, newPanel, panelTimeframe, tabsOf, validate, type ChartPanelState, type LayoutNode, type WorkspaceDoc } from './model.ts';
+import { addPanel, defaultWorkspace, movePanel, newPanel, panelTimeframe, tabsOf, validate, type ChartPanelState, type LayoutNode, type WorkspaceDoc } from './model.ts';
 
 const types = (doc: WorkspaceDoc, n: LayoutNode): string => (n.kind === 'tabs' ? `[${n.panels.map((p) => doc.panels[p]!.type).join(',')}]` : `${n.dir}(${n.children.map((c) => types(doc, c)).join(' ')})`);
 const idOf = (doc: WorkspaceDoc, type: string) => Object.values(doc.panels).find((p) => p.type === type)!.id;
@@ -85,4 +85,21 @@ Deno.test('a chart keeps its heatmap settings, every exchange of Aggregate with 
   const back = validate(JSON.parse(JSON.stringify(doc)))!;
   const kept = back.panels[chart.id] as ChartPanelState;
   assertEquals([kept.heat, kept.heatSettings], [true, settings]);
+});
+
+Deno.test('a chart keeps its whale overlay settings, and a whales panel keeps its config', () => {
+  const doc = defaultWorkspace();
+  const chart = Object.values(doc.panels).find((p) => p.type === 'chart')! as ChartPanelState;
+  chart.whales = true;
+  chart.whalesSettings = 'min=250000;scope=market;hide=spoof';
+  chart.lsRatio = true;
+  const whales = newPanel('whales', { link: 'green' });
+  if (whales.type === 'whales') whales.cfg = 'min=500000;scope=watchlist;alert=1000000';
+  addPanel(doc, whales, tabsOf(doc.root, chart.id)!.id, 'center');
+  const back = validate(JSON.parse(JSON.stringify(doc)))!;
+  const kept = back.panels[chart.id] as ChartPanelState;
+  assertEquals([kept.whales, kept.whalesSettings, kept.lsRatio], [true, 'min=250000;scope=market;hide=spoof', true]);
+  const keptPanel = back.panels[whales.id];
+  assertEquals(keptPanel?.type, 'whales');
+  assertEquals(keptPanel?.type === 'whales' ? keptPanel.cfg : undefined, 'min=500000;scope=watchlist;alert=1000000');
 });

@@ -28,6 +28,7 @@ export interface ChartController {
   tool(kind: string): void;
   resetView(): void;
   showRange(days: number | null): void;
+  showSpan(from: number, to: number): void;
   /** Undo or redo the last drawing change; false when there was none. */
   undo(): boolean;
   redo(): boolean;

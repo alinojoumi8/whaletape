@@ -102,6 +102,41 @@ const MAGNET_PX: f32 = 14.0;
 /// How large a flow mark is drawn, by how hard its minute ran.
 const FLOW_MIN_RADIUS: f32 = 3.0;
 const FLOW_MAX_RADIUS: f32 = 9.0;
+/// How large a whale bubble is drawn, sqrt-scaled against the largest visible hit.
+const WHALE_MIN_RADIUS: f32 = 4.0;
+const WHALE_MAX_RADIUS: f32 = 15.0;
+const WHALE_BAND_PX: f32 = 88.0;
+
+/// Insertion sort by timestamp — O(N) on already-sorted feeds and avoids pulling
+/// Rust's ~6 kB driftsort monomorphizations into WASM.
+fn sort_by_at<T>(slice: &mut [T], at: fn(&T) -> i64) {
+    for i in 1..slice.len() {
+        let mut j = i;
+        while j > 0 && at(&slice[j - 1]) > at(&slice[j]) {
+            slice.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+}
+
+/// Binary-search `[lo, hi)` of a sorted slice whose timestamp lies in `[lo_t, hi_t)`.
+fn time_window<T>(slice: &[T], lo_t: i64, hi_t: i64, at: fn(&T) -> i64) -> (usize, usize) {
+    let lower = |target: i64| {
+        let (mut l, mut r) = (0usize, slice.len());
+        while l < r {
+            let mid = l + (r - l) / 2;
+            if at(&slice[mid]) < target {
+                l = mid + 1;
+            } else {
+                r = mid;
+            }
+        }
+        l
+    };
+    let lo = lower(lo_t);
+    let hi = lower(hi_t);
+    (lo, hi.max(lo))
+}
 /// How near an alert's line the pointer must be to take it. A hairline is hard
 /// to hit, so the grab reaches further than the line is drawn.
 const ALERT_HIT_PX: f32 = 7.0;
@@ -162,6 +197,52 @@ pub struct FlowMark {
     pub price: f64,
     /// Net dollars: buyers took more above zero, sellers below.
     pub usd: f64,
+}
+
+/// Kind of discrete whale event drawn on the price pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WhaleKind {
+    Print = 0,
+    Sweep = 1,
+    Wall = 2,
+    Absorption = 3,
+    Spoof = 4,
+    Liquidation = 5,
+    OnchainFlow = 6,
+}
+
+impl WhaleKind {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Sweep,
+            2 => Self::Wall,
+            3 => Self::Absorption,
+            4 => Self::Spoof,
+            5 => Self::Liquidation,
+            6 => Self::OnchainFlow,
+            _ => Self::Print,
+        }
+    }
+}
+
+/// A whale event drawn natively on the price pane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WhaleMark {
+    pub at: i64,
+    pub price: f64,
+    /// Sweep end price when `kind == Sweep` (0.0 if none).
+    pub end_price: f64,
+    pub usd: f64,
+    /// True for buy / bid wall / short liquidation / exchange outflow.
+    pub buy: bool,
+    pub kind: WhaleKind,
+    /// Venue icon index (`MARK_ORDER`), or `u8::MAX` for none.
+    pub mark: u8,
+    /// Merged print or cluster count (`1` for a single event).
+    pub count: u16,
+    /// Caller's index, returned verbatim on hover so sorting never breaks lookup.
+    pub index: u32,
 }
 
 /// An active price alert, drawn as a level across the price pane.
@@ -233,6 +314,8 @@ pub struct Legend {
     pub live: Option<(i64, f32)>,
     /// The flow mark under the pointer: which one, and where it sits.
     pub flow: Option<(usize, f32, f32)>,
+    /// The whale mark under the pointer: caller's index, and where it sits.
+    pub whale: Option<(usize, f32, f32)>,
     /// The footprint cell under the pointer, as the screen groups it, for the
     /// page to hang its reading on.
     pub footprint: Option<FootprintCell>,
@@ -620,6 +703,10 @@ pub struct Chart {
     selected_alert: Option<i64>,
     /// Minutes whose flow ran hard, oldest first, as the page sent them.
     flow: Vec<FlowMark>,
+    /// Whale marks drawn on the price pane, sorted oldest first by `at`.
+    whales: Vec<WhaleMark>,
+    /// Whether `whales` contains any resting wall bands that may originate left of the viewport.
+    has_whale_walls: bool,
     /// Another market's candles are on the way; these are the last one's.
     loading: bool,
     drag: Drag,
@@ -714,6 +801,8 @@ impl Chart {
             linked_cross: None,
             alerts: Vec::new(),
             flow: Vec::new(),
+            whales: Vec::new(),
+            has_whale_walls: false,
             loading: false,
             drag: Drag::None,
             drawings: Vec::new(),
@@ -844,8 +933,11 @@ impl Chart {
         self.live_stale = false;
         if self.candles.is_empty() {
             self.view_ready = false;
-            // Another market on its way: the last one's footprint is not its.
+            // Another market on its way: clear the last market's overlays.
             self.footprint.clear();
+            self.flow.clear();
+            self.whales.clear();
+            self.has_whale_walls = false;
         }
         if let Some((from, to)) = self.span {
             self.frame_span(from, to);
@@ -1405,9 +1497,20 @@ impl Chart {
     }
 
     /// The minutes whose flow ran hard, to mark on the candles. Oldest first.
-    pub fn set_flow(&mut self, marks: Vec<FlowMark>) {
+    pub fn set_flow(&mut self, mut marks: Vec<FlowMark>) {
+        sort_by_at(&mut marks, |m| m.at);
         if self.flow != marks {
             self.flow = marks;
+            self.touch();
+        }
+    }
+
+    /// Whale marks to draw on the price pane; sorted oldest-first for O(log N) culling.
+    pub fn set_whales(&mut self, mut marks: Vec<WhaleMark>) {
+        sort_by_at(&mut marks, |m| m.at);
+        if self.whales != marks {
+            self.has_whale_walls = marks.iter().any(|m| m.kind == WhaleKind::Wall);
+            self.whales = marks;
             self.touch();
         }
     }
@@ -1453,40 +1556,267 @@ impl Chart {
         self.styles.of("flow", if mark.usd > 0.0 { "bought" } else { "sold" })
     }
 
+    /// Upper exclusive timestamp bound for event marks (gates future marks during bar replay).
+    fn mark_cutoff(&self) -> i64 {
+        if self.replay {
+            let newest = self.newest_time();
+            if newest == i64::MAX { i64::MAX } else { self.timeframe.end(newest) }
+        } else {
+            i64::MAX
+        }
+    }
+
+    /// Visible time span `(lo, hi)` (ms) with 2 bars of slack on each side, clamped to replay cutoff.
+    fn visible_time_span(&self) -> Option<(i64, i64)> {
+        if self.times.is_empty() {
+            return None;
+        }
+        let (l0, l1) = self.time.visible();
+        let lo = logical_to_time(&self.times, l0 - 2.0)? as i64;
+        let hi = (logical_to_time(&self.times, l1 + 2.0)? as i64).min(self.mark_cutoff());
+        Some((lo, hi))
+    }
+
+    fn flow_window(&self) -> (usize, usize) {
+        let Some((lo_t, hi_t)) = self.visible_time_span() else { return (0, 0) };
+        time_window(&self.flow, lo_t, hi_t, |m| m.at)
+    }
+
+    fn flow_biggest(&self, lo: usize, hi: usize) -> f64 {
+        self.flow[lo..hi].iter().map(|m| m.usd.abs()).fold(1.0, f64::max)
+    }
+
+    fn flow_radius_of(usd: f64, biggest: f64) -> f32 {
+        let share = (usd.abs() / biggest.max(1.0)).within(0.0, 1.0) as f32;
+        FLOW_MIN_RADIUS + (FLOW_MAX_RADIUS - FLOW_MIN_RADIUS) * share.sqrt()
+    }
+
     pub fn flow_at(&self, x: f32, y: f32) -> Option<(usize, f32, f32)> {
-        if !self.flow_shown() {
+        if !self.flow_shown() || self.flow.is_empty() {
             return None;
         }
         let pane = self.panes.first()?;
         if x < 0.0 || x >= pane.plot.w || y < pane.plot.y || y > pane.plot.bottom() {
             return None;
         }
-        self.flow
+        let (lo, hi) = self.flow_window();
+        let biggest = self.flow_biggest(lo, hi);
+        self.flow[lo..hi]
             .iter()
             .enumerate()
             .filter(|(_, mark)| !self.flow_style(mark).off)
-            .filter_map(|(i, mark)| {
+            .filter_map(|(offset, mark)| {
                 let (mx, my) = self.flow_xy(mark, pane)?;
-                let reach = self.flow_radius(mark) + 5.0;
-                ((mx - x).hypot(my - y) <= reach).then_some((i, mx, my))
+                let reach = Self::flow_radius_of(mark.usd, biggest) + 5.0;
+                ((mx - x).hypot(my - y) <= reach).then_some((lo + offset, mx, my))
             })
             .min_by(|a, b| (a.1 - x).hypot(a.2 - y).total_cmp(&(b.1 - x).hypot(b.2 - y)))
     }
 
     /// Where a mark sits, or nothing when its minute is off the chart.
     fn flow_xy(&self, mark: &FlowMark, pane: &PaneView) -> Option<(f32, f32)> {
-        let logical = time_to_logical(&self.times, mark.at as f64)?;
+        self.event_xy(mark.at, mark.price, pane)
+    }
+
+    fn event_xy(&self, at: i64, price: f64, pane: &PaneView) -> Option<(f32, f32)> {
+        let logical = time_to_logical(&self.times, at as f64)?;
         let x = self.time.x(logical) as f32;
-        let y = pane.scale.y(mark.price) as f32;
+        let y = pane.scale.y(price) as f32;
         (x.is_finite() && y.is_finite()).then_some((x, y))
     }
 
     /// How big a mark is drawn: the bigger the flow, the bigger the dot, within
     /// reason — a minute ten times the threshold is not ten times the circle.
+    #[cfg(test)]
     fn flow_radius(&self, mark: &FlowMark) -> f32 {
         let biggest = self.flow.iter().map(|m| m.usd.abs()).fold(1.0, f64::max);
-        let share = (mark.usd.abs() / biggest).within(0.0, 1.0) as f32;
-        FLOW_MIN_RADIUS + (FLOW_MAX_RADIUS - FLOW_MIN_RADIUS) * share.sqrt()
+        Self::flow_radius_of(mark.usd, biggest)
+    }
+
+    fn whale_window(&self) -> (usize, usize) {
+        let Some((lo_t, hi_t)) = self.visible_time_span() else { return (0, 0) };
+        time_window(&self.whales, lo_t, hi_t, |m| m.at)
+    }
+
+    fn whale_radius(usd: f64, biggest: f64) -> f32 {
+        let share = (usd.abs() / biggest.max(1.0)).within(0.0, 1.0) as f32;
+        WHALE_MIN_RADIUS + (WHALE_MAX_RADIUS - WHALE_MIN_RADIUS) * share.sqrt()
+    }
+
+    fn whale_band_end(kind: WhaleKind, x: f32, plot_w: f32) -> f32 {
+        match kind {
+            WhaleKind::Wall => plot_w,
+            WhaleKind::Absorption | WhaleKind::Spoof => (x + WHALE_BAND_PX).min(plot_w),
+            _ => x,
+        }
+    }
+
+    fn visit_whales(&self, lo: usize, hi: usize, cutoff: i64, mut f: impl FnMut(&WhaleMark)) {
+        if self.has_whale_walls {
+            for m in &self.whales[..lo] {
+                if m.kind == WhaleKind::Wall && m.at < cutoff {
+                    f(m);
+                }
+            }
+        }
+        for m in &self.whales[lo..hi] {
+            f(m);
+        }
+    }
+
+    fn whale_biggest(&self, lo: usize, hi: usize, cutoff: i64) -> f64 {
+        let mut biggest = 1.0f64;
+        self.visit_whales(lo, hi, cutoff, |m| biggest = biggest.max(m.usd));
+        biggest
+    }
+
+    /// Whale mark under `(x, y)`, returning `(caller_index, anchor_x, anchor_y)`.
+    pub fn whale_at(&self, x: f32, y: f32) -> Option<(usize, f32, f32)> {
+        if self.whales.is_empty() {
+            return None;
+        }
+        let pane = self.panes.first()?;
+        if x < 0.0 || x >= pane.plot.w || y < pane.plot.y || y > pane.plot.bottom() {
+            return None;
+        }
+        let (lo, hi) = self.whale_window();
+        let cutoff = self.mark_cutoff();
+        let biggest = self.whale_biggest(lo, hi, cutoff);
+        let mut best: Option<(f32, usize, f32, f32)> = None;
+        self.visit_whales(lo, hi, cutoff, |m| {
+            let Some((mx, my)) = self.event_xy(m.at, m.price, pane) else { return };
+            let (dist, ax, ay) = match m.kind {
+                WhaleKind::Wall | WhaleKind::Absorption | WhaleKind::Spoof => {
+                    let x0 = mx.max(0.0);
+                    let x1 = Self::whale_band_end(m.kind, mx, pane.plot.w);
+                    let dy = (my - y).abs();
+                    if x1 <= x0 || x < x0 - 6.0 || x > x1 + 4.0 || dy > 7.0 {
+                        return;
+                    }
+                    (dy, mx.within(6.0, (pane.plot.w - 6.0).max(6.0)), my)
+                }
+                WhaleKind::OnchainFlow => {
+                    let pin_top = pane.plot.y + 14.0;
+                    if (mx - x).abs() > 7.0 || y < pin_top - 6.0 || y > my + 8.0 {
+                        return;
+                    }
+                    ((mx - x).abs(), mx, my.min(pin_top + 12.0))
+                }
+                WhaleKind::Print | WhaleKind::Sweep | WhaleKind::Liquidation => {
+                    let d = (mx - x).hypot(my - y);
+                    if mx < -WHALE_MAX_RADIUS || mx > pane.plot.w + WHALE_MAX_RADIUS || d > Self::whale_radius(m.usd, biggest) + 5.0 {
+                        return;
+                    }
+                    (d, mx, my)
+                }
+            };
+            if best.is_none_or(|b| dist < b.0) {
+                best = Some((dist, m.index as usize, ax, ay));
+            }
+        });
+        best.map(|(_, idx, ax, ay)| (idx, ax, ay))
+    }
+
+    fn paint_whales(&self, f: &mut Frame, price: &PaneView) {
+        if self.whales.is_empty() {
+            return;
+        }
+        let t = &self.theme;
+        let plot_w = price.plot.w;
+        let (lo, hi) = self.whale_window();
+        let cutoff = self.mark_cutoff();
+        let biggest = self.whale_biggest(lo, hi, cutoff);
+        let hovered = self.crosshair.filter(|_| self.tool.is_none()).and_then(|(x, y)| self.whale_at(x, y)).map(|(i, _, _)| i);
+        let diamond = |f: &mut Frame, x: f32, y: f32, r: f32, fill: Color| {
+            let (top, right, bot, left) = ((x, y - r), (x + r, y), (x, y + r), (x - r, y));
+            f.triangle(top, right, bot, fill);
+            f.triangle(top, bot, left, fill);
+        };
+        self.visit_whales(lo, hi, cutoff, |m| {
+            let Some((x, y)) = self.event_xy(m.at, m.price, price) else { return };
+            let on = hovered == Some(m.index as usize);
+            let base = if m.buy { t.bull } else { t.bear };
+            let r = Self::whale_radius(m.usd, biggest);
+            match m.kind {
+                WhaleKind::Wall => {
+                    let x0 = x.max(0.0);
+                    let w = plot_w - x0;
+                    if x > plot_w || w <= 0.0 {
+                        return;
+                    }
+                    let bh = if on { 6.0 } else { 4.0 };
+                    f.rect(x0, y - bh / 2.0, w, bh, base.faded(if on { 120 } else { 52 }));
+                    f.hline(x0, plot_w, y, if on { 1.75 } else { 1.25 }, base.faded(if on { 250 } else { 185 }));
+                    if x >= 0.0 {
+                        f.circle(x, y, if on { 4.0 } else { 3.0 }, base.faded(if on { 255 } else { 220 }));
+                    }
+                }
+                WhaleKind::Absorption => {
+                    let (x0, x1) = (x.max(0.0), Self::whale_band_end(m.kind, x, plot_w));
+                    if x1 <= x0 {
+                        return;
+                    }
+                    f.rect(x0, y - 3.0, x1 - x0, 6.0, base.faded(if on { 145 } else { 75 }));
+                    f.hline(x0, x1, y, 1.5, base.faded(if on { 255 } else { 220 }));
+                    let dr = (r * 0.65).within(4.5, 9.0);
+                    f.ring(x, y, dr + 2.5, 1.25, base.faded(if on { 255 } else { 215 }));
+                    diamond(f, x, y, dr, base.faded(if on { 245 } else { 195 }));
+                }
+                WhaleKind::Spoof => {
+                    let (x0, x1) = (x.max(0.0), Self::whale_band_end(m.kind, x, plot_w));
+                    if x1 <= x0 {
+                        return;
+                    }
+                    f.dashed_line(x0, y, x1, y, if on { 1.75 } else { 1.25 }, base.faded(if on { 235 } else { 165 }), 4.0, 3.0);
+                    f.ring(x, y, (r * 0.55).within(3.5, 7.5), 1.25, base.faded(if on { 245 } else { 185 }));
+                }
+                WhaleKind::Liquidation => {
+                    if x < -WHALE_MAX_RADIUS || x > plot_w + WHALE_MAX_RADIUS {
+                        return;
+                    }
+                    let dr = r * 0.95;
+                    diamond(f, x, y, dr, base.faded(if on { 235 } else { 140 }));
+                    let stroke = base.faded(if on { 255 } else { 235 });
+                    let pts = [(x, y - dr), (x + dr, y), (x, y + dr), (x - dr, y), (x, y - dr)];
+                    f.polyline(&pts, if on { 1.6 } else { 1.1 }, stroke);
+                    if r >= 9.5 && m.mark != u8::MAX {
+                        f.icon(x, y, (r * 1.05).min(13.0), if on { 255 } else { 215 }, m.mark, Some(price.plot));
+                    }
+                }
+                WhaleKind::OnchainFlow => {
+                    if x < -12.0 || x > plot_w + 12.0 {
+                        return;
+                    }
+                    let top = price.plot.y + 10.0;
+                    let pin = if m.buy { t.bull } else { t.alert };
+                    f.dashed_line(x, top, x, y, if on { 1.5 } else { 1.0 }, pin.faded(if on { 235 } else { 165 }), 3.0, 3.0);
+                    f.triangle((x, top), (x + 10.0, top + 4.5), (x, top + 9.0), pin.faded(if on { 255 } else { 215 }));
+                    f.circle(x, y, 3.5, pin.faded(if on { 255 } else { 210 }));
+                }
+                WhaleKind::Print | WhaleKind::Sweep => {
+                    if x < -WHALE_MAX_RADIUS || x > plot_w + WHALE_MAX_RADIUS {
+                        return;
+                    }
+                    if m.kind == WhaleKind::Sweep && m.end_price > 0.0 && m.end_price.is_finite() {
+                        let ey = price.scale.y(m.end_price) as f32;
+                        if ey.is_finite() && (ey - y).abs() > 2.0 {
+                            f.vline(x, y, ey, 2.0, base.faded(if on { 220 } else { 135 }));
+                        }
+                    }
+                    f.circle(x, y, r, base.faded(if on { 225 } else { 110 }));
+                    f.ring(x, y, r, if on { 1.5 } else { 1.1 }, base.faded(if on { 255 } else { 210 }));
+                    if m.kind == WhaleKind::Sweep || on {
+                        f.ring(x, y, r + 2.5, 1.15, base.faded(if on { 255 } else { 185 }));
+                    }
+                    if r >= 9.0 && m.mark != u8::MAX {
+                        f.icon(x, y, (r * 1.1).min(13.0), if on { 255 } else { 215 }, m.mark, Some(price.plot));
+                    }
+                    if m.count > 1 && r >= 7.0 {
+                        f.text(x, y - r - 3.0, format!("×{}", m.count as usize), base.faded(if on { 255 } else { 215 }), Align::Center, Baseline::Bottom, (t.font_px - 2.0).max(8.0), None, Some(price.plot));
+                    }
+                }
+            }
+        });
     }
 
     /// The alert line within a few pixels of (x, y) on the price pane.
@@ -2753,10 +3083,14 @@ impl Chart {
             }
         }
 
-        // ---- flow marks: a minute that ran hard one way, where it traded
+        // ---- flow & whale marks on the price pane
+        f.clip(Some(price.plot));
         if self.flow_shown() && !self.flow.is_empty() {
+            let (lo, hi) = self.flow_window();
+            let biggest = self.flow_biggest(lo, hi);
             let hovered = self.crosshair.filter(|_| self.tool.is_none()).and_then(|(x, y)| self.flow_at(x, y)).map(|(i, _, _)| i);
-            for (i, mark) in self.flow.iter().enumerate() {
+            for (offset, mark) in self.flow[lo..hi].iter().enumerate() {
+                let i = lo + offset;
                 let Some((x, y)) = self.flow_xy(mark, &price) else { continue };
                 if x < -FLOW_MAX_RADIUS || x > plot_w + FLOW_MAX_RADIUS {
                     continue;
@@ -2766,16 +3100,17 @@ impl Chart {
                     continue;
                 }
                 let base = own.color.unwrap_or(if mark.usd > 0.0 { t.bull } else { t.bear });
+                let r = Self::flow_radius_of(mark.usd, biggest);
                 let on = hovered == Some(i);
-                f.circle(x, y, self.flow_radius(mark), base.faded(if on { 220 } else { 90 }));
+                f.circle(x, y, r, base.faded(if on { 220 } else { 90 }));
                 if on {
-                    f.ring(x, y, self.flow_radius(mark) + 2.0, 1.0, base);
+                    f.ring(x, y, r + 2.0, 1.0, base);
                 }
             }
         }
+        self.paint_whales(f, &price);
 
         // ---- ribbon crosses, last price, drawings
-        f.clip(Some(price.plot));
         if !tpo && !self.hidden.contains("ribbon") && !self.styles.of("ribbon", "marks").off {
             let (rising, falling) = (self.styles.color("ribbon", "bull", t.ribbon_fast).with_alpha(255), self.styles.color("ribbon", "bear", t.ribbon_slow).with_alpha(255));
             for cross in self.engine.crosses.iter().filter(|c| c.index >= i0 && c.index <= i1) {
@@ -3535,6 +3870,7 @@ impl Chart {
             alert: self.crosshair.filter(|_| self.tool.is_none() && matches!(self.drag, Drag::None)).and_then(|(x, y)| self.alert_handle_at(x, y)),
             live: self.crosshair.filter(|_| self.tool.is_none() && matches!(self.drag, Drag::None)).and_then(|(x, y)| self.live_at(x, y)),
             flow: self.crosshair.filter(|_| self.tool.is_none() && matches!(self.drag, Drag::None)).and_then(|(x, y)| self.flow_at(x, y)),
+            whale: self.crosshair.filter(|_| self.tool.is_none() && matches!(self.drag, Drag::None)).and_then(|(x, y)| self.whale_at(x, y)),
             footprint: self.crosshair.filter(|_| self.tool.is_none() && matches!(self.drag, Drag::None)).and_then(|(x, y)| self.footprint_at(x, y)),
             tpo: self
                 .tpo_hovered()
@@ -6656,6 +6992,59 @@ mod tests {
         assert_eq!(c.legend().flow.map(|(i, _, _)| i), Some(0), "the page is told which one is hovered");
         assert!(painted(t.bull.with_alpha(220)) == 0, "and it brightens only once drawn again");
         assert!(c.render(1_800_000_000_000).colors.chunks(4).any(|p| *p == [t.bull.r, t.bull.g, t.bull.b, 220]));
+
+        // Replay hides future flow marks, and clearing candles clears flow marks too.
+        c.set_replay(true);
+        let replay_candles = c.candles()[..=400].to_vec();
+        c.set_candles(replay_candles);
+        c.render(1_800_000_000_000);
+        let (gx, gy) = c.flow_xy(&green, &c.panes[0]).unwrap();
+        assert_eq!(c.flow_at(gx, gy).map(|(i, _, _)| i), Some(0), "bar 400 is still at/before replay cutoff");
+        let (rx, ry) = c.flow_xy(&red, &c.panes[0]).unwrap();
+        assert_eq!(c.flow_at(rx, ry), None, "future bar 402 is hidden during bar replay");
+        c.set_candles(vec![]);
+        assert!(c.flow.is_empty(), "clearing candles for a market switch clears flow marks");
+    }
+
+    #[test]
+    fn whale_marks_render_hit_test_sort_and_gate_on_replay() {
+        let mut c = chart();
+        let b0 = c.candles()[400];
+        let b1 = c.candles()[402];
+        let b2 = c.candles()[405];
+        // Intentionally pass out of chronological order; caller indices must round-trip cleanly.
+        let sweep = WhaleMark { at: b2.open_time, price: b2.close, end_price: b2.high, usd: 2_500_000.0, buy: true, kind: WhaleKind::Sweep, mark: 0, count: 4, index: 11 };
+        let wall = WhaleMark { at: b0.open_time, price: b0.low, end_price: 0.0, usd: 1_200_000.0, buy: true, kind: WhaleKind::Wall, mark: 1, count: 1, index: 7 };
+        let liq = WhaleMark { at: b1.open_time, price: b1.high, end_price: 0.0, usd: 900_000.0, buy: false, kind: WhaleKind::Liquidation, mark: 2, count: 1, index: 3 };
+        let spoof = WhaleMark { at: b1.open_time + 5_000, price: b1.low, end_price: 0.0, usd: 600_000.0, buy: false, kind: WhaleKind::Spoof, mark: 0, count: 1, index: 5 };
+        c.set_whales(vec![sweep, wall, liq, spoof]);
+
+        let frame = c.render(1_800_000_000_000).clone();
+        assert!(frame.icons.iter().any(|ic| ic.mark == 0), "large sweep paints its exchange icon");
+        assert!(frame.texts.iter().any(|txt| txt.text == "×4"), "multi-fill sweep shows count badge");
+
+        let pane = c.panes[0];
+        let (sx, sy) = c.event_xy(sweep.at, sweep.price, &pane).unwrap();
+        assert_eq!(c.whale_at(sx, sy).map(|(i, _, _)| i), Some(11), "sorted marks return original caller index");
+        c.pointer_move(sx, sy);
+        assert_eq!(c.legend().whale.map(|(i, _, _)| i), Some(11), "legend exposes hovered whale index");
+
+        let (wx, wy) = c.event_xy(wall.at, wall.price, &pane).unwrap();
+        assert_eq!(c.whale_at((wx + 30.0).min(pane.plot.w - 4.0), wy).map(|(i, _, _)| i), Some(7), "horizontal wall band is hit-testable along its extension");
+
+        // Replay at bar 401 hides bar 402 & 405 whale marks while keeping bar 400's wall.
+        c.set_replay(true);
+        let cut = c.candles()[..=401].to_vec();
+        c.set_candles(cut);
+        c.render(1_800_000_000_000);
+        let pane2 = c.panes[0];
+        let (sx2, sy2) = c.event_xy(sweep.at, sweep.price, &pane2).unwrap();
+        let (wx2, wy2) = c.event_xy(wall.at, wall.price, &pane2).unwrap();
+        assert_eq!(c.whale_at(sx2, sy2), None, "future sweep is hidden during replay");
+        assert_eq!(c.whale_at((wx2 + 12.0).min(pane2.plot.w - 4.0), wy2).map(|(i, _, _)| i), Some(7), "past wall stays visible during replay");
+
+        c.set_candles(vec![]);
+        assert!(c.whales.is_empty(), "clearing candles clears whale marks");
     }
 
     #[test]

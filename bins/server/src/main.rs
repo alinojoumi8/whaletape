@@ -29,6 +29,7 @@ mod import;
 mod indices;
 mod journal;
 mod limits;
+mod long_short;
 mod messenger;
 mod liquidations;
 mod open_interest;
@@ -40,8 +41,13 @@ mod research;
 mod session;
 mod signals;
 mod telegram;
+mod trade_hub;
 mod trades;
 mod training;
+mod whale_dex;
+mod whale_hyperliquid;
+mod whale_onchain;
+mod whales;
 mod workspaces;
 
 use std::net::SocketAddr;
@@ -208,9 +214,10 @@ async fn main() -> anyhow::Result<()> {
             catalog.keep_fresh();
             let econ = econ::Calendar::start(&doh)?;
             alert_watch::start(work.clone(), doh.clone(), catalog.clone(), telegram.clone());
-            let flow = Some(flow::Flow::start(work.clone(), doh.clone(), catalog.clone(), telegram.clone()));
-            footprint::Footprint::start(work.clone(), doh.clone(), catalog.clone());
-            heatmap::Heatmap::start(work.clone(), doh.clone());
+            let trade_hub = trade_hub::TradeHub::start(doh.clone(), catalog.clone());
+            let flow_svc = flow::Flow::start(work.clone(), trade_hub.clone(), catalog.clone(), telegram.clone());
+            let footprint_svc = footprint::Footprint::start(work.clone(), doh.clone(), trade_hub.clone());
+            let heatmap_svc = heatmap::Heatmap::start(work.clone(), doh.clone());
             heatmap_history::start(work.clone(), doh.clone());
             let history: Vec<String> = cli.footprint_history.iter().map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect();
             footprint_history::start(work.clone(), &doh, cli.data_dir.join("footprint-archive"), history)?;
@@ -219,12 +226,38 @@ async fn main() -> anyhow::Result<()> {
             signals::start(work.clone(), &doh, catalog.clone(), telegram.clone(), site);
             let training = training::Live::new();
             training::start(work.clone(), doh.clone(), training.clone());
+            let liquidations = (!tickers.is_empty()).then(|| liquidations::Collector::start(work.clone(), tickers, doh.clone()));
+            let whales_svc = whales::Whales::start(
+                work.clone(),
+                doh.clone(),
+                catalog.clone(),
+                trade_hub.clone(),
+                Some(flow_svc.clone()),
+                liquidations.clone(),
+                telegram.clone(),
+            );
+            let whale_emit = whales_svc.emitter();
+            whale_onchain::start(doh.clone(), catalog.clone(), whale_emit.clone());
+            whale_dex::start(doh.clone(), whale_emit.clone());
+            let hl_whales = whale_hyperliquid::HyperliquidWhales::start(doh.clone(), whale_emit);
+            {
+                let hl = hl_whales.clone();
+                trade_hub.register(
+                    "whale_hyperliquid",
+                    Arc::new(move |t: &trade_hub::NormalizedTrade| hl.note_trade(t)),
+                );
+            }
+            let long_short = long_short::LongShort::new(doh.clone());
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let state = api::AppState {
                 econ,
                 open_interest,
-                flow,
+                flow: Some(flow_svc.clone()),
+                whales: Some(whales_svc.clone()),
+                hl_whales: Some(hl_whales),
+                long_short,
                 telegram,
-                liquidations: (!tickers.is_empty()).then(|| liquidations::Collector::start(work.clone(), tickers, doh.clone())),
+                liquidations,
                 pool,
                 work,
                 presence: presence::Presence::start(&cli.admin_key),
@@ -237,16 +270,75 @@ async fn main() -> anyhow::Result<()> {
                 sessions,
                 announcements,
                 messenger,
+                shutdown: shutdown_rx,
             };
             let app = api::router(state, cli.data_dir.clone(), cli.web_dir.clone());
             let listener = tokio::net::TcpListener::bind(cli.bind).await.with_context(|| format!("binding {}", cli.bind))?;
             tracing::info!(addr = %cli.bind, "listening");
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
-                .await?;
+
+            let flush_handle: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::new(tokio::sync::Mutex::new(None));
+            let flush_slot = flush_handle.clone();
+            let (flow_flush, footprint_flush, heatmap_flush, whales_flush) = (
+                flow_svc.clone(),
+                footprint_svc.clone(),
+                heatmap_svc.clone(),
+                whales_svc.clone(),
+            );
+            let graceful = async move {
+                shutdown_signal().await;
+                tracing::info!("shutting down — closing SSE streams and flushing buffered streams");
+                let _ = shutdown_tx.send(true);
+                let handle = tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        futures_util::future::join4(
+                            flow_flush.flush(),
+                            footprint_flush.flush(),
+                            heatmap_flush.flush(),
+                            whales_flush.flush(),
+                        ),
+                    )
+                    .await;
+                });
+                *flush_slot.lock().await = Some(handle);
+            };
+            let serve_result = axum::serve(listener, app)
+                .with_graceful_shutdown(graceful)
+                .await;
+            let handle = flush_handle.lock().await.take();
+            if let Some(handle) = handle {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+            } else {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    futures_util::future::join4(flow_svc.flush(), footprint_svc.flush(), heatmap_svc.flush(), whales_svc.flush()),
+                )
+                .await;
+            }
+            serve_result?;
             Ok(())
         }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
     }
 }

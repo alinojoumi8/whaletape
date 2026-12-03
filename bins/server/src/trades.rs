@@ -177,6 +177,8 @@ fn quoted(symbols: &[String]) -> String {
 
 /// One trade as both readers need it: what it cost, how much, and whether the
 /// aggressor was buying — the taker's side, which is what flow counts.
+/// Venues that publish trade participants (currently Hyperliquid) also attach
+/// `taker` and `maker` wallet addresses borrowed from the JSON frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Print<'a> {
     pub symbol: &'a str,
@@ -184,11 +186,79 @@ pub struct Print<'a> {
     pub qty: f64,
     pub buy: bool,
     pub at: i64,
+    pub taker: Option<&'a str>,
+    pub maker: Option<&'a str>,
+}
+
+fn plain_print<'a>(symbol: &'a str, price: f64, qty: f64, buy: bool, at: i64) -> Print<'a> {
+    Print { symbol, price, qty, buy, at, taker: None, maker: None }
 }
 
 /// A time an exchange writes as a string of milliseconds, which Gate takes to six decimals.
 fn millis(v: &Value) -> i64 {
     v.as_str().and_then(|t| t.parse::<f64>().ok()).map(|t| t as i64).or_else(|| v.as_i64()).unwrap_or_default()
+}
+
+/// Parse an ISO-8601 UTC timestamp with optional fractional seconds
+/// (`2026-11-05T15:54:35.753678Z` or `2026-09-25T08:10:49.1Z`) into epoch ms.
+pub fn parse_iso_ms(s: &str) -> i64 {
+    let trimmed = s.strip_suffix('Z').unwrap_or(s);
+    let (base, frac) = match trimmed.split_once('.') {
+        Some((b, f)) => (b, Some(f)),
+        None => (trimmed, None),
+    };
+    let Some(secs_ms) = tradoor_core::time::parse_iso(base) else { return 0 };
+    let extra = frac.map_or(0, |f| {
+        let mut ms = 0i64;
+        let mut scale = 100i64;
+        for b in f.bytes().take(3) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            ms += i64::from(b - b'0') * scale;
+            scale /= 10;
+        }
+        ms
+    });
+    secs_ms + extra
+}
+
+/// Whether a Deribit perpetual instrument is inverse (USD-denominated `amount`,
+/// e.g. `BTC-PERPETUAL`, `ETH-PERPETUAL`) vs linear coin-quoted (`SOL_USDC-PERPETUAL`,
+/// `BTC_USDC-PERPETUAL`).
+fn deribit_is_inverse(symbol: &str) -> bool {
+    let upper = symbol.to_ascii_uppercase();
+    if upper.contains("_USDC") || upper.contains("_USDT") || upper.ends_with("USDC") || upper.ends_with("USDT") {
+        return false;
+    }
+    !upper.contains('_')
+}
+
+/// Normalize raw trade `qty` into base coins for notional USD calculation.
+/// Fails closed (`None`) on contract-quoted venues when the contract multiplier is absent.
+pub fn normalized_coins(venue: Venue, symbol: &str, price: f64, qty: f64, contract: Option<f64>) -> Option<f64> {
+    if !(price.is_finite() && price > 0.0 && qty.is_finite() && qty > 0.0) {
+        return None;
+    }
+    match venue {
+        Venue::OkxPerp | Venue::GatePerp | Venue::BlofinPerp => {
+            let c = contract.filter(|c| c.is_finite() && *c > 0.0)?;
+            Some(qty * c)
+        }
+        Venue::DeribitPerp => {
+            if deribit_is_inverse(symbol) {
+                Some(qty / price)
+            } else {
+                Some(qty)
+            }
+        }
+        _ => Some(qty),
+    }
+}
+
+/// Whether `venue` reports trade sizes in contracts and requires a multiplier before computing USD.
+pub fn needs_contract_size(venue: Venue) -> bool {
+    matches!(venue, Venue::OkxPerp | Venue::GatePerp | Venue::BlofinPerp)
 }
 
 fn num(v: &Value) -> Option<f64> {
@@ -212,7 +282,7 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
             let Some(rows) = frame["data"].as_array() else { return };
             for r in rows {
                 let (Some(symbol), Some(price), Some(qty)) = (r["instId"].as_str(), num(&r["px"]), num(&r["sz"])) else { continue };
-                into.push(Print { symbol, price, qty, buy: r["side"] == "buy", at: millis(&r["ts"]) });
+                into.push(plain_print(symbol, price, qty, r["side"] == "buy", millis(&r["ts"])));
             }
         }
         // OKX's frames, with BloFin's names: sizes are contracts, as OKX's swaps' are.
@@ -223,7 +293,7 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
             let Some(rows) = frame["data"].as_array() else { return };
             for r in rows {
                 let (Some(symbol), Some(price), Some(qty)) = (r["instId"].as_str(), num(&r["price"]), num(&r["size"])) else { continue };
-                into.push(Print { symbol, price, qty, buy: r["side"] == "buy", at: millis(&r["ts"]) });
+                into.push(plain_print(symbol, price, qty, r["side"] == "buy", millis(&r["ts"])));
             }
         }
         Venue::HyperliquidPerp => {
@@ -234,7 +304,21 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
             for r in rows {
                 let (Some(symbol), Some(price), Some(qty)) = (r["coin"].as_str(), num(&r["px"]), num(&r["sz"])) else { continue };
                 // `B` is the aggressor buying, `A` taking the ask away.
-                into.push(Print { symbol, price, qty, buy: r["side"] == "B", at: r["time"].as_i64().unwrap_or_default() });
+                // `users` is `[buyer, seller]`, so taker/maker flips with `buy`.
+                let buy = r["side"] == "B";
+                let users = r["users"].as_array();
+                let buyer = users.and_then(|u| u.first()).and_then(Value::as_str).filter(|s| !s.is_empty());
+                let seller = users.and_then(|u| u.get(1)).and_then(Value::as_str).filter(|s| !s.is_empty());
+                let (taker, maker) = if buy { (buyer, seller) } else { (seller, buyer) };
+                into.push(Print {
+                    symbol,
+                    price,
+                    qty,
+                    buy,
+                    at: r["time"].as_i64().unwrap_or_default(),
+                    taker,
+                    maker,
+                });
             }
         }
         Venue::BitgetSpot | Venue::BitgetPerp => {
@@ -244,7 +328,7 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
             let (Some(symbol), Some(rows)) = (frame["arg"]["instId"].as_str(), frame["data"].as_array()) else { return };
             for r in rows {
                 let (Some(price), Some(qty)) = (num(&r["price"]), num(&r["size"])) else { continue };
-                into.push(Print { symbol, price, qty, buy: r["side"] == "buy", at: millis(&r["ts"]) });
+                into.push(plain_print(symbol, price, qty, r["side"] == "buy", millis(&r["ts"])));
             }
         }
         Venue::KrakenSpot => {
@@ -254,7 +338,8 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
             let Some(rows) = frame["data"].as_array() else { return };
             for r in rows {
                 let (Some(symbol), Some(price), Some(qty)) = (r["symbol"].as_str(), num(&r["price"]), num(&r["qty"])) else { continue };
-                into.push(Print { symbol, price, qty, buy: r["side"] == "buy", at: 0 });
+                let at = r["timestamp"].as_str().map(parse_iso_ms).unwrap_or_default();
+                into.push(plain_print(symbol, price, qty, r["side"] == "buy", at));
             }
         }
         Venue::KrakenPerp => {
@@ -266,7 +351,7 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
             };
             for r in rows {
                 let (Some(symbol), Some(price), Some(qty)) = (r["product_id"].as_str().or_else(|| frame["product_id"].as_str()), num(&r["price"]), num(&r["qty"])) else { continue };
-                into.push(Print { symbol, price, qty, buy: r["side"] == "buy", at: r["time"].as_i64().unwrap_or_default() });
+                into.push(plain_print(symbol, price, qty, r["side"] == "buy", r["time"].as_i64().unwrap_or_default()));
             }
         }
         Venue::LighterPerp => {
@@ -274,7 +359,7 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
             // is there, which is what an alert reads; flow is not followed here.
             let Some(market) = frame["channel"].as_str().and_then(|c| c.strip_prefix("market_stats:")) else { return };
             let Some(price) = num(&frame["market_stats"]["last_trade_price"]) else { return };
-            into.push(Print { symbol: market, price, qty: 0.0, buy: false, at: 0 });
+            into.push(plain_print(market, price, 0.0, false, 0));
         }
         Venue::GateSpot => {
             let r = &frame["result"];
@@ -282,7 +367,7 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
                 return;
             }
             let (Some(symbol), Some(price), Some(qty)) = (r["currency_pair"].as_str(), num(&r["price"]), num(&r["amount"])) else { return };
-            into.push(Print { symbol, price, qty, buy: r["side"] == "buy", at: millis(&r["create_time_ms"]) });
+            into.push(plain_print(symbol, price, qty, r["side"] == "buy", millis(&r["create_time_ms"])));
         }
         Venue::GatePerp => {
             if frame["channel"] != "futures.trades" || frame["event"] != "update" {
@@ -292,7 +377,7 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
             for r in rows {
                 let (Some(symbol), Some(price), Some(size)) = (r["contract"].as_str(), num(&r["price"]), r["size"].as_f64()) else { continue };
                 // In contracts; a negative size is a sale. It is the price that is read here.
-                into.push(Print { symbol, price, qty: size.abs(), buy: size > 0.0, at: millis(&r["create_time_ms"]) });
+                into.push(plain_print(symbol, price, size.abs(), size > 0.0, millis(&r["create_time_ms"])));
             }
         }
         // A perpetual's trades come as a list, a spot pair's one at a time; `m` is a sale.
@@ -303,22 +388,24 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
             let data = &frame["data"];
             for r in data.as_array().map_or_else(|| std::slice::from_ref(data), Vec::as_slice) {
                 let (Some(symbol), Some(price), Some(qty)) = (r["s"].as_str(), num(&r["p"]), num(&r["q"])) else { continue };
-                into.push(Print { symbol, price, qty, buy: r["m"] != true, at: millis(&r["T"]) });
+                into.push(plain_print(symbol, price, qty, r["m"] != true, millis(&r["T"])));
             }
         }
         Venue::HtxSpot | Venue::HtxPerp => {
             let Some(symbol) = frame["ch"].as_str().and_then(|c| c.strip_prefix("market.")).and_then(|c| c.strip_suffix(".trade.detail")) else { return };
             let Some(rows) = frame["tick"]["data"].as_array() else { return };
             for r in rows {
-                let (Some(price), Some(qty)) = (num(&r["price"]), num(&r["amount"])) else { continue };
-                into.push(Print { symbol, price, qty, buy: r["direction"] == "buy", at: millis(&r["ts"]) });
+                // HTX perp `amount` is in contracts while `quantity` is in base coins; fail closed when `quantity` is absent.
+                let qty = if venue == Venue::HtxPerp { num(&r["quantity"]) } else { num(&r["amount"]) };
+                let (Some(price), Some(qty)) = (num(&r["price"]), qty) else { continue };
+                into.push(plain_print(symbol, price, qty, r["direction"] == "buy", millis(&r["ts"])));
             }
         }
         // As `Channels` leaves it: `[id, time, amount, price]`, a negative amount a sale.
         Venue::BitfinexSpot | Venue::BitfinexPerp => {
             let t = &frame["trade"];
             let (Some(symbol), Some(price), Some(amount)) = (frame["symbol"].as_str(), num(&t[3]), t[2].as_f64()) else { return };
-            into.push(Print { symbol, price, qty: amount.abs(), buy: amount > 0.0, at: millis(&t[1]) });
+            into.push(plain_print(symbol, price, amount.abs(), amount > 0.0, millis(&t[1])));
         }
         Venue::DeribitPerp => {
             if !frame["params"]["channel"].as_str().is_some_and(|c| c.starts_with("trades.")) {
@@ -327,7 +414,7 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
             let Some(rows) = frame["params"]["data"].as_array() else { return };
             for r in rows {
                 let (Some(symbol), Some(price), Some(qty)) = (r["instrument_name"].as_str(), num(&r["price"]), num(&r["amount"])) else { continue };
-                into.push(Print { symbol, price, qty, buy: r["direction"] == "buy", at: millis(&r["timestamp"]) });
+                into.push(plain_print(symbol, price, qty, r["direction"] == "buy", millis(&r["timestamp"])));
             }
         }
         Venue::CoinbaseSpot => {
@@ -335,8 +422,9 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
                 return;
             }
             let (Some(symbol), Some(price), Some(qty)) = (frame["product_id"].as_str(), num(&frame["price"]), num(&frame["size"])) else { return };
+            let at = frame["time"].as_str().map(parse_iso_ms).unwrap_or_default();
             // `side` is the maker's, so the taker bought when it is a sell.
-            into.push(Print { symbol, price, qty, buy: frame["side"] == "sell", at: 0 });
+            into.push(plain_print(symbol, price, qty, frame["side"] == "sell", at));
         }
         Venue::BitstampSpot | Venue::BitstampPerp => {
             if frame["event"] != "trade" {
@@ -346,7 +434,7 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
             let d = &frame["data"];
             let (Some(price), Some(qty)) = (num(&d["price"]), num(&d["amount"])) else { return };
             // `type` 0 is a buy. Spot's `timestamp` is in seconds and a perpetual's in milliseconds.
-            into.push(Print { symbol, price, qty, buy: d["type"] == 0, at: millis(&d["microtimestamp"]) / 1000 });
+            into.push(plain_print(symbol, price, qty, d["type"] == 0, millis(&d["microtimestamp"]) / 1000));
         }
         Venue::BybitSpot | Venue::BybitPerp => {
             if !frame["topic"].as_str().is_some_and(|t| t.starts_with("publicTrade.")) {
@@ -355,7 +443,7 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
             let Some(rows) = frame["data"].as_array() else { return };
             for r in rows {
                 let (Some(symbol), Some(price), Some(qty)) = (r["s"].as_str(), num(&r["p"]), num(&r["v"])) else { continue };
-                into.push(Print { symbol, price, qty, buy: r["S"] == "Buy", at: r["T"].as_i64().unwrap_or_default() });
+                into.push(plain_print(symbol, price, qty, r["S"] == "Buy", r["T"].as_i64().unwrap_or_default()));
             }
         }
         _ => {
@@ -364,7 +452,7 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
             }
             let (Some(symbol), Some(price), Some(qty)) = (frame["s"].as_str(), num(&frame["p"]), num(&frame["q"])) else { return };
             // `m` is whether the BUYER was the maker, so the taker bought when it is false.
-            into.push(Print { symbol, price, qty, buy: frame["m"] == false, at: frame["T"].as_i64().unwrap_or_default() });
+            into.push(plain_print(symbol, price, qty, frame["m"] == false, frame["T"].as_i64().unwrap_or_default()));
         }
     }
 }
@@ -495,7 +583,9 @@ mod tests {
         let spot = r#"{"ch":"market.btcusdt.trade.detail","ts":1,"tick":{"id":9,"ts":1,"data":[{"id":1,"ts":1793894074053,"tradeId":103668665080,"amount":6.75E-4,"price":75595.79,"direction":"buy"}]}}"#;
         assert_eq!(timed_prints(Venue::HtxSpot, spot), [("btcusdt".to_string(), 75_595.79, 6.75e-4, true, 1_793_894_074_053)]);
         let perp = r#"{"ch":"market.BTC-USDT.trade.detail","ts":1,"tick":{"id":9,"ts":1,"data":[{"amount":132,"quantity":0.132,"ts":1,"id":1,"price":75578.5,"direction":"sell"}]}}"#;
-        assert_eq!(prints(Venue::HtxPerp, perp), [("BTC-USDT".to_string(), 75_578.5, 132.0, false)]);
+        assert_eq!(prints(Venue::HtxPerp, perp), [("BTC-USDT".to_string(), 75_578.5, 0.132, false)], "HTX perp reads coin quantity");
+        let perp_missing_qty = r#"{"ch":"market.BTC-USDT.trade.detail","ts":1,"tick":{"id":9,"ts":1,"data":[{"amount":132,"ts":1,"id":1,"price":75578.5,"direction":"sell"}]}}"#;
+        assert!(prints(Venue::HtxPerp, perp_missing_qty).is_empty(), "HTX perp fails closed when coin quantity is missing instead of falling back to contracts");
         assert!(prints(Venue::HtxPerp, r#"{"ch":"market.BTC-USDT.depth.step0","tick":{"bids":[]}}"#).is_empty());
         assert_eq!(reply(Venue::HtxPerp, r#"{"ping":1793894075239}"#).as_deref(), Some(r#"{"pong":1793894075239}"#));
         assert_eq!(reply(Venue::HtxPerp, r#"{"id":"a","status":"ok"}"#), None);
@@ -571,5 +661,72 @@ mod tests {
         for venue in Venue::ALL {
             assert_eq!(stream_urls(venue).is_empty(), venue == Venue::Index, "{}", venue.id());
         }
+    }
+
+    #[test]
+    fn iso_timestamps_and_contract_normalization_fail_closed() {
+        let kraken = r#"{"channel":"trade","data":[{"symbol":"BTC/USD","side":"sell","price":84090.1,"qty":0.02,"timestamp":"2026-09-25T08:10:49.1Z"}]}"#;
+        let kt = timed_prints(Venue::KrakenSpot, kraken);
+        assert_eq!(kt[0].4, tradoor_core::time::parse_iso("2026-09-25T08:10:49").unwrap() + 100);
+
+        let coinbase = r#"{"type":"match","trade_id":1,"side":"sell","size":"0.5","price":"75479","product_id":"BTC-USD","time":"2026-11-05T15:54:35.753678Z"}"#;
+        let ct = timed_prints(Venue::CoinbaseSpot, coinbase);
+        assert_eq!(ct[0].4, tradoor_core::time::parse_iso("2026-11-05T15:54:35").unwrap() + 753);
+
+        // Contract-quoted venues must fail closed when multiplier is missing.
+        assert_eq!(normalized_coins(Venue::OkxPerp, "BTC-USDT-SWAP", 80_000.0, 10.0, None), None);
+        assert_eq!(normalized_coins(Venue::OkxPerp, "BTC-USDT-SWAP", 80_000.0, 10.0, Some(0.01)), Some(0.1));
+        assert_eq!(normalized_coins(Venue::GatePerp, "BTC_USDT", 80_000.0, 100.0, None), None);
+        assert_eq!(normalized_coins(Venue::GatePerp, "BTC_USDT", 80_000.0, 100.0, Some(0.0001)), Some(0.01));
+        assert_eq!(normalized_coins(Venue::BlofinPerp, "BTC-USDT", 80_000.0, 5.0, None), None);
+        // Deribit inverse perpetuals quote `amount` in USD; linear USDC perpetuals quote `amount` in base coins.
+        assert_eq!(normalized_coins(Venue::DeribitPerp, "BTC-PERPETUAL", 80_000.0, 80_000.0, None), Some(1.0));
+        assert_eq!(normalized_coins(Venue::DeribitPerp, "ETH-PERPETUAL", 2_500.0, 5_000.0, None), Some(2.0));
+        assert_eq!(normalized_coins(Venue::DeribitPerp, "SOL_USDC-PERPETUAL", 150.0, 42.5, None), Some(42.5));
+        assert_eq!(normalized_coins(Venue::DeribitPerp, "BTC_USDC-PERPETUAL", 80_000.0, 1.25, None), Some(1.25));
+        assert_eq!(normalized_coins(Venue::LighterPerp, "1", 80_000.0, 0.0, None), None);
+    }
+
+    #[test]
+    fn hyperliquid_attributes_taker_and_maker_wallets_from_users() {
+        let buyer = "0x1111111111111111111111111111111111111111";
+        let seller = "0x2222222222222222222222222222222222222222";
+        let frame: Value = serde_json::from_str(&format!(
+            r#"{{"channel":"trades","data":[
+                {{"coin":"BTC","side":"B","px":"84120.0","sz":"2.5","time":1790000000000,"users":["{buyer}","{seller}"]}},
+                {{"coin":"BTC","side":"A","px":"84119.0","sz":"1.5","time":1790000000001,"users":["{buyer}","{seller}"]}},
+                {{"coin":"ETH","side":"B","px":"2500.0","sz":"10.0","time":1790000000002}},
+                {{"coin":"SOL","side":"A","px":"150.0","sz":"50.0","time":1790000000003,"users":["","{seller}"]}}
+            ]}}"#
+        ))
+        .unwrap();
+        let mut into = Vec::new();
+        read_prints(Venue::HyperliquidPerp, &frame, &mut into);
+        assert_eq!(into.len(), 4);
+
+        // side == "B" -> buyer is taker, seller is maker.
+        assert!(into[0].buy);
+        assert_eq!(into[0].taker, Some(buyer));
+        assert_eq!(into[0].maker, Some(seller));
+
+        // side == "A" -> seller is taker, buyer is maker.
+        assert!(!into[1].buy);
+        assert_eq!(into[1].taker, Some(seller));
+        assert_eq!(into[1].maker, Some(buyer));
+
+        // Missing users array stays None without dropping the print.
+        assert_eq!(into[2].taker, None);
+        assert_eq!(into[2].maker, None);
+
+        // Empty buyer entry becomes None while non-empty seller still maps to taker on side "A".
+        assert_eq!(into[3].taker, Some(seller));
+        assert_eq!(into[3].maker, None);
+
+        // Non-Hyperliquid venues leave taker/maker as None.
+        let binance: Value = serde_json::from_str(r#"{"e":"aggTrade","s":"BTCUSDT","p":"80000","q":"0.25","m":false}"#).unwrap();
+        read_prints(Venue::BinancePerp, &binance, &mut into);
+        assert_eq!(into.len(), 1);
+        assert_eq!(into[0].taker, None);
+        assert_eq!(into[0].maker, None);
     }
 }

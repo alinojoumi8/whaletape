@@ -25,6 +25,8 @@ export interface Legend {
   live?: { id: number; y: number } | null;
   /** The flow mark under the pointer: which one, and where it sits. */
   flow: { index: number; x: number; y: number } | null;
+  /** The whale mark under the pointer: caller's index, and where it sits. */
+  whale: { index: number; x: number; y: number } | null;
   /** The footprint row under the pointer, as the screen groups it: its bar, the
    *  prices it covers, what was bought and sold there, and where it sits. */
   footprint: { time: number; price: number; step: number; buy: number; sell: number; x: number; y: number } | null;
@@ -347,6 +349,8 @@ export type ToWorker =
   | { t: 'alerts'; id: string; list: { id: number; price: number; style?: AlertStyle }[] }
   /** Minutes whose taker flow ran hard, marked on the candles. */
   | { t: 'flow'; id: string; marks: { at: number; price: number; usd: number }[] }
+  /** Whale marks drawn natively on the price pane: stride-6 flat array `[at, price, endPrice, usd, flags, index, …]`. */
+  | { t: 'whales'; id: string; flat: Float64Array }
   /** Volume by price: per bar, its time, how many levels follow, then each
    *  level as price, coins bought, coins sold. */
   | { t: 'footprint'; id: string; flat: Float64Array; grid: number; fitted: boolean; keep?: number }
@@ -370,6 +374,8 @@ export type ToWorker =
   | { t: 'theme'; key: string; value: string }
   /** A heatmap under the chart: the port its worker hears the view on (null: gone), and the background to draw (see-through while it is on). */
   | { t: 'heat'; id: string; port?: MessagePort | null; bg: string }
+  /** A sub-pane synced to the chart's visible `[from, to]` time range (ms) and plot width `axisX` (null: detached). */
+  | { t: 'viewPort'; id: string; port: MessagePort | null }
   /** What the layout keeps in step across its charts: the crosshair's time, and the time at the right edge. */
   | { t: 'sync'; crosshair: boolean; time: boolean }
   /** Every exchange's mark, as `markSpec` writes it, numbered by MARK_ORDER. */
