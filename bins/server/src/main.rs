@@ -140,13 +140,15 @@ struct Cli {
     anthropic_api_key: String,
     #[arg(long, env = "TRADOOR_ANTHROPIC_MODEL", default_value = "")]
     anthropic_model: String,
-    /// OpenAI API key, optional model & custom base URL override.
+    /// OpenAI API key, optional model, reasoning effort & custom base URL override.
     #[arg(long, env = "TRADOOR_OPENAI_API_KEY", default_value = "", hide_env_values = true)]
     openai_api_key: String,
     #[arg(long, env = "TRADOOR_OPENAI_MODEL", default_value = "")]
     openai_model: String,
     #[arg(long, env = "TRADOOR_OPENAI_BASE_URL", default_value = "")]
     openai_base_url: String,
+    #[arg(long, env = "TRADOOR_OPENAI_REASONING_EFFORT", default_value = "")]
+    openai_reasoning_effort: String,
     /// OpenRouter API key & optional model override.
     #[arg(long, env = "TRADOOR_OPENROUTER_API_KEY", default_value = "", hide_env_values = true)]
     openrouter_api_key: String,
@@ -359,6 +361,7 @@ async fn main() -> anyhow::Result<()> {
                 openai_key: env_or(&cli.openai_api_key, "OPENAI_API_KEY"),
                 openai_model: cli.openai_model.clone(),
                 openai_base_url: cli.openai_base_url.clone(),
+                openai_reasoning_effort: cli.openai_reasoning_effort.clone(),
                 openrouter_key: env_or(&cli.openrouter_api_key, "OPENROUTER_API_KEY"),
                 openrouter_model: cli.openrouter_model.clone(),
                 venice_key: env_or(&cli.venice_api_key, "VENICE_API_KEY"),

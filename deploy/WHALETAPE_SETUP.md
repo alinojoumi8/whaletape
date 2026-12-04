@@ -19,11 +19,12 @@ TRADOOR_LLM_PROVIDER="auto"
 
 # Claude (Anthropic) — also accepts ANTHROPIC_API_KEY
 TRADOOR_ANTHROPIC_API_KEY="sk-ant-..."
-# TRADOOR_ANTHROPIC_MODEL="claude-sonnet-4-20250514"
+# TRADOOR_ANTHROPIC_MODEL="claude-sonnet-5-5"
 
 # OpenAI — also accepts OPENAI_API_KEY
 TRADOOR_OPENAI_API_KEY="sk-..."
-# TRADOOR_OPENAI_MODEL="gpt-4.1-mini"
+# TRADOOR_OPENAI_MODEL="gpt-6.2-sol"
+# TRADOOR_OPENAI_REASONING_EFFORT="medium"
 
 # OpenRouter — also accepts OPENROUTER_API_KEY
 TRADOOR_OPENROUTER_API_KEY="sk-or-v1-..."

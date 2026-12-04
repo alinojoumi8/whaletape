@@ -19,9 +19,10 @@ use serde_json::{json, Value};
 
 use crate::dns::Doh;
 
-const LLM_TIMEOUT: Duration = Duration::from_secs(35);
-pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-20250514";
-pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4.1-mini";
+const LLM_TIMEOUT: Duration = Duration::from_secs(45);
+pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-5-5";
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.2-sol";
+pub const DEFAULT_OPENAI_REASONING_EFFORT: &str = "medium";
 pub const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-sonnet-4";
 pub const DEFAULT_VENICE_MODEL: &str = "deepseek-v4-1-flash-1017-uncensored";
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
@@ -126,6 +127,8 @@ pub struct LlmConfig {
     pub api_key: String,
     pub model: String,
     pub base_url: String,
+    /// Optional OpenAI reasoning effort (`low` | `medium` | `high`) for GPT-5/GPT-6/o-series models.
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -149,6 +152,7 @@ pub struct LlmEnvInputs {
     pub openai_key: String,
     pub openai_model: String,
     pub openai_base_url: String,
+    pub openai_reasoning_effort: String,
     pub openrouter_key: String,
     pub openrouter_model: String,
     pub venice_key: String,
@@ -182,6 +186,29 @@ fn infer_provider_from_key(key: &str) -> LlmProvider {
     }
 }
 
+/// Whether an OpenAI model uses the reasoning-model Chat Completions contract
+/// (`max_completion_tokens`, `reasoning_effort`, no custom `temperature`).
+pub fn is_openai_reasoning_model(provider: LlmProvider, model: &str) -> bool {
+    if provider != LlmProvider::OpenAi {
+        return false;
+    }
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("gpt-5") || m.starts_with("gpt-6") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4")
+}
+
+fn resolve_reasoning_effort(provider: LlmProvider, model: &str, raw: &str) -> Option<String> {
+    if !is_openai_reasoning_model(provider, model) {
+        return None;
+    }
+    let v = raw.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "" => Some(DEFAULT_OPENAI_REASONING_EFFORT.to_string()),
+        "none" | "off" | "false" => None,
+        "minimal" | "low" | "medium" | "high" | "xhigh" => Some(v),
+        _ => Some(DEFAULT_OPENAI_REASONING_EFFORT.to_string()),
+    }
+}
+
 /// Resolve all configured providers + the preferred default from env/CLI inputs.
 pub fn resolve_all(inp: &LlmEnvInputs) -> (Vec<LlmConfig>, Option<LlmProvider>) {
     let mut configs: Vec<LlmConfig> = Vec::new();
@@ -200,7 +227,8 @@ pub fn resolve_all(inp: &LlmEnvInputs) -> (Vec<LlmConfig>, Option<LlmProvider>) 
         let p = explicit_pref.unwrap_or_else(|| infer_provider_from_key(legacy_key));
         let model = non_empty(&inp.legacy_model, p.default_model()).to_string();
         let base_url = non_empty(&inp.legacy_base_url, p.default_base_url()).trim_end_matches('/').to_string();
-        upsert(LlmConfig { provider: p, api_key: legacy_key.to_string(), model, base_url });
+        let reasoning_effort = resolve_reasoning_effort(p, &model, &inp.openai_reasoning_effort);
+        upsert(LlmConfig { provider: p, api_key: legacy_key.to_string(), model, base_url, reasoning_effort });
     }
 
     // 2. Per-provider configs side-by-side: Claude, OpenAI, OpenRouter, Venice, Gemini, Ollama.
@@ -210,14 +238,18 @@ pub fn resolve_all(inp: &LlmEnvInputs) -> (Vec<LlmConfig>, Option<LlmProvider>) 
             api_key: inp.anthropic_key.trim().to_string(),
             model: non_empty(&inp.anthropic_model, LlmProvider::Anthropic.default_model()).to_string(),
             base_url: LlmProvider::Anthropic.default_base_url().to_string(),
+            reasoning_effort: None,
         });
     }
     if !inp.openai_key.trim().is_empty() {
+        let model = non_empty(&inp.openai_model, LlmProvider::OpenAi.default_model()).to_string();
+        let reasoning_effort = resolve_reasoning_effort(LlmProvider::OpenAi, &model, &inp.openai_reasoning_effort);
         upsert(LlmConfig {
             provider: LlmProvider::OpenAi,
             api_key: inp.openai_key.trim().to_string(),
-            model: non_empty(&inp.openai_model, LlmProvider::OpenAi.default_model()).to_string(),
+            model,
             base_url: non_empty(&inp.openai_base_url, LlmProvider::OpenAi.default_base_url()).trim_end_matches('/').to_string(),
+            reasoning_effort,
         });
     }
     if !inp.openrouter_key.trim().is_empty() {
@@ -226,6 +258,7 @@ pub fn resolve_all(inp: &LlmEnvInputs) -> (Vec<LlmConfig>, Option<LlmProvider>) 
             api_key: inp.openrouter_key.trim().to_string(),
             model: non_empty(&inp.openrouter_model, LlmProvider::OpenRouter.default_model()).to_string(),
             base_url: LlmProvider::OpenRouter.default_base_url().to_string(),
+            reasoning_effort: None,
         });
     }
     if !inp.venice_key.trim().is_empty() {
@@ -234,6 +267,7 @@ pub fn resolve_all(inp: &LlmEnvInputs) -> (Vec<LlmConfig>, Option<LlmProvider>) 
             api_key: inp.venice_key.trim().to_string(),
             model: non_empty(&inp.venice_model, LlmProvider::Venice.default_model()).to_string(),
             base_url: LlmProvider::Venice.default_base_url().to_string(),
+            reasoning_effort: None,
         });
     }
     if !inp.gemini_key.trim().is_empty() {
@@ -242,6 +276,7 @@ pub fn resolve_all(inp: &LlmEnvInputs) -> (Vec<LlmConfig>, Option<LlmProvider>) 
             api_key: inp.gemini_key.trim().to_string(),
             model: non_empty(&inp.gemini_model, LlmProvider::Gemini.default_model()).to_string(),
             base_url: LlmProvider::Gemini.default_base_url().to_string(),
+            reasoning_effort: None,
         });
     }
     if !inp.ollama_base_url.trim().is_empty() || explicit_pref == Some(LlmProvider::Ollama) {
@@ -254,6 +289,7 @@ pub fn resolve_all(inp: &LlmEnvInputs) -> (Vec<LlmConfig>, Option<LlmProvider>) 
             api_key: String::new(),
             model,
             base_url,
+            reasoning_effort: None,
         });
     }
 
@@ -306,13 +342,20 @@ impl LlmRouter {
     /// Return status for all 4 primary providers (Claude, OpenAI, OpenRouter, Venice AI) plus any
     /// additional configured providers (Gemini, Ollama), never exposing secrets.
     pub fn provider_statuses(&self) -> Vec<ProviderStatus> {
+        let fmt_model = |cfg: Option<&LlmConfig>, p: LlmProvider| match cfg {
+            Some(c) => match c.reasoning_effort.as_deref() {
+                Some(eff) => format!("{} ({eff})", c.model),
+                None => c.model.clone(),
+            },
+            None => p.default_model().to_string(),
+        };
         let mut out = Vec::new();
         for p in PRIMARY_UI_PROVIDERS {
             let cfg = self.get(p);
             out.push(ProviderStatus {
                 id: p.as_str(),
                 label: p.label(),
-                model: cfg.map(|c| c.model.clone()).unwrap_or_else(|| p.default_model().to_string()),
+                model: fmt_model(cfg, p),
                 configured: cfg.is_some(),
             });
         }
@@ -321,7 +364,7 @@ impl LlmRouter {
                 out.push(ProviderStatus {
                     id: cfg.provider.as_str(),
                     label: cfg.provider.label(),
-                    model: cfg.model.clone(),
+                    model: fmt_model(Some(cfg), cfg.provider),
                     configured: true,
                 });
             }
@@ -412,7 +455,7 @@ async fn call_anthropic(http: &reqwest::Client, cfg: &LlmConfig, system: &str, t
 
 async fn call_openai_compat(http: &reqwest::Client, cfg: &LlmConfig, system: &str, turns: &[ChatTurn], max_tokens: u32) -> anyhow::Result<String> {
     let url = format!("{}/chat/completions", cfg.base_url);
-    let body = build_openai_body(cfg.provider, &cfg.model, system, turns, max_tokens);
+    let body = build_openai_body(cfg.provider, &cfg.model, cfg.reasoning_effort.as_deref(), system, turns, max_tokens);
     let mut req = http.post(&url).header("content-type", "application/json");
     if !cfg.api_key.is_empty() {
         req = req.bearer_auth(&cfg.api_key);
@@ -460,21 +503,41 @@ pub fn build_anthropic_body(model: &str, system: &str, turns: &[ChatTurn], max_t
             json!({ "role": role, "content": t.content })
         })
         .collect();
+    // Omit `temperature` — Claude 5.x models (e.g. claude-sonnet-5-5) reject it as deprecated.
     json!({
         "model": model,
         "max_tokens": max_tokens,
-        "temperature": 0.2,
         "system": system,
         "messages": msgs,
     })
 }
 
-pub fn build_openai_body(provider: LlmProvider, model: &str, system: &str, turns: &[ChatTurn], max_tokens: u32) -> Value {
+pub fn build_openai_body(
+    provider: LlmProvider,
+    model: &str,
+    reasoning_effort: Option<&str>,
+    system: &str,
+    turns: &[ChatTurn],
+    max_tokens: u32,
+) -> Value {
     let mut msgs = Vec::with_capacity(turns.len() + 1);
     msgs.push(json!({ "role": "system", "content": system }));
     for t in turns {
         let role = if t.role == "assistant" { "assistant" } else { "user" };
         msgs.push(json!({ "role": role, "content": t.content }));
+    }
+    if is_openai_reasoning_model(provider, model) {
+        // Reserve extra completion budget for internal reasoning tokens so visible text is never truncated.
+        let completion_cap = (max_tokens.saturating_mul(3)).clamp(1_600, 4_096);
+        let mut body = json!({
+            "model": model,
+            "max_completion_tokens": completion_cap,
+            "messages": msgs,
+        });
+        if let Some(eff) = reasoning_effort.filter(|s| !s.is_empty()) {
+            body["reasoning_effort"] = json!(eff);
+        }
+        return body;
     }
     let mut body = json!({
         "model": model,
@@ -581,14 +644,20 @@ mod tests {
             ChatTurn { role: "user".into(), content: "Check BTC".into() },
             ChatTurn { role: "assistant".into(), content: "Bullish".into() },
         ];
-        let venice_body = build_openai_body(LlmProvider::Venice, DEFAULT_VENICE_MODEL, "sys", &turns, 300);
+        let venice_body = build_openai_body(LlmProvider::Venice, DEFAULT_VENICE_MODEL, None, "sys", &turns, 300);
         assert_eq!(venice_body["venice_parameters"]["include_venice_system_prompt"], false);
         assert_eq!(venice_body["messages"].as_array().unwrap().len(), 3);
 
-        let openai_body = build_openai_body(LlmProvider::OpenAi, DEFAULT_OPENAI_MODEL, "sys", &turns, 300);
+        let openai_body = build_openai_body(LlmProvider::OpenAi, DEFAULT_OPENAI_MODEL, Some("medium"), "sys", &turns, 300);
         assert!(openai_body.get("venice_parameters").is_none());
+        assert_eq!(openai_body["reasoning_effort"], "medium");
+        assert!(openai_body["max_completion_tokens"].as_u64().unwrap() >= 1_600);
+        assert!(openai_body.get("max_tokens").is_none());
+        assert!(openai_body.get("temperature").is_none());
 
-        assert_eq!(build_anthropic_body(DEFAULT_ANTHROPIC_MODEL, "sys", &turns, 300)["messages"].as_array().unwrap().len(), 2);
+        let ant_body = build_anthropic_body(DEFAULT_ANTHROPIC_MODEL, "sys", &turns, 300);
+        assert_eq!(ant_body["messages"].as_array().unwrap().len(), 2);
+        assert!(ant_body.get("temperature").is_none());
         assert_eq!(build_gemini_body("sys", &turns, 300)["contents"][1]["role"], "model");
 
         assert_eq!(
@@ -605,8 +674,8 @@ mod tests {
         );
 
         let cfgs = vec![
-            LlmConfig { provider: LlmProvider::Anthropic, api_key: "sk-ant-xyz".into(), model: "m".into(), base_url: "u".into() },
-            LlmConfig { provider: LlmProvider::Venice, api_key: "venice-secret-99".into(), model: "m".into(), base_url: "u".into() },
+            LlmConfig { provider: LlmProvider::Anthropic, api_key: "sk-ant-xyz".into(), model: "m".into(), base_url: "u".into(), reasoning_effort: None },
+            LlmConfig { provider: LlmProvider::Venice, api_key: "venice-secret-99".into(), model: "m".into(), base_url: "u".into(), reasoning_effort: None },
         ];
         assert_eq!(
             strip_all_secrets("err sk-ant-xyz and venice-secret-99", &cfgs),
