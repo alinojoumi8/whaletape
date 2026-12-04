@@ -15,7 +15,7 @@
 .layers .lrow:hover, .layers .lrow.on { background: var(--surface-2); }
 .layers .lrow.sub { padding-left: 26px; }
 .layers .lrow.off .lname { opacity: 0.45; }
-.layers .lrow input[type='checkbox'] { flex: none; width: 14px; height: 14px; accent-color: var(--primary); }
+.layers .lrow input[type='checkbox'] { flex: none; width: 14px; height: 14px; }
 .layers .lname { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; height: 28px; color: var(--text); text-align: left; }
 .layers .lname span:not(.lcount) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .layers .lname svg { flex: none; color: var(--muted); }

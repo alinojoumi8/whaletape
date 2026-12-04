@@ -158,7 +158,8 @@ impl Source {
         let Some(spec) = parse_studies(id, 1).pop() else { return fail("not a study, or its inputs are out of range", s) };
         // Their lines are worked out elsewhere (the page's formulas, the bars on
         // screen) or they draw no line at all.
-        if matches!(spec.kind, StudyKind::Sessions | StudyKind::Moon | StudyKind::VisibleProfile | StudyKind::Flow | StudyKind::Formula) {
+        // Open interest is read from the server, not the candles: not until a rule is handed it.
+        if matches!(spec.kind, StudyKind::Sessions | StudyKind::Moon | StudyKind::VisibleProfile | StudyKind::Flow | StudyKind::Formula | StudyKind::OpenInterest) {
             return fail("this study has no line a rule can read", s);
         }
         Ok(Self::Line(spec, key.to_string()))
@@ -171,6 +172,21 @@ impl Source {
         }
     }
 
+    /// `RSI 14`, `MACD 12 26 9 Signal`, `Close`.
+    fn name(&self) -> String {
+        match self {
+            Self::Field(Field::Quote) => "Quote Volume".into(),
+            Self::Field(f) => title_case(FIELDS.iter().find(|(g, _)| g == f).map_or("", |(_, name)| name)),
+            // A study of one line is named by the study alone.
+            Self::Line(spec, key) if key == spec.kind.as_str() => spec.label(),
+            Self::Line(spec, key) => format!("{} {}", spec.label(), match key.as_str() {
+                "k" => "%K".into(),
+                "d" => "%D".into(),
+                other => title_case(other),
+            }),
+        }
+    }
+
     fn spec(&self) -> Option<&StudySpec> {
         match self {
             Self::Line(spec, _) => Some(spec),
@@ -179,7 +195,19 @@ impl Source {
     }
 }
 
+fn title_case(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or(String::new(), |f| f.to_ascii_uppercase().to_string() + c.as_str())
+}
+
 impl Level {
+    fn name(&self) -> String {
+        match self {
+            Self::Value(v) => plain(*v),
+            Self::Source(s) => s.name(),
+        }
+    }
+
     fn parse(s: &str) -> Result<Self, RuleError> {
         match number(s) {
             Some(v) => Ok(Self::Value(v)),
@@ -301,6 +329,34 @@ impl Row {
         format!("{} {} {target}", self.source.text(), self.op.text())
     }
 
+    /// `RSI 14 Crossing Down 30`, `Volume Greater Than 2× average of 20`.
+    fn describe(&self) -> String {
+        let s = self.source.name();
+        let target = |t: &Option<Target>| match t {
+            Some(Target::Level(l)) => l.name(),
+            Some(Target::Average(k, len)) => format!("{}× average of {len}", plain(*k)),
+            Some(Target::Channel(a, b)) => format!("{} – {}", a.name(), b.name()),
+            Some(Target::Percent(p)) => format!("{}%", plain(*p)),
+            Some(Target::Bars(n)) => format!("{n} bar{}", if *n == 1 { "" } else { "s" }),
+            None => String::new(),
+        };
+        let t = target(&self.target);
+        match self.op {
+            Op::Crossing => format!("{s} Crossing {t}"),
+            Op::CrossingUp => format!("{s} Crossing Up {t}"),
+            Op::CrossingDown => format!("{s} Crossing Down {t}"),
+            Op::Greater => format!("{s} Greater Than {t}"),
+            Op::Less => format!("{s} Less Than {t}"),
+            Op::Entering => format!("{s} Entering {t}"),
+            Op::Exiting => format!("{s} Exiting {t}"),
+            Op::MovingUp(n) => format!("{s} Moving Up {t} in {n} bars"),
+            Op::MovingDown(n) => format!("{s} Moving Down {t} in {n} bars"),
+            Op::Rising => format!("{s} Rising for {t}"),
+            Op::Falling => format!("{s} Falling for {t}"),
+            Op::Divergence(d) => format!("{s} {}{} Divergence", if d.hidden { "Hidden " } else { "" }, if d.bullish { "Bullish" } else { "Bearish" }),
+        }
+    }
+
     fn sources(&self) -> impl Iterator<Item = &Source> {
         fn level(l: &Level) -> Option<&Source> {
             match l {
@@ -337,6 +393,12 @@ impl Rule {
         rows.dedup();
         let any = self.any && rows.len() > 1;
         rows.join(if any { " | " } else { " & " })
+    }
+
+    /// What a reader is told it is: the alert's title on the page and in Telegram.
+    pub fn describe(&self) -> String {
+        let rows: Vec<String> = self.rows.iter().map(Row::describe).collect();
+        rows.join(if self.any { " or " } else { " and " })
     }
 
     /// The studies it reads, each once.
@@ -519,6 +581,19 @@ mod tests {
     }
 
     #[test]
+    fn names_itself_as_a_reader_would() {
+        let name = |text: &str| Rule::parse(text).unwrap().describe();
+        assert_eq!(name("rsi:14/rsi crossing_down 30"), "RSI 14 Crossing Down 30");
+        assert_eq!(name("ema:21/ema crossing_up ema:50/ema"), "EMA 21 Crossing Up EMA 50");
+        assert_eq!(name("macd/signal crossing 0"), "MACD 12 26 9 Signal Crossing 0");
+        assert_eq!(name("stochrsi/k greater 80"), "Stoch RSI 14 14 3 3 %K Greater Than 80");
+        assert_eq!(name("volume greater 2x20 & close rising 1"), "Volume Greater Than 2× average of 20 and Close Rising for 1 bar");
+        assert_eq!(name("close entering bb:20:2/lower..bb:20:2/upper"), "Close Entering BB 20 2 Lower – BB 20 2 Upper");
+        assert_eq!(name("close moving_up:12 5 | quote greater 1000000"), "Close Moving Up 5% in 12 bars or Quote Volume Greater Than 1000000");
+        assert_eq!(name("rsi:14/rsi hidden_bull_div 5:5:60"), "RSI 14 Hidden Bullish Divergence");
+    }
+
+    #[test]
     fn refuses_what_it_cannot_weigh() {
         for text in [
             "",
@@ -536,6 +611,7 @@ mod tests {
             "rsi:14/rsi bull_div 0:5:60",
             "volume greater 0x20",
             "moon/x greater 1",
+            "oi/close greater 1",
             "close greater 1 & close less 2 | close less 3",
             "close greater 1 & close greater 2 & close greater 3 & close greater 4 & close greater 5",
         ] {

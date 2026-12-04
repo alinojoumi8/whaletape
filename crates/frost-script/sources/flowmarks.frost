@@ -1,0 +1,33 @@
+// Net Taker Flow Marks
+// Bars whose net taker flow, what market buyers took less what market sellers
+// did in dollars, ran past a size, marked where the bar closed: green bought,
+// red sold, the dot a size larger each time the flow doubles the size. The
+// native marks read the minutes the server records of the markets it follows,
+// two days of them; this reads each bar's own delta, so it reaches as far back
+// as the chart does, on any market. Exact where the exchange reports its
+// buyers, as Binance does; elsewhere estimated from where the bar closed.
+// To add another exchange's flow: delta("bybit-perp") * close("bybit-perp").
+input size = 5000000 min 1000 max 10000000000 "Size of a minute, USD"
+input grow = true "Grow it with the bar's minutes"
+input bought = true "Bought"
+input sold = true "Sold"
+input buyColor = #26a69a "Bought colour"
+input sellColor = #ef5350 "Sold colour"
+
+title("Net Taker Flow Marks · " + str(size / 1000000) + "M")
+minutes = max(interval / 60000, 1)
+least = grow ? size * sqrt(minutes) : size
+usd = delta() * close
+times = abs(usd) / least
+up = bought and usd > 0
+down = sold and usd < 0
+
+// One plot a size of dot: a plot's width is the same on every bar.
+plot(up and times >= 1 and times < 2 ? close : na, "Bought", alpha(buyColor, 0.6), 3.5, circles)
+plot(up and times >= 2 and times < 4 ? close : na, "Bought 2x", alpha(buyColor, 0.6), 5.5, circles)
+plot(up and times >= 4 and times < 8 ? close : na, "Bought 4x", alpha(buyColor, 0.6), 7.5, circles)
+plot(up and times >= 8 ? close : na, "Bought 8x", alpha(buyColor, 0.6), 9.5, circles)
+plot(down and times >= 1 and times < 2 ? close : na, "Sold", alpha(sellColor, 0.6), 3.5, circles)
+plot(down and times >= 2 and times < 4 ? close : na, "Sold 2x", alpha(sellColor, 0.6), 5.5, circles)
+plot(down and times >= 4 and times < 8 ? close : na, "Sold 4x", alpha(sellColor, 0.6), 7.5, circles)
+plot(down and times >= 8 ? close : na, "Sold 8x", alpha(sellColor, 0.6), 9.5, circles)

@@ -23,7 +23,8 @@ use tradoor_venues::{MarketRef, Venue};
 use crate::alerts;
 use crate::catalog::Catalog;
 use crate::dns::Doh;
-use crate::telegram::{self, Telegram};
+use crate::notify::Notifier;
+use crate::telegram;
 use crate::trades::{self, stream_urls};
 
 /// How often the alerts to watch are read again.
@@ -86,11 +87,11 @@ fn venues() -> impl Iterator<Item = Venue> {
 
 /// Follow every market with an active alert, for as long as the server runs.
 /// An exchange no alert names opens no socket: its task only waits.
-pub fn start(pool: deadpool_postgres::Pool, doh: Arc<Doh>, catalog: Arc<Catalog>, telegram: Option<Arc<Telegram>>) {
+pub fn start(pool: deadpool_postgres::Pool, doh: Arc<Doh>, catalog: Arc<Catalog>, notify: Option<Arc<Notifier>>) {
     let (tx, rx) = watch::channel(Arc::new(Vec::<Watched>::new()));
     tokio::spawn(refresh(pool.clone(), tx));
     for venue in venues() {
-        tokio::spawn(follow(venue, pool.clone(), doh.clone(), catalog.clone(), telegram.clone(), rx.clone()));
+        tokio::spawn(follow(venue, pool.clone(), doh.clone(), catalog.clone(), notify.clone(), rx.clone()));
     }
     tracing::info!(venues = ?venues().map(Venue::id).collect::<Vec<_>>(), "watching alerts");
 }
@@ -120,7 +121,20 @@ async fn refresh(pool: deadpool_postgres::Pool, tx: watch::Sender<Arc<Vec<Watche
 
 async fn read(pool: &deadpool_postgres::Pool) -> anyhow::Result<Vec<Watched>> {
     let client = pool.get().await?;
-    let rows = client.query("SELECT id, owner, market, condition, price FROM alert WHERE active ORDER BY id", &[]).await?;
+    // Followed here only for a reader who is someone: signed in, or with a
+    // Telegram chat or Discord account linked, each a real account elsewhere.
+    // A browser id made by a script, with no one to tell, fires in its page.
+    let rows = client
+        .query(
+            "SELECT a.id, a.owner, a.market, a.condition, a.price FROM alert a
+             WHERE a.active AND a.condition NOT IN ('rule', 'script')
+               AND (EXISTS (SELECT 1 FROM account c WHERE c.owner = a.owner)
+                    OR EXISTS (SELECT 1 FROM telegram_chat t WHERE t.owner = a.owner)
+                    OR EXISTS (SELECT 1 FROM discord_user d WHERE d.owner = a.owner))
+             ORDER BY a.id",
+            &[],
+        )
+        .await?;
     Ok(rows
         .iter()
         .filter_map(|r| {
@@ -143,7 +157,7 @@ fn symbols_of(venue: Venue, alerts: &[Watched]) -> Vec<String> {
 }
 
 /// Keeps one exchange connected while any alert names it.
-async fn follow(venue: Venue, pool: deadpool_postgres::Pool, doh: Arc<Doh>, catalog: Arc<Catalog>, telegram: Option<Arc<Telegram>>, mut alerts: watch::Receiver<Arc<Vec<Watched>>>) {
+async fn follow(venue: Venue, pool: deadpool_postgres::Pool, doh: Arc<Doh>, catalog: Arc<Catalog>, notify: Option<Arc<Notifier>>, mut alerts: watch::Receiver<Arc<Vec<Watched>>>) {
     let urls = stream_urls(venue);
     if urls.is_empty() {
         return;
@@ -159,7 +173,7 @@ async fn follow(venue: Venue, pool: deadpool_postgres::Pool, doh: Arc<Doh>, cata
             }
             continue;
         }
-        match session(venue, url, &symbols, &pool, &doh, &catalog, telegram.as_ref(), &mut alerts).await {
+        match session(venue, url, &symbols, &pool, &doh, &catalog, notify.as_ref(), &mut alerts).await {
             Ok(()) => attempt = 0,
             Err(e) => {
                 tracing::warn!(venue = venue.id(), url, error = %e, "alert stream lost");
@@ -178,7 +192,7 @@ async fn session(
     pool: &deadpool_postgres::Pool,
     doh: &Doh,
     catalog: &Catalog,
-    telegram: Option<&Arc<Telegram>>,
+    notify: Option<&Arc<Notifier>>,
     alerts: &mut watch::Receiver<Arc<Vec<Watched>>>,
 ) -> anyhow::Result<()> {
     // OKX and Hyperliquid answer in their own names, so ask in them and keep
@@ -238,7 +252,7 @@ async fn session(
                     let due: Vec<Watched> = market.alerts.iter().filter(|a| !fired.contains(&a.id) && fires(&a.condition, a.price, prev, price)).cloned().collect();
                     for alert in due {
                         fired.insert(alert.id);
-                        if let Err(e) = trigger(pool, telegram, &alert, price, prev).await {
+                        if let Err(e) = trigger(pool, notify, &alert, price, prev).await {
                             tracing::warn!(alert = alert.id, error = %e, "recording an alert trigger");
                         }
                     }
@@ -331,12 +345,12 @@ impl Markets {
     }
 }
 
-async fn trigger(pool: &deadpool_postgres::Pool, telegram: Option<&Arc<Telegram>>, alert: &Watched, value: f64, approach: Option<f64>) -> anyhow::Result<()> {
+async fn trigger(pool: &deadpool_postgres::Pool, notify: Option<&Arc<Notifier>>, alert: &Watched, value: f64, approach: Option<f64>) -> anyhow::Result<()> {
     let client = pool.get().await?;
     let now = now_ms();
     let Some((fired, _)) = alerts::record_trigger(&client, &alert.owner, alert.id, value, now, approach).await? else { return Ok(()) };
     tracing::info!(alert = alert.id, market = %alert.market, condition = %alert.condition, level = alert.price, value, "alert fired");
-    telegram::notify_fired(telegram, &alert.owner, &fired, value, now, approach).await;
+    telegram::notify_fired(notify, &alert.owner, &fired, &fired.get::<_, String>(1), value, now, approach, None).await;
     Ok(())
 }
 

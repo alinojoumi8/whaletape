@@ -7,13 +7,14 @@ use tradoor_core::indicators::Series;
 use tradoor_core::format::{format_compact, format_countdown, format_price, format_turnover, price_precision};
 use tradoor_core::live::LiveBar;
 use tradoor_core::indicators::profile::value_area;
-use tradoor_core::studies::{anchor_period, compute_study_with, idle_study, open_interest_live, parse_studies, ComputedStudy, Group, LineStyle, LineType, Pattern, StudyFill, StudyInputs, StudyKind, StudySpec, Tone};
+use tradoor_core::indicators::bar_delta;
+use tradoor_core::studies::{anchor_period, compute_study_with, idle_study, open_interest_live, parse_studies, ComputedStudy, Group, LineStyle, LineType, Pattern, StudyFill, StudyInputs, StudyKind, StudySpec, Tone, source_price};
 use tradoor_core::time::DAY;
 use tradoor_core::{Candle, ChartTimeframe, Interval};
 use tradoor_core::timeframe::Source;
 
 use crate::color::Color;
-use crate::drawings::{self, Anchor, Dash, DrawingKind, DrawingShape, DrawingStyle, Placed, MAX_POINTS};
+use crate::drawings::{self, Anchor, Dash, DrawingKind, DrawingShape, DrawingStyle, Placed, Profile, MAX_POINTS};
 use crate::footprint;
 use crate::geometry::{logical_to_time, ribbon_runs, time_to_logical, visible_slice, RibbonRun};
 use crate::paint::{Align, Baseline, Frame, Rect};
@@ -100,8 +101,8 @@ const HIT_TOLERANCE: f32 = 8.0;
 /// A weak magnet takes a bar's open, high, low or close within this many pixels.
 const MAGNET_PX: f32 = 14.0;
 /// How large a flow mark is drawn, by how hard its minute ran.
-const FLOW_MIN_RADIUS: f32 = 3.0;
-const FLOW_MAX_RADIUS: f32 = 9.0;
+const FLOW_MIN_RADIUS: f32 = 4.0;
+const FLOW_MAX_RADIUS: f32 = 10.0;
 /// How large a whale bubble is drawn, sqrt-scaled against the largest visible hit.
 const WHALE_MIN_RADIUS: f32 = 4.0;
 const WHALE_MAX_RADIUS: f32 = 15.0;
@@ -554,7 +555,7 @@ enum Drag {
     Press { start: (f32, f32), last_x: f32, last_y: f32, pane: usize, panning: bool, price_pan: bool },
     PriceAxis { pane: usize, last_y: f32 },
     TimeAxis { last_x: f32 },
-    Separator { upper: usize, last_y: f32 },
+    Separator { lower: usize, last_y: f32 },
     /// The footprint table's top edge, held `grab` below or above where it stands.
     Table { grab: f32 },
     Brush { last: (f32, f32) },
@@ -674,6 +675,8 @@ pub struct Chart {
     footprint_options: footprint::Options,
     /// How tall a row of the footprint's table stands.
     footprint_table_row: f32,
+    /// The highest and lowest price of every bar held, worked out once the bars change.
+    extent: Option<(f64, f64)>,
     precision: usize,
     precision_override: Option<usize>,
     engine: EngineSeries,
@@ -690,6 +693,12 @@ pub struct Chart {
     formulas: Vec<ComputedStudy>,
     hidden: Hidden,
     log_scale: bool,
+    /// The price pane upside down.
+    invert_scale: bool,
+    /// The price scale at the left edge: drawn as usual, then the sides swapped.
+    axis_left: bool,
+    /// The lower panes' order, top first, as the last weights named them; one not named goes after.
+    pane_order: Vec<Group>,
     /// Stoch RSI in a pane of its own rather than in RSI's.
     pct_apart: bool,
     time: TimeScale,
@@ -789,6 +798,7 @@ impl Chart {
             footprint_shown: false,
             footprint_options: footprint::Options::default(),
             footprint_table_row: footprint::TABLE_ROW,
+            extent: None,
             precision: 2,
             precision_override: None,
             engine: engine_series_with(&[], Styles::default().lengths()),
@@ -803,6 +813,9 @@ impl Chart {
             formulas: Vec::new(),
             hidden: Hidden::default(),
             log_scale: false,
+            invert_scale: false,
+            axis_left: false,
+            pane_order: Vec::new(),
             pct_apart: false,
             time: TimeScale::new(),
             view_ready: false,
@@ -931,6 +944,7 @@ impl Chart {
     pub fn set_candles(&mut self, candles: Vec<Candle>) {
         let old_first = self.candles.first().map(|c| c.open_time);
         self.candles = candles;
+        self.extent = None;
         self.times = self.candles.iter().map(|c| c.open_time as f64).collect();
         if let (Some(live), Some(last)) = (self.live, self.candles.last()) {
             if live.open_time <= last.open_time {
@@ -1616,15 +1630,6 @@ impl Chart {
         time_window(&self.flow, lo_t, hi_t, |m| m.at)
     }
 
-    fn flow_biggest(&self, lo: usize, hi: usize) -> f64 {
-        self.flow[lo..hi].iter().map(|m| m.usd.abs()).fold(1.0, f64::max)
-    }
-
-    fn flow_radius_of(usd: f64, biggest: f64) -> f32 {
-        let share = (usd.abs() / biggest.max(1.0)).within(0.0, 1.0) as f32;
-        FLOW_MIN_RADIUS + (FLOW_MAX_RADIUS - FLOW_MIN_RADIUS) * share.sqrt()
-    }
-
     pub fn flow_at(&self, x: f32, y: f32) -> Option<(usize, f32, f32)> {
         if !self.flow_shown() || self.flow.is_empty() {
             return None;
@@ -1634,14 +1639,13 @@ impl Chart {
             return None;
         }
         let (lo, hi) = self.flow_window();
-        let biggest = self.flow_biggest(lo, hi);
         self.flow[lo..hi]
             .iter()
             .enumerate()
             .filter(|(_, mark)| !self.flow_style(mark).off)
             .filter_map(|(offset, mark)| {
                 let (mx, my) = self.flow_xy(mark, pane)?;
-                let reach = Self::flow_radius_of(mark.usd, biggest) + 5.0;
+                let reach = self.flow_radius(mark) + 5.0;
                 ((mx - x).hypot(my - y) <= reach).then_some((lo + offset, mx, my))
             })
             .min_by(|a, b| (a.1 - x).hypot(a.2 - y).total_cmp(&(b.1 - x).hypot(b.2 - y)))
@@ -1659,12 +1663,22 @@ impl Chart {
         (x.is_finite() && y.is_finite()).then_some((x, y))
     }
 
-    /// How big a mark is drawn: the bigger the flow, the bigger the dot, within
-    /// reason — a minute ten times the threshold is not ten times the circle.
-    #[cfg(test)]
+    /// How big a mark is drawn: by how many times the smallest it ran — about
+    /// the reader's size, since every mark crossed it — two pixels more each
+    /// time it doubles. Measured against the biggest instead, one wild minute
+    /// left every other mark a speck.
     fn flow_radius(&self, mark: &FlowMark) -> f32 {
-        let biggest = self.flow.iter().map(|m| m.usd.abs()).fold(1.0, f64::max);
-        Self::flow_radius_of(mark.usd, biggest)
+        let least = self.flow.iter().map(|m| m.usd.abs()).filter(|u| *u > 0.0).fold(f64::INFINITY, f64::min);
+        // Doublings counted by halving, the last in part: no logarithm to carry in the wasm.
+        let (mut ratio, mut doublings) = (mark.usd.abs() / least, 0.0f32);
+        while ratio >= 2.0 && doublings < 3.0 {
+            ratio /= 2.0;
+            doublings += 1.0;
+        }
+        if ratio.is_finite() && doublings < 3.0 {
+            doublings += (ratio as f32 - 1.0).max(0.0);
+        }
+        (FLOW_MIN_RADIUS + 2.0 * doublings).min(FLOW_MAX_RADIUS)
     }
 
     fn whale_window(&self) -> (usize, usize) {
@@ -1910,6 +1924,45 @@ impl Chart {
         }
     }
 
+    pub fn set_invert_scale(&mut self, invert: bool) {
+        if invert != self.invert_scale {
+            self.invert_scale = invert;
+            self.touch();
+        }
+    }
+
+    pub fn set_axis_left(&mut self, left: bool) {
+        if left != self.axis_left {
+            self.axis_left = left;
+            self.touch();
+            self.feed_dirty = true;
+        }
+    }
+
+    /// A pointer's x on the page as the chart lays itself out, the scale on the right.
+    pub fn chart_x(&self, x: f32) -> f32 {
+        let split = self.plot_width();
+        if !self.axis_left {
+            x
+        } else if x < self.width - split {
+            x + split
+        } else {
+            x - (self.width - split)
+        }
+    }
+
+    /// The other way: where an x the chart laid out stands on the page.
+    fn page_x(&self, x: f32) -> f32 {
+        let split = self.plot_width();
+        if !self.axis_left {
+            x
+        } else if x < split {
+            x + self.width - split
+        } else {
+            x - split
+        }
+    }
+
     pub fn set_log_scale(&mut self, log: bool) {
         if log != self.log_scale {
             self.log_scale = log;
@@ -1947,6 +2000,7 @@ impl Chart {
 
     /// `price:3,pct:1` — pane heights as relative weights.
     pub fn set_pane_weights(&mut self, raw: &str) {
+        let mut order = Vec::new();
         for (key, weight) in raw.split(',').filter_map(|p| p.split_once(':')) {
             let group = match key.trim() {
                 "price" => Group::Price,
@@ -1963,15 +2017,19 @@ impl Chart {
                     None => continue,
                 },
             };
+            order.push(group);
             if let Some(w) = tradoor_core::format::parse_number(weight.trim()) {
-                self.pane_state.entry(group).weight = w.within(0.1, 50.0);
+                self.pane_state.entry(group).weight = if w <= 0.0 { 0.0 } else { w.within(0.1, 50.0) };
             }
+        }
+        if !order.is_empty() {
+            self.pane_order = order;
         }
         self.touch();
     }
 
     pub fn pane_weights(&self) -> String {
-        self.panes.iter().map(|p| format!("{}:{}", p.group.as_str(), tradoor_core::format::fixed(self.weight(p.group), 3))).collect::<Vec<_>>().join(",")
+        self.stacked().iter().map(|(g, _)| format!("{}:{}", g.as_str(), tradoor_core::format::fixed(self.weight(*g), 3))).collect::<Vec<_>>().join(",")
     }
 
     pub fn set_drawings(&mut self, mut shapes: Vec<DrawingShape>) {
@@ -2105,7 +2163,7 @@ impl Chart {
     pub fn show_newest(&mut self) {
         self.span = None;
         self.time.bars = self.total_bars();
-        self.time.right_offset = RIGHT_MARGIN_BARS;
+        self.time.right_offset = self.right_bars();
         self.time.clamp();
         self.view_ready = true;
         self.touch();
@@ -2138,7 +2196,7 @@ impl Chart {
             }
         };
         self.time.bars = self.total_bars();
-        self.time.show_last(bars as f64 + if self.live.is_some() { 1.0 } else { 0.0 }, RIGHT_MARGIN_BARS);
+        self.time.show_last(bars as f64 + if self.live.is_some() { 1.0 } else { 0.0 }, self.right_bars());
         self.view_ready = true;
         let was = self.auto_scale();
         if let Some(state) = self.pane_state.get_mut(&Group::Price) {
@@ -2247,6 +2305,31 @@ impl Chart {
         self.live.filter(|_| i == self.candles.len()).map(|l| Bar { time: l.open_time, open: l.open, high: l.high, low: l.low, close: l.close, volume: l.volume, live: true })
     }
 
+    /// Empty bars right of the last: the reader's (Settings), else two.
+    fn right_bars(&self) -> f64 {
+        self.styles.number("chart", "rightBars", RIGHT_MARGIN_BARS).within(0.0, 500.0)
+    }
+
+    /// The stacked panes, top first, as the screen shows them.
+    /// Each pane's group and top, top first, the overlays after: `panes` holds all but the price pane in screen order.
+    fn stacked(&self) -> Vec<(Group, f32)> {
+        let mut out = Vec::with_capacity(self.panes.len());
+        let at = self.panes.first().map_or(0.0, |p| p.plot.y);
+        for pass in 0..3 {
+            for (i, p) in self.panes.iter().enumerate() {
+                let here = match pass {
+                    0 => i > 0 && !p.over && p.plot.y < at,
+                    1 => i == 0 || (!p.over && p.plot.y >= at),
+                    _ => p.over,
+                };
+                if here {
+                    out.push((p.group, p.plot.y));
+                }
+            }
+        }
+        out
+    }
+
     fn plot_width(&self) -> f32 {
         self.panes.first().map_or((self.width - self.axis_width).max(10.0), |p| p.plot.w)
     }
@@ -2264,6 +2347,17 @@ impl Chart {
                 groups.push(g);
             }
         }
+        // The panes in the reader's order, top first, the price pane among them (first unless named):
+        // an insertion sort, as std's weighs in wasm. Laid out so, then the price pane taken to the
+        // front of `panes`, where the rest of the chart looks for it.
+        let rank = |g: &Group| self.pane_order.iter().position(|o| o == g).unwrap_or(if *g == Group::Price { 0 } else { usize::MAX });
+        for i in 1..groups.len() {
+            let mut j = i;
+            while j > 0 && rank(&groups[j]) < rank(&groups[j - 1]) {
+                groups.swap(j, j - 1);
+                j -= 1;
+            }
+        }
         for (g, ..) in &overlays {
             self.pane_state.entry(*g);
         }
@@ -2272,7 +2366,8 @@ impl Chart {
         }
 
         let p = self.precision();
-        let (hi, lo) = self.candles.iter().fold((f64::NEG_INFINITY, f64::INFINITY), |(h, l), c| (h.max(c.high), l.min(c.low)));
+        // The highest and lowest of every bar held, for the axis's width: found when the bars change, not each frame.
+        let (hi, lo) = *self.extent.get_or_insert_with(|| self.candles.iter().fold((f64::NEG_INFINITY, f64::INFINITY), |(h, l), c| (h.max(c.high), l.min(c.low))));
         let widest = [format_price(hi, Some(p)), format_price(lo, Some(p)), "100.00".to_string()].iter().map(String::len).max().unwrap_or(6);
         self.axis_width = (widest as f32 * self.char_width + 18.0).max(MIN_AXIS_WIDTH).min(self.width * 0.45);
         let plot_w = (self.width - self.axis_width).max(10.0);
@@ -2280,12 +2375,20 @@ impl Chart {
 
         let total: f64 = groups.iter().map(|g| self.weight(*g)).sum();
         let mut panes = Vec::with_capacity(groups.len());
+        // The last pane with any weight takes what is left; one weighed at nothing (another maximized) has no height.
+        let last = groups.iter().rposition(|g| self.weight(*g) > 0.0).unwrap_or(0);
         let mut y = 0.0f32;
         for (i, g) in groups.iter().enumerate() {
-            let h = if i + 1 == groups.len() { avail - y } else { ((f64::from(avail) * self.weight(*g) / total) as f32).max(MIN_PANE_HEIGHT) };
+            let w = self.weight(*g);
+            let h = if w <= 0.0 { 0.0 } else if i == last { avail - y } else { ((f64::from(avail) * w / total) as f32).max(MIN_PANE_HEIGHT) };
             let state = self.pane_state[g];
             let mode = if *g == Group::Price && self.log_scale { ScaleMode::Log } else { ScaleMode::Normal };
             let mut margins = state.margins;
+            if *g == Group::Price {
+                // The reader's room above and below the bars, in percent of the pane.
+                let pct = |key, now: f64| self.styles.number("chart", key, now * 100.0).within(0.0, 45.0) / 100.0;
+                margins = (pct("marginTop", margins.0), pct("marginBottom", margins.1));
+            }
             if *g == Group::Price && self.tpo().is_some() {
                 // Profiles are read by their shape: every pixel of height is another row.
                 margins = (margins.0.min(TPO_MARGINS.0), margins.1.min(TPO_MARGINS.1));
@@ -2303,8 +2406,12 @@ impl Chart {
                     margins.1 = margins.1.max(f64::from(self.footprint_table(h.max(1.0)) + 24.0) / f64::from(h.max(1.0)));
                 }
             }
-            panes.push(PaneView { group: *g, plot: Rect { x: 0.0, y, w: plot_w, h: h.max(1.0) }, scale: PriceScale::new(mode, f64::from(y), f64::from(h.max(1.0)), margins), over: false });
+            let scale = PriceScale { invert: *g == Group::Price && self.invert_scale, ..PriceScale::new(mode, f64::from(y), f64::from(h.max(1.0)), margins) };
+            panes.push(PaneView { group: *g, plot: Rect { x: 0.0, y, w: plot_w, h }, scale, over: false });
             y += h;
+        }
+        if let Some(k) = panes.iter().position(|p| p.group == Group::Price) {
+            panes[..=k].rotate_right(1);
         }
         // Each overlay along the candle pane's foot, after the stacked panes so their order holds.
         // Several stack up from the foot, the first lowest: perpetuals under spot, as two are read.
@@ -2508,6 +2615,9 @@ impl Chart {
                 }
             }
         }
+        if self.axis_left {
+            frame.swap_sides(self.plot_width());
+        }
         self.frame = frame;
         &self.frame
     }
@@ -2538,6 +2648,9 @@ impl Chart {
             if !self.replay && !self.ripples.is_empty() {
                 self.paint_ripples(&mut f, price, now);
             }
+        }
+        if self.axis_left {
+            f.swap_sides(self.plot_width());
         }
         self.feed = f;
         &self.feed
@@ -2629,11 +2742,11 @@ impl Chart {
     /// candles, or the last few TPO sessions with space for the current one to grow.
     fn opening_bars(&self) -> (f64, f64) {
         if self.footprint_shown && self.tpo().is_none() && self.time.width > 0.0 {
-            return ((self.time.width / footprint::READABLE_SPACING).max(3.0), RIGHT_MARGIN_BARS);
+            return ((self.time.width / footprint::READABLE_SPACING).max(3.0), self.right_bars());
         }
         let n = self.total_bars();
         // A few bars (a young market, a 36M chart) open as candles, not slivers.
-        let (Some(_), Some(profiles)) = (self.tpo(), self.tpo_profiles.as_ref()) else { return (DEFAULT_VISIBLE_BARS.min((n as f64).max(FEW_BARS)), RIGHT_MARGIN_BARS) };
+        let (Some(_), Some(profiles)) = (self.tpo(), self.tpo_profiles.as_ref()) else { return (DEFAULT_VISIBLE_BARS.min((n as f64).max(FEW_BARS)), self.right_bars()) };
         let from = profiles.list.len().saturating_sub(TPO_FALLBACK_SESSIONS);
         let first = profiles.list.get(from).map_or(0, |p| p.first);
         // Room for the current profile to widen, and for its lines to be read.
@@ -2898,6 +3011,22 @@ impl Chart {
                 let prev = i.checked_sub(1).and_then(|j| self.bar(j)).map(|pb| self.shown_time(pb.time));
                 let shown = self.shown_time(b.time);
                 candidates.push((ticks::boundary_weight(prev, shown), x, shown));
+            }
+        }
+        // On past the last bar to the scale, in the timeframe's steps: the axis and the grid run on into the room there.
+        if let Some(last) = self.bar(n.saturating_sub(1)).filter(|_| !tpo) {
+            let (mut t, mut i) = (last.time, n);
+            loop {
+                let x = self.time.x(i as f64) as f32;
+                let next = self.timeframe.end(t);
+                if x >= plot_w || next <= t {
+                    break;
+                }
+                if x >= 0.0 {
+                    let (prev, shown) = (self.shown_time(t), self.shown_time(next));
+                    candidates.push((ticks::boundary_weight(Some(prev), shown), x, shown));
+                }
+                (t, i) = (next, i + 1);
             }
         }
         let time_marks = ticks::pick_time_labels(&candidates, self.char_width * 6.0 + 22.0);
@@ -3176,7 +3305,6 @@ impl Chart {
         f.clip(Some(price.plot));
         if self.flow_shown() && !self.flow.is_empty() {
             let (lo, hi) = self.flow_window();
-            let biggest = self.flow_biggest(lo, hi);
             let hovered = self.crosshair.filter(|_| self.tool.is_none()).and_then(|(x, y)| self.flow_at(x, y)).map(|(i, _, _)| i);
             for (offset, mark) in self.flow[lo..hi].iter().enumerate() {
                 let i = lo + offset;
@@ -3189,11 +3317,13 @@ impl Chart {
                     continue;
                 }
                 let base = own.color.unwrap_or(if mark.usd > 0.0 { t.bull } else { t.bear });
-                let r = Self::flow_radius_of(mark.usd, biggest);
                 let on = hovered == Some(i);
-                f.circle(x, y, r, base.faded(if on { 220 } else { 90 }));
+                let r = self.flow_radius(mark);
+                // A clear body and a crisp edge: a faint disc alone sank into the candles under it.
+                f.circle(x, y, r, base.faded(if on { 200 } else { 115 }));
+                f.ring(x, y, r - 0.5, 1.0, base.faded(235));
                 if on {
-                    f.ring(x, y, r + 2.0, 1.0, base);
+                    f.ring(x, y, r + 2.5, 1.0, base);
                 }
             }
         }
@@ -3224,10 +3354,12 @@ impl Chart {
 
         // The drawing under the pointer, for what shows only on hover.
         let hovered = self.crosshair.filter(|_| self.tool.is_none()).and_then(|(x, y)| self.drawing_at(x, y));
+        let mut drawing_tags = Vec::new();
         for mut placed in self.drawings.iter().map(|d| (d, false)).chain(self.draft.iter().map(|d| (d, true))).filter_map(|(d, draft)| self.place(d, draft)) {
             placed.hovered = placed.shape.id.is_some() && placed.shape.id == hovered;
             f.clip(Some(placed.plot));
             drawings::paint(f, &placed, placed.plot, t);
+            drawing_tags.extend(drawings::profile_tags(&placed, t));
         }
         f.clip(Some(price.plot));
 
@@ -3280,8 +3412,10 @@ impl Chart {
         // ---- chrome
         f.vline(plot_w, 0.0, avail, 1.0, t.border);
         f.hline(0.0, self.width, avail, 1.0, t.border);
-        for pane in self.panes[1..].iter().filter(|p| !p.over) {
-            f.hline(0.0, self.width, pane.plot.y, 1.0, t.border);
+        // Between panes: the borders' colour unless the reader set one, or none.
+        let sep = self.styles.of("chart", "separator");
+        for pane in self.panes.iter().filter(|p| !p.over && p.plot.y > 0.5 && !sep.off) {
+            f.hline(0.0, self.width, pane.plot.y, sep.width.unwrap_or(1.0), sep.color.unwrap_or(t.border));
         }
 
         // ---- badges: last values, countdown, crosshair price — placed first so
@@ -3306,6 +3440,10 @@ impl Chart {
         }
         for tag in &tpo_tags {
             badges.push(Badge { pane: 0, y: price.scale.y(tag.price) as f32, text: format_price(tag.price, Some(p)), bg: tag.color.with_alpha(255), fg: tag.color.with_alpha(255).contrast_text(), mark: None });
+        }
+        for (level, color) in drawing_tags {
+            let bg = color.with_alpha(255);
+            badges.push(Badge { pane: 0, y: price.scale.y(level) as f32, text: format_price(level, Some(p)), bg, fg: bg.contrast_text(), mark: None });
         }
         for a in &self.alerts {
             let bg = a.color.unwrap_or(t.alert).with_alpha(255);
@@ -3797,14 +3935,18 @@ impl Chart {
             }
         }
         let fit = if shape.kind == DrawingKind::Regression && shape.points.len() >= 2 { self.regression(shape, &pane.scale) } else { None };
-        let series = match shape.kind {
+        let (series, bands) = match shape.kind {
             DrawingKind::AnchoredVwap => self.anchored_vwap(shape, &pane.scale),
-            DrawingKind::VolumeProfile if shape.points.len() >= 2 => self.volume_profile(shape, &pane.scale, &points),
-            DrawingKind::BarsPattern if shape.points.len() >= 3 => self.bars_pattern(shape, &pane.scale),
-            _ => Vec::new(),
+            DrawingKind::BarsPattern if shape.points.len() >= 3 => (self.bars_pattern(shape, &pane.scale), Vec::new()),
+            _ => (Vec::new(), Vec::new()),
+        };
+        let profile = match shape.kind {
+            DrawingKind::VolumeProfile if shape.points.len() >= 2 => self.volume_profile(shape, &pane.scale),
+            DrawingKind::AnchoredProfile => self.volume_profile(shape, &pane.scale),
+            _ => None,
         };
         let bar_px = self.time.bar_spacing as f32;
-        Some(Placed { shape, points, selected: !draft && shape.id.is_some() && shape.id == self.selected, draft, hovered: false, bars, scale: pane.scale, precision, last, plot: pane.plot, fit, series, bar_px })
+        Some(Placed { shape, points, selected: !draft && shape.id.is_some() && shape.id == self.selected, draft, hovered: false, bars, scale: pane.scale, precision, last, plot: pane.plot, fit, series, bar_px, bands, profile })
     }
 
     /// A bars pattern's copy: each bar between its first two times, moved on as
@@ -3828,57 +3970,114 @@ impl Chart {
         out
     }
 
-    /// The VWAP from the anchor's bar to the newest, a point a bar, drawn only
-    /// where the chart shows it: the sums still start at the anchor.
-    fn anchored_vwap(&self, shape: &DrawingShape, scale: &PriceScale) -> Vec<(f32, f32, f32)> {
-        let Some(n) = self.total_bars().checked_sub(1) else { return Vec::new() };
-        let Some(at) = self.drawing_logical(shape, shape.points[0].time) else { return Vec::new() };
+    /// The VWAP from the anchor's bar to the newest, a point a bar, and its
+    /// bands beside it, drawn only where the chart shows them: the sums still
+    /// start at the anchor. Bands at multiples of the volume-weighted deviation
+    /// of price around it, or at percents of it, as the VWAP study draws them.
+    fn anchored_vwap(&self, shape: &DrawingShape, scale: &PriceScale) -> (Vec<(f32, f32, f32)>, Vec<[f32; 6]>) {
+        let Some(n) = self.total_bars().checked_sub(1) else { return (Vec::new(), Vec::new()) };
+        let Some(at) = self.drawing_logical(shape, shape.points[0].time) else { return (Vec::new(), Vec::new()) };
+        let style = &shape.style;
+        let multiples: Vec<Option<f64>> = style.vwap_bands().iter().map(|l| Some(l.value.abs()).filter(|_| l.on)).collect();
         let first = at.round().max(0.0) as usize;
         let (from, to) = (self.time.logical(0.0).floor().max(0.0) as usize, (self.time.logical(f64::from(self.width)).ceil().max(0.0) as usize).min(n));
-        let (mut pv, mut v) = (0.0, 0.0);
-        let mut out = Vec::new();
+        let (mut pv, mut squares, mut v) = (0.0, 0.0, 0.0);
+        let (mut out, mut bands) = (Vec::new(), Vec::new());
         for i in first..=to {
             let Some(b) = self.bar(i) else { break };
-            pv += (b.high + b.low + b.close) / 3.0 * b.volume;
+            let x = source_price(usize::from(style.source), [b.open, b.high, b.low, b.close, b.volume]);
+            pv += x * b.volume;
+            squares += x * x * b.volume;
             v += b.volume;
             if i + 1 >= from && v > 0.0 {
-                out.push((self.time.x(i as f64) as f32, scale.y(pv / v) as f32, 0.0));
+                let mid = pv / v;
+                let dev = (squares / v - mid * mid).max(0.0).sqrt();
+                let y = |k: f64| scale.y(if style.band_percent { mid * (1.0 + k / 100.0) } else { mid + k * dev }) as f32;
+                let mut row = [f32::NAN; 6];
+                for (j, k) in multiples.iter().enumerate().take(3) {
+                    if let Some(k) = k {
+                        (row[2 * j], row[2 * j + 1]) = (y(*k), y(-*k));
+                    }
+                }
+                out.push((self.time.x(i as f64) as f32, scale.y(mid) as f32, 0.0));
+                bands.push(row);
             }
         }
-        out
+        (out, bands)
     }
 
-    /// The volume traded between a profile's two times in rows of price, each
-    /// bar's spread evenly over its range; the busiest row first.
-    fn volume_profile(&self, shape: &DrawingShape, scale: &PriceScale, at: &[(f32, f32)]) -> Vec<(f32, f32, f32)> {
-        const ROWS: usize = 24;
-        let (Some(la), Some(lb)) = (self.drawing_logical(shape, shape.points[0].time), self.drawing_logical(shape, shape.points[1].time)) else { return Vec::new() };
-        let last = self.total_bars().saturating_sub(1) as f64;
-        let (i0, i1) = (la.min(lb).ceil().max(0.0) as usize, la.max(lb).floor().min(last) as usize);
-        let bars: Vec<_> = (i0..=i1).filter_map(|i| self.bar(i)).collect();
-        let (Some(lo), Some(hi)) = (bars.iter().map(|b| b.low).reduce(f64::min), bars.iter().map(|b| b.high).reduce(f64::max)) else { return Vec::new() };
-        if hi <= lo {
-            return Vec::new();
+    /// The volume traded between a profile's two times, or from its anchor to
+    /// the newest bar, in rows of price: each bar's spread evenly over its range
+    /// and split into buying and selling by its taker flow, or by where it
+    /// closed in its range where the exchange gives none. With the POC and value
+    /// area of the whole, and as they stood at each bar when those are drawn.
+    fn volume_profile(&self, shape: &DrawingShape, scale: &PriceScale) -> Option<Profile> {
+        const MOST_ROWS: usize = 1000;
+        let style = &shape.style.profile;
+        let last = self.total_bars().checked_sub(1)?;
+        let la = self.drawing_logical(shape, shape.points[0].time)?;
+        let lb = match shape.points.get(1) {
+            Some(p) if shape.kind == DrawingKind::VolumeProfile => self.drawing_logical(shape, p.time)?,
+            _ => last as f64,
+        };
+        let (i0, i1) = (la.min(lb).ceil().max(0.0) as usize, (la.max(lb).floor().max(0.0) as usize).min(last));
+        let bars: Vec<(Bar, f64)> = (i0..=i1)
+            .filter_map(|i| {
+                let b = self.bar(i)?;
+                let taker = self.candles.get(i).and_then(|c| c.taker_buy).filter(|_| !b.live);
+                Some((b, bar_delta(b.volume, taker, b.high, b.low, b.close).0))
+            })
+            .collect();
+        let lo = bars.iter().map(|b| b.0.low).reduce(f64::min)?;
+        let hi = bars.iter().map(|b| b.0.high).reduce(f64::max)?;
+        if !(hi > lo) {
+            return None;
         }
-        let step = (hi - lo) / ROWS as f64;
-        let mut vol = [0.0f64; ROWS];
-        for b in &bars {
-            let span = (b.high - b.low).max(step * 1e-6);
-            for (r, cell) in vol.iter_mut().enumerate() {
-                let (bot, top) = (lo + step * r as f64, lo + step * (r + 1) as f64);
-                let overlap = (b.high.min(top) - b.low.max(bot)).max(0.0);
-                *cell += b.volume * if b.high > b.low { overlap / span } else if b.low >= bot && b.low < top { 1.0 } else { 0.0 };
+        let (lo, step) = if style.by_ticks {
+            let tick = 10f64.powi(-(self.precision() as i32)) * f64::from(style.rows);
+            let step = tick.max((hi - lo) / MOST_ROWS as f64);
+            ((lo / step).floor() * step, step)
+        } else {
+            (lo, (hi - lo) / f64::from(style.rows))
+        };
+        let rows = (((hi - lo) / step).ceil() as usize).clamp(1, MOST_ROWS);
+        let (mut buy, mut sell, mut total) = (vec![0.0f64; rows], vec![0.0f64; rows], vec![0.0f64; rows]);
+        let row_of = |p: f64| (((p - lo) / step).floor().max(0.0) as usize).min(rows - 1);
+        let developing = style.dev_poc.on || style.dev_va.on;
+        let mid_y = |r: usize| scale.y(lo + step * (r as f64 + 0.5)) as f32;
+        let mut path = Vec::new();
+        for (k, (b, delta)) in bars.iter().enumerate() {
+            let bought = if b.volume > 0.0 { ((b.volume + delta) / 2.0).within(0.0, b.volume) / b.volume } else { 0.0 };
+            let (r0, r1) = (row_of(b.low), row_of(b.high));
+            let span = b.high - b.low;
+            for r in r0..=r1 {
+                let share = if span > 0.0 { ((b.high.min(lo + step * (r + 1) as f64) - b.low.max(lo + step * r as f64)).max(0.0)) / span } else { 1.0 };
+                let v = b.volume * share;
+                buy[r] += v * bought;
+                sell[r] += v * (1.0 - bought);
+                total[r] += v;
+            }
+            if developing {
+                let poc = (0..rows).fold(0, |m, r| if total[r] > total[m] { r } else { m });
+                let (va_lo, va_hi) = value_area(&total, poc, style.value_area);
+                path.push((self.time.x((i0 + k) as f64) as f32, mid_y(poc), scale.y(lo + step * (va_hi + 1) as f64) as f32, scale.y(lo + step * va_lo as f64) as f32));
             }
         }
-        let most = vol.iter().copied().fold(0.0, f64::max);
-        if most <= 0.0 {
-            return Vec::new();
+        if total.iter().all(|v| *v <= 0.0) {
+            return None;
         }
-        let reach = (at[0].0 - at[1].0).abs() * 0.7;
-        let mut rows: Vec<(f32, f32, f32)> = (0..ROWS).map(|r| (scale.y(lo + step * (r + 1) as f64) as f32, scale.y(lo + step * r as f64) as f32, (vol[r] / most) as f32 * reach)).collect();
-        let poc = (0..ROWS).fold(0, |m, r| if vol[r] > vol[m] { r } else { m });
-        rows.swap(0, poc);
-        rows
+        let poc = (0..rows).fold(0, |m, r| if total[r] > total[m] { r } else { m });
+        let va = value_area(&total, poc, style.value_area);
+        let (x0, x1) = (self.time.x(la) as f32, self.time.x(lb) as f32);
+        Some(Profile {
+            rows: (0..rows).map(|r| (scale.y(lo + step * (r + 1) as f64) as f32, scale.y(lo + step * r as f64) as f32, buy[r], sell[r])).collect(),
+            poc,
+            va,
+            x0: x0.min(x1),
+            x1: x0.max(x1),
+            developing: path,
+            levels: [lo + step * (poc as f64 + 0.5), lo + step * (va.1 + 1) as f64, lo + step * va.0 as f64],
+        })
     }
 
     /// The closes between a regression's two times fitted to a line, and the
@@ -3955,18 +4154,18 @@ impl Chart {
                 .filter(|(x, y)| matches!(self.drag, Drag::None) && *x >= 0.0 && *x < pane.plot.w && *y >= pane.plot.y && *y <= pane.plot.bottom())
                 .map(|(_, y)| (y, pane.scale.price(f64::from(y)))),
             axis_x: pane.plot.w,
-            bar_x: hovered.map(|i| self.time.x(i as f64) as f32),
+            bar_x: hovered.map(|i| self.page_x(self.time.x(i as f64) as f32)),
             alert: self.crosshair.filter(|_| self.tool.is_none() && matches!(self.drag, Drag::None)).and_then(|(x, y)| self.alert_handle_at(x, y)),
             live: self.crosshair.filter(|_| self.tool.is_none() && matches!(self.drag, Drag::None)).and_then(|(x, y)| self.live_at(x, y)),
-            flow: self.crosshair.filter(|_| self.tool.is_none() && matches!(self.drag, Drag::None)).and_then(|(x, y)| self.flow_at(x, y)),
-            whale: self.crosshair.filter(|_| self.tool.is_none() && matches!(self.drag, Drag::None)).and_then(|(x, y)| self.whale_at(x, y)),
-            footprint: self.crosshair.filter(|_| self.tool.is_none() && matches!(self.drag, Drag::None)).and_then(|(x, y)| self.footprint_at(x, y)),
+            flow: self.crosshair.filter(|_| self.tool.is_none() && matches!(self.drag, Drag::None)).and_then(|(x, y)| self.flow_at(x, y)).map(|(i, x, y)| (i, self.page_x(x), y)),
+            whale: self.crosshair.filter(|_| self.tool.is_none() && matches!(self.drag, Drag::None)).and_then(|(x, y)| self.whale_at(x, y)).map(|(i, x, y)| (i, self.page_x(x), y)),
+            footprint: self.crosshair.filter(|_| self.tool.is_none() && matches!(self.drag, Drag::None)).and_then(|(x, y)| self.footprint_at(x, y)).map(|c| FootprintCell { x: self.page_x(c.x), ..c }),
             tpo: self
                 .tpo_hovered()
                 .filter(|_| self.tool.is_none())
                 .and_then(|(k, bar)| tpo::hover(self.tpo_profiles.as_ref()?, &self.tpo_settings, k, self.bar(bar).map(|b| (bar, b.time)))),
-            mark: mark_at(pane.plot, self.table_top().unwrap_or(pane.plot.bottom())).filter(|_| self.page_mark).map(|(x, y)| (x, y, self.theme.ribbon_fast, self.theme.bear)),
-            panes: self.panes.iter().skip(1).map(|p| (p.group.as_str(), p.plot.y)).collect(),
+            mark: mark_at(pane.plot, self.table_top().unwrap_or(pane.plot.bottom())).filter(|_| self.page_mark).map(|(x, y)| (self.page_x(x), y, self.theme.ribbon_fast, self.theme.bear)),
+            panes: self.stacked().into_iter().map(|(g, y)| (g.as_str(), y)).collect(),
         }
     }
 
@@ -4045,8 +4244,8 @@ impl Chart {
         if self.panes.is_empty() || x < 0.0 || y < 0.0 || x > self.width || y > self.height {
             return Zone::Outside;
         }
-        if let Some(i) = (1..self.panes.len()).find(|&i| !self.panes[i].over && (y - self.panes[i].plot.y).abs() <= SEPARATOR_GRAB) {
-            return Zone::Separator(i - 1);
+        if let Some(i) = (0..self.panes.len()).find(|&i| !self.panes[i].over && self.panes[i].plot.y > 0.5 && (y - self.panes[i].plot.y).abs() <= SEPARATOR_GRAB) {
+            return Zone::Separator(i);
         }
         let plot_w = self.plot_width();
         if y >= self.time_axis_top() {
@@ -4339,9 +4538,9 @@ impl Chart {
                 self.time.zoom_at(at, (f64::from(last_x - x) * 0.01).exp());
                 self.drag = Drag::TimeAxis { last_x: x };
             }
-            Drag::Separator { upper, last_y } => {
-                self.resize_panes(upper, y - last_y);
-                self.drag = Drag::Separator { upper, last_y: y };
+            Drag::Separator { lower, last_y } => {
+                self.resize_panes(lower, y - last_y);
+                self.drag = Drag::Separator { lower, last_y: y };
             }
             // The crosshair, set above, is all a held finger moves.
             Drag::Table { grab } => {
@@ -4416,7 +4615,7 @@ impl Chart {
         // taking hold of it: on a touch screen the alert waits for a hold.
         let grab_alerts = !self.touch_input;
         self.drag = match self.zone(x, y) {
-            Zone::Separator(i) if free => Drag::Separator { upper: i, last_y: y },
+            Zone::Separator(i) if free => Drag::Separator { lower: i, last_y: y },
             Zone::Plot(0) if free && self.on_table_edge(y) => Drag::Table { grab: y - self.table_top().unwrap_or(y) },
             // An alert's badge on the axis picks the alert, and moves it once
             // picked; the bare axis scales.
@@ -4925,8 +5124,11 @@ impl Chart {
         self.set_manual(pane, |scale| scale.pan(f64::from(dy)));
     }
 
-    fn resize_panes(&mut self, upper: usize, dy: f32) {
-        let (Some(a), Some(b)) = (self.panes.get(upper).copied(), self.panes.get(upper + 1).copied()) else { return };
+    /// The line over pane `lower` moved: it and the pane above it, on screen, trade height.
+    fn resize_panes(&mut self, lower: usize, dy: f32) {
+        let Some(b) = self.panes.get(lower).copied() else { return };
+        let Some(upper) = self.panes.iter().position(|p| !p.over && (p.plot.bottom() - b.plot.y).abs() < 0.5) else { return };
+        let a = self.panes[upper];
         let (ha, hb) = (a.plot.h + dy, b.plot.h - dy);
         if ha < MIN_PANE_HEIGHT || hb < MIN_PANE_HEIGHT {
             return;
@@ -4937,8 +5139,8 @@ impl Chart {
             self.pane_state.entry(group).weight = f64::from(h) / avail * total;
         }
         self.panes[upper].plot.h = ha;
-        self.panes[upper + 1].plot.y += dy;
-        self.panes[upper + 1].plot.h = hb;
+        self.panes[lower].plot.y += dy;
+        self.panes[lower].plot.h = hb;
         self.touch();
     }
 }
@@ -6599,17 +6801,54 @@ mod tests {
     }
 
     #[test]
-    fn an_anchored_vwap_runs_from_its_bar_and_a_profile_puts_its_busiest_row_first() {
+    fn an_anchored_vwap_runs_from_its_bar_with_its_first_band_on() {
         let mut c = chart();
         let anchor = c.anchor_at(200.0, 300.0).unwrap();
-        let (a, b) = (c.anchor_at(150.0, 300.0).unwrap(), c.anchor_at(450.0, 300.0).unwrap());
-        c.set_drawings(vec![DrawingShape::new(Some(1), DrawingKind::AnchoredVwap, vec![anchor]), DrawingShape::new(Some(2), DrawingKind::VolumeProfile, vec![a, b])]);
+        let mut wide = DrawingShape::new(Some(2), DrawingKind::AnchoredVwap, vec![anchor]);
+        wide.style = DrawingStyle::from_pairs([("bands", "1,1|2,1|3,0"), ("bandMode", "pct"), ("source", "4")]);
+        c.set_drawings(vec![DrawingShape::new(Some(1), DrawingKind::AnchoredVwap, vec![anchor]), wide]);
         let vwap = c.place(&c.drawings[0], false).unwrap();
         assert!(vwap.series.len() > 2 && (vwap.series[0].0 - 200.0).abs() < c.time.bar_spacing as f32, "from its bar: {:?}", vwap.series.first());
-        let profile = c.place(&c.drawings[1], false).unwrap();
-        assert_eq!(profile.series.len(), 24);
-        assert!(profile.series.iter().all(|r| r.2 <= profile.series[0].2 + 0.01), "the point of control is the longest row");
-        assert!((profile.series[0].2 - 300.0 * 0.7).abs() < 0.5);
+        assert_eq!(vwap.bands.len(), vwap.series.len());
+        let last = vwap.bands.last().unwrap();
+        assert!(last[0] <= vwap.series.last().unwrap().1 && last[1] >= vwap.series.last().unwrap().1, "the first band either side: {last:?}");
+        assert!(last[2].is_nan() && last[4].is_nan(), "the others off");
+        let wide = c.place(&c.drawings[1], false).unwrap();
+        let (mid, row) = (wide.series.last().unwrap().1, wide.bands.last().unwrap());
+        let one = c.panes[0].scale.price(f64::from(mid)) * 0.01;
+        assert!((c.panes[0].scale.price(f64::from(row[0])) - c.panes[0].scale.price(f64::from(mid)) - one).abs() < one * 0.05, "a percent out");
+        assert!(row[2] < row[0] && row[5].is_nan(), "the second wider, the third off: {row:?}");
+    }
+
+    #[test]
+    fn a_profile_counts_its_rows_its_value_area_and_its_delta() {
+        let mut c = chart();
+        let (a, b) = (c.anchor_at(150.0, 300.0).unwrap(), c.anchor_at(450.0, 300.0).unwrap());
+        let mut fine = DrawingShape::new(Some(3), DrawingKind::VolumeProfile, vec![a, b]);
+        fine.style = DrawingStyle::from_pairs([("rows", "200"), ("volume", "delta"), ("valueArea", "50"), ("devPoc", "1")]);
+        c.set_drawings(vec![DrawingShape::new(Some(2), DrawingKind::VolumeProfile, vec![a, b]), fine, DrawingShape::new(Some(4), DrawingKind::AnchoredProfile, vec![a])]);
+        let profile = c.place(&c.drawings[0], false).unwrap().profile.unwrap();
+        assert_eq!(profile.rows.len(), 24);
+        let total = |r: &(f32, f32, f64, f64)| r.2 + r.3;
+        assert!(profile.rows.iter().all(|r| total(r) <= total(&profile.rows[profile.poc]) + 1e-9), "the point of control is the busiest row");
+        assert!(profile.va.0 <= profile.poc && profile.poc <= profile.va.1);
+        assert!((profile.x0 - 150.0).abs() < 1.0 && (profile.x1 - 450.0).abs() < 1.0);
+        assert!(profile.rows[0].0 < profile.rows[0].1 && profile.rows[1].1 <= profile.rows[0].1, "low rows first, each top above its bottom");
+        assert!(profile.developing.is_empty(), "worked out only when drawn");
+        let fine = c.place(&c.drawings[1], false).unwrap().profile.unwrap();
+        assert_eq!(fine.rows.len(), 200, "thinner rows when asked for more");
+        assert!(!fine.developing.is_empty());
+        let (whole, va) = (fine.rows.iter().map(total).sum::<f64>(), fine.rows[fine.va.0..=fine.va.1].iter().map(total).sum::<f64>());
+        assert!(va >= whole * 0.5 && va < whole * 0.9, "half the volume in the value area: {va} of {whole}");
+        let anchored = c.place(&c.drawings[2], false).unwrap().profile.unwrap();
+        assert!((anchored.x0 - 150.0).abs() < 1.0 && anchored.x1 > 450.0, "from its anchor to the newest bar");
+        let theme = Theme::default();
+        assert!(drawings::profile_tags(&c.place(&c.drawings[0], false).unwrap(), &theme).is_empty(), "a fixed range one keeps off it unless asked");
+        let right = c.panes[0].plot.right();
+        c.set_drawings(vec![c.drawings[2].clone()]);
+        let tags = drawings::profile_tags(&c.place(&c.drawings[0], false).unwrap(), &theme);
+        assert_eq!(tags.len(), 1, "its POC on the price scale");
+        assert_eq!(c.drawing_at(right - 3.0, anchored.mid(anchored.poc)), Some(4), "its rows stand against the price scale");
     }
 
     #[test]
@@ -7063,24 +7302,30 @@ mod tests {
             let frame = c.render(1_800_000_000_000).clone();
             move |color: Color| frame.colors.chunks(4).filter(|p| *p == [color.r, color.g, color.b, color.a]).count()
         };
-        assert_eq!(painted_now(&mut c)(t.bull.with_alpha(90)), 0, "nothing is marked until the study is added");
+        assert_eq!(painted_now(&mut c)(t.bull.with_alpha(115)), 0, "nothing is marked until the study is added");
         assert_eq!(c.flow_at(0.0, 0.0), None, "and nothing is found under the pointer either");
 
         c.set_studies("flow");
         let painted = painted_now(&mut c);
-        assert!(painted(t.bull.with_alpha(90)) > 0, "the buyers' minute is green");
-        assert!(painted(t.bear.with_alpha(90)) > 0, "the sellers' minute is red");
+        assert!(painted(t.bull.with_alpha(115)) > 0, "the buyers' minute is green");
+        assert!(painted(t.bear.with_alpha(115)) > 0, "the sellers' minute is red");
+        assert!(painted(t.bull.with_alpha(235)) > 0, "with an edge that reads against the candles");
 
         // The bigger flow draws the bigger dot, and the pointer finds it.
         let pane = c.panes[0];
         let (x, y) = c.flow_xy(&green, &pane).unwrap();
         assert!(c.flow_radius(&green) > c.flow_radius(&red));
+        assert_eq!(c.flow_radius(&red), FLOW_MIN_RADIUS, "the smallest is drawn smallest");
+        assert_eq!(c.flow_radius(&green), 8.5, "five times it: two doublings and a quarter of the third");
+        c.set_flow(vec![green, red, FlowMark { usd: 40_000_000.0, ..green }]);
+        assert_eq!(c.flow_radius(&FlowMark { usd: 40_000_000.0, ..green }), FLOW_MAX_RADIUS, "past three doublings it grows no more");
+        c.set_flow(vec![green, red]);
         assert_eq!(c.flow_at(x + 1.0, y + 1.0).map(|(i, _, _)| i), Some(0));
         assert_eq!(c.flow_at(x, y + 40.0), None, "nowhere near it");
         c.pointer_move(x, y);
         assert_eq!(c.legend().flow.map(|(i, _, _)| i), Some(0), "the page is told which one is hovered");
-        assert!(painted(t.bull.with_alpha(220)) == 0, "and it brightens only once drawn again");
-        assert!(c.render(1_800_000_000_000).colors.chunks(4).any(|p| *p == [t.bull.r, t.bull.g, t.bull.b, 220]));
+        assert!(painted(t.bull.with_alpha(200)) == 0, "and it brightens only once drawn again");
+        assert!(c.render(1_800_000_000_000).colors.chunks(4).any(|p| *p == [t.bull.r, t.bull.g, t.bull.b, 200]));
 
         // Replay hides future flow marks, and clearing candles clears flow marks too.
         c.set_replay(true);
@@ -7263,12 +7508,44 @@ mod tests {
         let meta = c.studies_meta();
         assert_eq!(meta.iter().map(|m| m.group).collect::<Vec<_>>(), ["pct", "stoch"], "the page lists each in its own pane");
         let panes = c.legend().panes;
-        assert_eq!(panes.iter().map(|p| p.0).collect::<Vec<_>>(), ["pct", "stoch"]);
-        assert!(panes[0].1 < panes[1].1, "each pane's top, in order down the chart");
+        assert_eq!(panes.iter().map(|p| p.0).collect::<Vec<_>>(), ["price", "pct", "stoch"]);
+        assert!(panes[1].1 < panes[2].1, "each pane's top, in order down the chart");
         assert_eq!(c.pane_extent(Group::Stoch, 0, 10), (0.0, 100.0), "on the same scale as RSI's");
         c.set_pct_apart(false);
         c.render(1_800_000_000_000);
         assert_eq!(c.panes.len(), 2);
+    }
+
+    #[test]
+    fn a_pane_can_stand_above_the_price_pane_and_its_line_still_drags() {
+        let mut c = chart();
+        c.set_studies("rsi:14");
+        c.set_pane_weights("pct:1,price:3");
+        c.render(1_800_000_000_000);
+        assert_eq!(c.panes[0].group, Group::Price, "the price pane stays first in the list");
+        assert_eq!(c.panes[1].plot.y, 0.0, "RSI on top");
+        assert_eq!(c.panes[0].plot.y, c.panes[1].plot.bottom());
+        assert_eq!(c.legend().panes.iter().map(|p| p.0).collect::<Vec<_>>(), ["pct", "price"]);
+        assert!(c.pane_weights().starts_with("pct:"), "saved in the screen's order");
+        let (y, before) = (c.panes[0].plot.y, c.panes[1].plot.h);
+        c.pointer_down(300.0, y, 0);
+        c.pointer_move(300.0, y + 30.0);
+        c.pointer_up(300.0, y + 30.0);
+        c.render(1_800_000_000_000);
+        assert!((c.panes[1].plot.h - (before + 30.0)).abs() < 2.0, "RSI grew down into the price pane");
+    }
+
+    #[test]
+    fn a_pane_weighed_at_nothing_has_no_height_and_another_fills_the_chart() {
+        let mut c = chart();
+        c.set_studies("rsi:14");
+        c.set_pane_weights("price:0,pct:50");
+        c.render(1_800_000_000_000);
+        assert_eq!(c.panes[0].plot.h, 0.0, "the price pane folded away");
+        assert_eq!(c.panes[1].plot.h, c.time_axis_top(), "RSI the whole chart");
+        c.set_pane_weights("price:3,pct:1");
+        c.render(1_800_000_000_000);
+        assert!(c.panes[0].plot.h > c.panes[1].plot.h, "back as it was");
     }
 
     #[test]

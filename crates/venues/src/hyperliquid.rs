@@ -9,7 +9,10 @@
 
 use serde_json::Value;
 
+use tradoor_core::Interval;
+
 use crate::catalog::{change, num, product, unique, Product};
+use crate::kline::OwnedKline;
 use crate::{shape, Venue, VenueError};
 
 pub const INFO: &str = "https://api.hyperliquid.xyz/info";
@@ -73,6 +76,39 @@ fn parse_universe(body: &str) -> Result<Vec<Product>, VenueError> {
         .collect())
 }
 
+/// Bars one candle request returns at most.
+pub const MAX_CANDLES: u32 = 5000;
+
+/// Hyperliquid's name for a bar length, where it has one.
+pub fn candle_interval(interval: Interval) -> Option<&'static str> {
+    match interval {
+        Interval::M1 | Interval::M5 | Interval::M15 | Interval::M30 | Interval::H1 | Interval::H2 | Interval::H4 | Interval::H12 | Interval::D1 | Interval::Mo1 => Some(interval.as_str()),
+        Interval::H6 | Interval::W1 | Interval::S1 => None,
+    }
+}
+
+/// The body to POST to `INFO` for `limit` bars of `coin` up to `end`.
+pub fn candles_body(coin: &str, interval: Interval, end: i64, limit: u32) -> Option<String> {
+    let name = candle_interval(interval)?;
+    let start = end - i64::from(limit.min(MAX_CANDLES)) * interval.ms()?;
+    Some(serde_json::json!({ "type": "candleSnapshot", "req": { "coin": coin, "interval": name, "startTime": start, "endTime": end } }).to_string())
+}
+
+/// Bars `{t, o, h, l, c, v, n, …}`, returned oldest first.
+pub fn parse_klines(body: &str) -> Result<Vec<OwnedKline>, VenueError> {
+    let v: Value = serde_json::from_str(body)?;
+    let list = v.as_array().ok_or_else(|| shape("hyperliquid candles"))?;
+    let mut out = list
+        .iter()
+        .map(|k| {
+            let s = |key: &str| k[key].as_str().map(str::to_string).ok_or_else(|| shape(format!("hyperliquid candle {key}")));
+            Ok(OwnedKline { open_time: k["t"].as_i64().ok_or_else(|| shape("hyperliquid candle t"))?, open: s("o")?, high: s("h")?, low: s("l")?, close: s("c")?, volume: s("v")?, quote_volume: None, taker_buy_volume: None, trades: k["n"].as_u64() })
+        })
+        .collect::<Result<Vec<_>, VenueError>>()?;
+    out.sort_by_key(|k| k.open_time);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,4 +136,16 @@ mod tests {
         assert_eq!((p[1].native.as_deref(), p[1].base.as_str(), p[1].name.as_deref()), (Some("xyz:SP500"), "SP500", Some("S&P 500 · trade.xyz")));
         assert_eq!(parse_products(coins, Some("not json")).unwrap().len(), 1, "the coins without trade.xyz");
     }
+    #[test]
+    fn candles_read_oldest_first() {
+        let body = r#"[{"t":1796368500000,"T":1796369399999,"s":"BTC","i":"15m","o":"51047.0","c":"51385.0","h":"51486.0","l":"51047.0","v":"1155.90219","n":8247},{"t":1796367600000,"T":1796368499999,"s":"BTC","i":"15m","o":"51464.0","c":"51045.0","h":"51464.0","l":"51000.0","v":"2036.56253","n":13856}]"#;
+        let k = parse_klines(body).unwrap();
+        assert_eq!(k.iter().map(|k| k.open_time).collect::<Vec<_>>(), [1796367600000, 1796368500000]);
+        assert_eq!((k[1].close.as_str(), k[1].volume.as_str(), k[1].trades), ("51385.0", "1155.90219", Some(8247)));
+        assert!(parse_klines(r#"{"error":"bad"}"#).is_err());
+        let body: serde_json::Value = serde_json::from_str(&candles_body("BTC", Interval::M15, 1_800_000, 2).unwrap()).unwrap();
+        assert_eq!(body["req"]["startTime"], 0);
+        assert_eq!(candle_interval(Interval::W1), None);
+    }
+
 }

@@ -95,8 +95,8 @@ export interface Catalog {
 let indexed: { of: Promise<Listing>; value: Promise<Catalog> } | null = null;
 
 /** Every market on every venue, fetched once and searched locally. */
-export function catalog(): Promise<Catalog> {
-  const of = listing();
+export function catalog(fresh = false): Promise<Catalog> {
+  const of = listing(fresh);
   if (indexed?.of !== of) indexed = { of, value: of.then((c) => ({ ...c, byMarket: new Map<string, Product>(c.products.map((p) => [p.market, p])) })) };
   return indexed.value;
 }
@@ -163,11 +163,27 @@ export type LiquidationStats =
   | { ticker: string; tracked: true; now: number; coverageFrom: number; windows: LiquidationWindow[]; venues: CollectorVenue[]; recent: LiquidationRow[] };
 
 export type AlertCondition = 'crossing' | 'crossing_up' | 'crossing_down' | 'greater' | 'less';
+/** A price alert's condition, or `rule`: a rule over the built-in indicators (crates/core/src/rules.rs). */
+export type AlertKind = AlertCondition | 'rule' | 'script';
 
-export interface Alert {
+/** A script alert's script, as it was when the alert was made. */
+export interface AlertScript {
+  name: string;
+  source: string;
+  inputs: number[];
+}
+
+/** What a rule alert carries besides a price alert's: its rule as keyed, its title, its timeframe. */
+export interface AlertRule {
+  rule?: string | null;
+  title?: string | null;
+  timeframe?: string | null;
+}
+
+export interface Alert extends AlertRule {
   id: number;
   market: string;
-  condition: AlertCondition;
+  condition: AlertKind;
   price: number;
   message: string | null;
   active: boolean;
@@ -178,6 +194,22 @@ export interface Alert {
   startPrice: number | null;
   /** How its line is drawn; what is left out is the chart's default. */
   style?: AlertStyle;
+  /** A rule alert that keeps running after it fires: once per bar close. */
+  repeat?: boolean;
+  /** The open time of the bar a rule alert last fired on. */
+  lastBar?: number | null;
+  /** A rule alert the server weighs too, so it fires with no page open; otherwise only while one is. */
+  served?: boolean;
+  /** A rule alert on a watchlist: weighed on each of these, fired market by market; `market` is the first. */
+  markets?: string[] | null;
+  /** A watchlist alert's markets the server weighs; the page weighs the rest. */
+  servedMarkets?: string[];
+  /** A watchlist alert's markets that have fired, and the newest bar each fired on. */
+  firedBars?: Record<string, number>;
+  /** A script alert's script. */
+  script?: AlertScript | null;
+  /** Why the server stopped a script alert: an error, or its step limit. */
+  error?: string | null;
 }
 
 /** An alert line's colour (`#rrggbb[aa]`, opacity included), dash and width. */
@@ -188,16 +220,18 @@ export interface AlertStyle {
 }
 
 /** One trigger, kept after its alert is edited or deleted. */
-export interface AlertLog {
+export interface AlertLog extends AlertRule {
   id: number;
   alertId: number | null;
   market: string;
-  condition: AlertCondition;
+  condition: AlertKind;
   price: number;
   message: string | null;
   time: number;
   value: number;
   startPrice: number | null;
+  /** What a script alert's alert(…) calls said on the bar it fired on. */
+  text?: string | null;
 }
 
 /** One market's taker flow: what buyers took less what sellers took. */
@@ -237,6 +271,9 @@ export interface FlowMinute {
   at: number;
   deltaUsd: number;
   price: number;
+  /** What was bought and sold in the minute, in dollars: left out by a server from before. */
+  buyUsd?: number;
+  sellUsd?: number;
 }
 
 /** A coin whose flow the server follows. */
@@ -522,6 +559,43 @@ export interface TelegramChat {
   zone: string | null;
   /** Hours a message stays before the bot takes it back; null keeps them. */
   clearAfterHours: number | null;
+  /** Turned off here: still linked, told nothing. */
+  muted: boolean;
+}
+
+/** A Discord user an alert is sent to, in a direct message from the bot. */
+export interface DiscordUser {
+  /** Discord's id, kept as text: it is past what a number holds exactly. */
+  userId: string;
+  name: string | null;
+  linkedAt: number;
+  offsetMinutes: number;
+  zone: string | null;
+  muted: boolean;
+}
+
+/** A browser that gets alerts as its own notifications (web push). */
+export interface PushDevice {
+  /** A hash of the device's push address: the address stays on the server. */
+  id: string;
+  label: string | null;
+  linkedAt: number;
+  offsetMinutes: number;
+  zone: string | null;
+  muted: boolean;
+}
+
+export interface PushStatus {
+  enabled: boolean;
+  /** The server's key, as `pushManager.subscribe` takes it. */
+  publicKey?: string;
+  devices: PushDevice[];
+}
+
+export interface DiscordStatus {
+  /** Whether the server was given the Discord bot's keys at all. */
+  enabled: boolean;
+  users: DiscordUser[];
 }
 
 /** The reader's clock, as the page reads it now. */
@@ -534,12 +608,35 @@ export interface Clock {
 export interface AccountStatus {
   telegram: boolean;
   bot: string | null;
+  /** Whether signing in with Discord is on offer here. */
+  discord?: boolean;
   /** The account and how many browsers are signed in to it. */
-  account: { name: string | null; since: number; devices?: number; username?: string | null } | null;
+  account: {
+    name: string | null;
+    since: number;
+    devices?: number;
+    username?: string | null;
+    /** The key this browser signed in with. */
+    via?: string | null;
+    /** Every way into the account. */
+    keys?: { provider: string; name: string | null; since: number }[];
+  } | null;
 }
 
+/** What one account of two being joined holds. */
+export interface Holdings {
+  since: number | null;
+  keys: { provider: string; name: string | null }[];
+  drawings: number;
+  alerts: number;
+  trades: number;
+}
+
+/** How linking a key ended, or a sign-in on Discord's page. */
+export type Linked = { state: 'waiting' | 'linked' | 'gone' | 'connected' } | { state: 'elsewhere'; offer: string } | { state: 'done'; session: string };
+
 /** A sign-in waiting on the reader's yes in Telegram, done with a session for this browser, or gone. */
-export type SignIn = { state: 'waiting' } | { state: 'done'; session: string; name: string | null } | { state: 'gone' };
+export type SignIn = { state: 'waiting' } | { state: 'done'; session: string; name: string | null } | { state: 'gone' } | { state: 'linked' } | { state: 'elsewhere'; offer: string };
 
 export interface TelegramStatus {
   /** Whether the server was given a bot token at all. */
@@ -640,16 +737,20 @@ export const api = {
   updateDrawing: (id: number, patch: { points?: DrawingPoint[]; label?: string | null; style?: Style }) => json<{ drawing: Drawing }>(`/api/drawings/${id}`, { method: 'PATCH', body: patch }),
   deleteDrawing: (id: number) => json<{ id: number }>(`/api/drawings/${id}`, { method: 'DELETE' }),
   clearDrawings: (market: string, timeframe: string, chart: ChartKind) => json<{ deleted: number }>(`/api/drawings?${scope(market, timeframe, chart)}`, { method: 'DELETE' }),
-  alerts: () => json<{ alerts: Alert[]; log: AlertLog[] }>('/api/alerts'),
-  createAlert: (input: { market: string; condition: AlertCondition; price: number; message?: string | null; atPrice?: number; style?: AlertStyle }) => json<{ alert: Alert }>('/api/alerts', { method: 'POST', body: input }),
-  updateAlert: (id: number, patch: { price?: number; condition?: AlertCondition; message?: string | null; active?: boolean; atPrice?: number; style?: AlertStyle }) => json<{ alert: Alert }>(`/api/alerts/${id}`, { method: 'PATCH', body: patch }),
-  triggerAlert: (id: number, value: number, from?: number | null) => json<{ alert: Alert; log: AlertLog | null }>(`/api/alerts/${id}`, { method: 'PATCH', body: { triggered: { value, from } } }),
+  alerts: () => json<{ alerts: Alert[]; log: AlertLog[]; account?: boolean }>('/api/alerts'),
+  createAlert: (input: { market: string; condition: AlertCondition; price: number; message?: string | null; atPrice?: number; style?: AlertStyle } | { market: string; rule: string; timeframe: string; repeat: boolean; message?: string | null; markets?: string[] | null } | { market: string; script: AlertScript; timeframe: string; repeat: boolean; message?: string | null; markets?: string[] | null }) =>
+    json<{ alert: Alert }>('/api/alerts', { method: 'POST', body: input }),
+  updateAlert: (id: number, patch: { price?: number; condition?: AlertCondition; message?: string | null; active?: boolean; atPrice?: number; style?: AlertStyle; rule?: string; script?: AlertScript; timeframe?: string; repeat?: boolean; markets?: string[] }) =>
+    json<{ alert: Alert }>(`/api/alerts/${id}`, { method: 'PATCH', body: patch }),
+  /** `bar`: a rule or script alert's, the open time of the bar it fired on; `market`: a watchlist alert's, the one it fired on; `text`: what a script's alerts said. */
+  triggerAlert: (id: number, value: number, from?: number | null, bar?: number, market?: string, text?: string | null) =>
+    json<{ alert: Alert; log: AlertLog | null }>(`/api/alerts/${id}`, { method: 'PATCH', body: { triggered: { value, from, bar, market, text } } }),
   deleteAlert: (id: number) => send(`/api/alerts/${id}`, { method: 'DELETE' }),
   clearAlerts: (which: 'stopped' | 'active' | 'all') => json<{ deleted: number }>(`/api/alerts?which=${which}`, { method: 'DELETE' }),
   restartAlerts: () => json<{ restarted: number }>('/api/alerts/restart', { method: 'POST' }),
   clearAlertLog: () => send('/api/alerts/log', { method: 'DELETE' }),
   account: () => json<AccountStatus>('/api/account'),
-  signIn: (clock: Clock) => json<{ code: string; url: string; goodForMs: number }>('/api/account/signin', { method: 'POST', body: clock }),
+  signIn: (clock: Clock, link?: boolean) => json<{ code: string; url: string; goodForMs: number }>('/api/account/signin', { method: 'POST', body: { ...clock, link } }),
   signedIn: (code: string) => json<SignIn>(`/api/account/signin/${encodeURIComponent(code)}`),
   signOut: () => send('/api/account/session', { method: 'DELETE' }),
   signOutEverywhere: () => json<{ signedOut: number }>('/api/account/sessions', { method: 'DELETE' }),
@@ -672,6 +773,13 @@ export const api = {
   telegramClearing: (clearAfterHours: number | null) => json<{ chats: number }>('/api/telegram', { method: 'PATCH', body: { clearAfterHours } }),
   telegramTest: () => json<{ sent: number }>('/api/telegram/test', { method: 'POST' }),
   telegramUnlink: (chatId: number) => send(`/api/telegram/${chatId}`, { method: 'DELETE' }),
+  telegramMute: (chatId: number, muted: boolean) => json<{ changed: boolean }>(`/api/telegram/${chatId}`, { method: 'PATCH', body: { muted } }),
+  discord: () => json<DiscordStatus>('/api/discord'),
+  discordLink: (clock: Clock) => json<{ url: string; goodForMs: number }>('/api/discord/link', { method: 'POST', body: clock }),
+  discordClock: (clock: Clock) => json<{ users: number }>('/api/discord', { method: 'PATCH', body: clock }),
+  discordTest: () => json<{ sent: number }>('/api/discord/test', { method: 'POST' }),
+  discordMute: (userId: string, muted: boolean) => json<{ changed: boolean }>(`/api/discord/${userId}`, { method: 'PATCH', body: { muted } }),
+  discordUnlink: (userId: string) => send(`/api/discord/${userId}`, { method: 'DELETE' }),
   liquidations: (ticker: string) => json<LiquidationStats>(`/api/liquidations/${encodeURIComponent(ticker)}`),
   signals: () => json<SignalsState>('/api/signals'),
   signalStats: () => json<SignalStats>('/api/signals/stats'),

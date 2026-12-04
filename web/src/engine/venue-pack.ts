@@ -1,5 +1,5 @@
 /**
- * The newer exchanges — Gate, Aster, HTX, Bitfinex, Deribit, Coinbase, Bitstamp, BingX, BloFin: their
+ * The newer exchanges — Gate, Aster, HTX, Bitfinex, Deribit, Coinbase, Bitstamp, BingX, BloFin, Bitunix: their
  * sockets and their candle loaders, in a file of their own, fetched the first
  * time a market on one of them is opened. The engine's worker carries its lazy
  * imports inline (see vite.config), so anywhere else this would be in every
@@ -37,6 +37,20 @@ const BINGX_SPOT_NAMES: Record<string, string> = { '1m': '1min', '5m': '5min', '
 
 /** BloFin's names for a bar length: its bars all start where the chart's do. */
 const BLOFIN_NAMES: Record<string, string> = { '1h': '1H', '2h': '2H', '4h': '4H', '6h': '6H', '12h': '12H', '1d': '1D', '1w': '1W' };
+
+/** Bitunix's socket names for a bar length: its 2h stream sends hourly bars, so that one is folded (see intervals). */
+const BITUNIX_NAMES: Record<string, string> = { '1m': '1min', '5m': '5min', '15m': '15min', '30m': '30min', '1h': '60min', '4h': '4h', '6h': '6h', '12h': '12h', '1d': '1day', '1w': '1week', '1M': '1month' };
+const HOUR_MS = 3_600_000;
+const BITUNIX_MS: Record<string, number> = { '1m': 60_000, '5m': 300_000, '15m': 900_000, '30m': 1_800_000, '1h': HOUR_MS, '4h': 4 * HOUR_MS, '6h': 6 * HOUR_MS, '12h': 12 * HOUR_MS, '1d': 24 * HOUR_MS };
+
+/** Where the bar holding `at` starts: on UTC boundaries, a week on Monday, a month on its first. */
+export function bitunixOpen(interval: string, at: number): number {
+  const ms = BITUNIX_MS[interval];
+  if (ms) return Math.floor(at / ms) * ms;
+  if (interval === '1w') return Math.floor((at - 4 * 24 * HOUR_MS) / (7 * 24 * HOUR_MS)) * 7 * 24 * HOUR_MS + 4 * 24 * HOUR_MS;
+  const d = new Date(at);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+}
 
 /** Gate's spot week is `7d`, its perpetuals' `1w`: its perpetuals' `7d` starts on a Thursday. */
 const gateName = (venue: Venue, interval: string): string => (venue === 'gate-spot' && interval === '1w' ? '7d' : interval);
@@ -457,6 +471,28 @@ function blofin(urls: string[]): Protocol {
   };
 }
 
+/**
+ * Bitunix: a forming bar carries no start of its own, so it is placed by the
+ * frame's time. Its channels are named `market_kline_<name>`; any number pinged
+ * is answered, and a socket that says nothing for a minute is closed.
+ */
+function bitunix(urls: string[]): Protocol {
+  const names = Object.entries(BITUNIX_NAMES);
+  return {
+    urls,
+    topic: (spec) => (spec.kind === 'kline' ? `market_kline_${BITUNIX_NAMES[spec.interval] ?? spec.interval}|${spec.symbol}` : ''),
+    frames: (op, topics) => [{ op, args: topics.map((t) => ({ symbol: t.split('|')[1], ch: t.split('|')[0] })) }],
+    read(m, emit) {
+      const ch = typeof m.ch === 'string' ? m.ch : '';
+      const k = m.data as Json | undefined;
+      const interval = names.find(([, n]) => ch === `market_kline_${n}`)?.[0];
+      if (!interval || !k || k.o === undefined) return;
+      emit(`${ch}|${m.symbol}`, bar(bitunixOpen(interval, num(m.ts)), k.o, k.h, k.l, k.c, num(k.b)));
+    },
+    heartbeat: { op: 'ping', ping: 1 },
+  };
+}
+
 export const PROTOCOLS: Record<string, () => Protocol> = {
   'gate-spot': () => gate(['wss://api.gateio.ws/ws/v4/', ...relay('gate-spot')], 'spot'),
   'gate-perp': () => gate(['wss://fx-ws.gateio.ws/v4/ws/usdt', ...relay('gate-perp')], 'futures'),
@@ -473,6 +509,7 @@ export const PROTOCOLS: Record<string, () => Protocol> = {
   'bingx-spot': () => bingx(['wss://open-api-ws.bingx.com/market', ...relay('bingx-spot')], true),
   'bingx-perp': () => bingx(['wss://open-api-swap.bingx.com/swap-market', ...relay('bingx-perp')], false),
   'blofin-perp': () => blofin(['wss://openapi.blofin.com/ws/public', ...relay('blofin-perp')]),
+  'bitunix-perp': () => bitunix(['wss://fapi.bitunix.com/public/', ...relay('bitunix-perp')]),
 };
 
 const inRange = (list: Row[], range: Range): Row[] => list.filter((r) => (range.start === undefined || r[0]! >= range.start) && (range.end === undefined || r[0]! <= range.end));
@@ -599,6 +636,16 @@ export async function rows(ref: MarketRef, native: string, interval: string, ran
       const body = (await getJson(url)) as { code?: string; msg?: string; data?: string[][] };
       if (body.code !== '0') throw new Error(body.msg || 'BloFin refused the candle request');
       return (body.data ?? []).map((r): Row => [num(r[0]), num(r[1]), num(r[2]), num(r[3]), num(r[4]), num(r[6])]).reverse();
+    }
+    case 'bitunix-perp': {
+      // `limit` bars (two hundred at most) up to the end, newest first. Through the relay: Bitunix answers no page.
+      // Asked with an end, it leaves out the last bars before it, so the latest page is asked without one.
+      let url = `https://fapi.bitunix.com/api/v1/futures/market/kline?symbol=${native}&interval=${interval}&limit=${Math.min(limit, 200)}`;
+      if (range.end !== undefined) url += `&endTime=${range.end}`;
+      if (range.start !== undefined) url += `&startTime=${range.start}`;
+      const body = (await getJson(url)) as { code?: number; msg?: string; data?: Json[] };
+      if (body.code !== 0 || !Array.isArray(body.data)) throw new Error(body.msg || 'Bitunix refused the candle request');
+      return inRange(body.data.map((k): Row => [num(k.time), num(k.open), num(k.high), num(k.low), num(k.close), num(k.baseVol)]).sort((a, b) => a[0]! - b[0]!), range);
     }
     default:
       throw new Error(`no candle loader for ${ref.venue}`);

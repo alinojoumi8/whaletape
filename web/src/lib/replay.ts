@@ -5,19 +5,6 @@
  */
 import { foldMinutes, type Footprint, type Levels, type Minute, type Settings } from './footprint';
 
-/** Steps a second a replay can play at. */
-export const REPLAY_SPEEDS = [0.5, 1, 2, 3, 5, 10];
-
-/** The steps shorter than a chart's own bar, where its base bars are short enough. */
-export const REPLAY_STEPS = [
-  { label: '1m', ms: 60_000 },
-  { label: '5m', ms: 300_000 },
-  { label: '15m', ms: 900_000 },
-  { label: '1h', ms: 3_600_000 },
-  { label: '4h', ms: 14_400_000 },
-  { label: '1D', ms: 86_400_000 },
-];
-
 const MINUTE = 60_000;
 
 export interface ReplaySource {

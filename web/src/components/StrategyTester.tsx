@@ -21,6 +21,7 @@ import { BacktestLab } from './BacktestLab';
 import { BacktestSetup } from './BacktestSetup';
 import './strategy-tester.css';
 import { tl, tlf } from '../lib/i18n';
+import { Tabs } from './controls';
 
 export interface TesterProps {
   sid: string;
@@ -168,15 +169,7 @@ export function StrategyTester(props: TesterProps) {
       <Show when={liveOpen()}>
         <StrategyLive market={props.market} timeframe={props.timeframe} onOn={() => !props.state.alerts && props.onChange({ alerts: true })} />
       </Show>
-      <nav class="bt-tabs" role="tablist">
-        <For each={TABS}>
-          {(t) => (
-            <button role="tab" aria-selected={props.state.tab === t.id} classList={{ on: props.state.tab === t.id }} onClick={() => props.onChange({ tab: t.id })}>
-              {tl(t.label)}
-            </button>
-          )}
-        </For>
-      </nav>
+      <Tabs class="bt-tabs" items={TABS.map((t) => ({ id: t.id, label: tl(t.label) }))} value={props.state.tab} onChange={(tab) => props.onChange({ tab })} />
       <div class="bt-body">
         <Switch>
           <Match when={props.state.tab === 'strategy'}>

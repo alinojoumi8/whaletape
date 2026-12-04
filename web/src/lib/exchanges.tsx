@@ -8,7 +8,7 @@ import { Dynamic, For } from 'solid-js/web';
 import type { ExchangeMark } from './exchange-marks';
 import { parseMarket, ratioLegs, venueLabel, type Venue } from './markets';
 
-export type ExchangeId = 'binance' | 'bybit' | 'okx' | 'bitget' | 'hyperliquid' | 'kraken' | 'lighter' | 'index' | 'gate' | 'htx' | 'bitfinex' | 'aster' | 'deribit' | 'coinbase' | 'bitstamp' | 'bingx' | 'blofin';
+export type ExchangeId = 'binance' | 'bybit' | 'okx' | 'bitget' | 'hyperliquid' | 'kraken' | 'lighter' | 'index' | 'gate' | 'htx' | 'bitfinex' | 'aster' | 'deribit' | 'coinbase' | 'bitstamp' | 'bingx' | 'blofin' | 'bitunix';
 
 interface LogoProps {
   size?: number;
@@ -73,6 +73,7 @@ export const EXCHANGES: Record<ExchangeId, ExchangeDef> = {
   bitstamp: { id: 'bitstamp', name: 'Bitstamp', live: true, Logo: logo('bitstamp') },
   bingx: { id: 'bingx', name: 'BingX', live: true, Logo: logo('bingx') },
   blofin: { id: 'blofin', name: 'BloFin', live: true, Logo: logo('blofin') },
+  bitunix: { id: 'bitunix', name: 'Bitunix', live: true, Logo: logo('bitunix') },
 };
 
 export const ALL_EXCHANGES: readonly ExchangeDef[] = Object.values(EXCHANGES);

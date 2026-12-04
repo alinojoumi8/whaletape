@@ -37,7 +37,7 @@ const num = (v: unknown): number => (typeof v === 'number' ? v : Number(v));
 /** Whether funding is read for the market: a perpetual on one of the exchanges above. */
 export function fundingKnown(market: string): boolean {
   const venue = parseMarket(market)?.venue;
-  return venue === 'binance-perp' || venue === 'bybit-perp' || venue === 'okx-perp' || venue === 'hyperliquid-perp' || venue === 'bitget-perp' || venue === 'bingx-perp' || venue === 'blofin-perp';
+  return venue === 'binance-perp' || venue === 'bybit-perp' || venue === 'okx-perp' || venue === 'hyperliquid-perp' || venue === 'bitget-perp' || venue === 'bingx-perp' || venue === 'blofin-perp' || venue === 'bitunix-perp';
 }
 
 async function postInfo(body: unknown): Promise<unknown> {
@@ -129,6 +129,20 @@ export async function fundingRates(market: string, from: number, to: number): Pr
         if (list.length === 0) break;
         for (const f of list) add(f.fundingTime, f.fundingRate);
         if (Math.min(...list.map((f) => num(f.fundingTime))) <= from || list.length < 100) break;
+      }
+      break;
+    }
+    case 'bitunix-perp': {
+      // Newest first, a hundred a page, back from the end; through the server, as BingX's.
+      const symbol = await nativeOf(market);
+      let end = to;
+      for (let page = 0; page < MOST_PAGES; page++) {
+        const body = (await getJson(`https://fapi.bitunix.com/api/v1/futures/market/get_funding_rate_history?symbol=${symbol}&endTime=${end}&limit=100`, false)) as { data?: { fundingRate: string; fundingTime: string }[] };
+        const list = Array.isArray(body.data) ? body.data : [];
+        for (const f of list) add(f.fundingTime, f.fundingRate);
+        const oldest = Math.min(...list.map((f) => num(f.fundingTime)));
+        if (list.length < 100 || oldest <= from) break;
+        end = oldest - 1;
       }
       break;
     }

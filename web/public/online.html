@@ -42,7 +42,7 @@
   svg.ice { display: inline-block; width: 1.2em; height: 1.2em; vertical-align: -0.29em; margin-right: 0.4em; fill: none; stroke: #8fd3ff; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
   .bar { display: flex; gap: 6px; align-items: center; margin: 14px 0 8px; }
   .bar #fx-find { flex: 1 1 160px; min-width: 0; padding: 5px 10px; }
-  .an-form { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+  .an-form { display: flex; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 8px; }
   .an-form input, .an-form textarea, .an-form select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); padding: 6px 10px; min-width: 0; }
   .an-form textarea { resize: vertical; }
   /* The page's inputs grow along a row; down this column they keep their own height. */
@@ -71,6 +71,26 @@
   .list .acts .danger { color: var(--bear); }
   .list pre { margin: 8px 0 0; padding: 8px 10px; max-height: 360px; overflow: auto; background: var(--bg); border: 1px solid var(--border); font: 11.5px/1.55 var(--font); white-space: pre; }
   .list .empty { color: var(--dim); padding: 8px 0; }
+  .tabs { display: flex; gap: 0; margin: 0 0 12px; border-bottom: 1px solid var(--border); }
+  .tabs button { border: 0; border-bottom: 2px solid transparent; background: none; padding: 8px 14px; color: var(--muted); letter-spacing: .12em; text-transform: uppercase; font-size: 11px; }
+  .tabs button:hover { color: var(--text); }
+  .tabs button.on { color: var(--bull); border-bottom-color: var(--bull); }
+  .subtabs { display: flex; gap: 6px; margin: 0 0 10px; }
+  .subtabs button.on { border-color: var(--bull); color: var(--bull); }
+  .graph { margin-top: 14px; }
+  .graph svg { display: block; width: 100%; height: 150px; overflow: visible; }
+  .graph .grid { stroke: var(--border); stroke-width: 1; }
+  .graph .line { fill: none; stroke: var(--bull); stroke-width: 1.6; stroke-linejoin: round; }
+  .graph .area { fill: var(--bull); opacity: .08; }
+  .graph text { fill: var(--dim); font: 10px var(--font); }
+  .graph .dot { fill: var(--bull); }
+  .graph .tip { color: var(--muted); font-size: 11px; min-height: 1.5em; margin-top: 4px; }
+  table.days { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  table.days th { color: var(--dim); font-weight: 400; font-size: 10.5px; text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+  table.days td { text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+  table.days th:first-child, table.days td:first-child { text-align: left; padding-left: 0; }
+  table.days .zero { color: var(--dim); }
+  .list .mistake { color: var(--bear); font-size: 11px; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -94,6 +114,12 @@
   </div>
 
   <section id="view" hidden>
+    <nav class="tabs" role="tablist">
+      <button type="button" role="tab" data-tab="dashboard" class="on">Dashboard</button>
+      <button type="button" role="tab" data-tab="scripts">Frost Script</button>
+      <button type="button" role="tab" data-tab="messenger">Messenger</button>
+    </nav>
+    <div class="tab" id="tab-dashboard">
     <div class="card">
       <h2>On screen now</h2>
       <div class="big"><span class="n" id="online">–</span><span class="of" id="online-of"></span></div>
@@ -101,6 +127,10 @@
         <div><span>last 15 minutes</span><b id="recent">–</b></div>
         <div><span>today, UTC</span><b id="today">–</b></div>
         <div><span>peak today</span><b id="peak">–</b></div>
+      </div>
+      <div class="graph">
+        <svg id="graph" viewBox="0 0 700 150" preserveAspectRatio="none" aria-label="On screen over the last 24 hours"></svg>
+        <div class="tip" id="graph-tip">The most on screen at once in each five minutes, the last 24 hours.</div>
       </div>
     </div>
     <div class="two">
@@ -116,6 +146,28 @@
         </div>
       </div>
       <div class="card">
+        <h2>Discord <span id="dc-bot"></span></h2>
+        <div class="rows">
+          <div><span>accounts · browsers</span><b id="dc-accounts">–</b></div>
+          <div><span>sign-in keys</span><b id="dc-signins">–</b></div>
+          <div><span>turned on</span><b id="dc-on">–</b></div>
+          <div><span>new today</span><b id="dc-new">–</b></div>
+          <div><span>sent · today</span><b id="dc-sent">–</b></div>
+          <div><span>refused today</span><b id="dc-failed">–</b></div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Web push <span id="wp-state"></span></h2>
+        <div class="rows">
+          <div><span>devices · browsers</span><b id="wp-devices">–</b></div>
+          <div><span>iPhone · Android · desktop</span><b id="wp-kinds">–</b></div>
+          <div><span>turned on</span><b id="wp-on">–</b></div>
+          <div><span>new today</span><b id="wp-new">–</b></div>
+          <div><span>sent · today</span><b id="wp-sent">–</b></div>
+          <div><span>refused · expired today</span><b id="wp-failed">–</b></div>
+        </div>
+      </div>
+      <div class="card">
         <h2>Server <span id="state"></span></h2>
         <div class="rows">
           <div><span>version · up</span><b id="up">–</b></div>
@@ -126,6 +178,14 @@
           <div><span>host load</span><b id="load">–</b></div>
         </div>
       </div>
+    </div>
+    <div class="card">
+      <h2>Alert messages a day, UTC</h2>
+      <table class="days">
+        <thead><tr><th>day</th><th>Telegram sent</th><th>Discord sent · refused</th><th>Web push sent · refused · expired</th></tr></thead>
+        <tbody id="nd-rows"><tr><td colspan="4" class="zero">–</td></tr></tbody>
+      </table>
+      <p class="note">The last week, the newest day first. Telegram counts what was sent alone.</p>
     </div>
     <div class="card">
       <h2>Announcement <span id="an-state"></span></h2>
@@ -146,6 +206,8 @@
       </form>
       <p class="note" id="an-note">A bar shows atop WhaleTape until a reader closes it. A banner shows in the centre: once to a signed-in reader, and on every visit to one signed out, until it ends or is taken down. A new one shows again to all.</p>
     </div>
+    </div>
+    <div class="tab" id="tab-scripts" hidden>
     <div class="card scripts">
       <h2><svg class="ice" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2L12 22M3.3 7L20.7 17M3.3 17L20.7 7M12 6.4L10 4.2M12 6.4L14 4.2M7.2 9.2L4.2 9.8M7.2 9.2L6.2 6.3M7.2 14.8L6.2 17.7M7.2 14.8L4.2 14.2M12 17.6L14 19.8M12 17.6L10 19.8M16.8 14.8L19.8 14.2M16.8 14.8L17.8 17.7M16.8 9.2L17.8 6.3M16.8 9.2L19.8 9.8"/></svg>Frost Script</h2>
       <div class="rows">
@@ -155,18 +217,24 @@
         <div><span>public</span><b id="fx-public">–</b></div>
         <div><span>removed</span><b id="fx-removed">–</b></div>
       </div>
-      <details id="fx-fold" class="fold">
-        <summary><span id="fx-summary">The scripts</span></summary>
-        <div class="bar">
-          <button type="button" data-show="all" class="on">All</button>
-          <button type="button" data-show="live">Live</button>
-          <button type="button" data-show="removed">Removed</button>
-          <input id="fx-find" type="search" placeholder="Find by name or author" spellcheck="false" autocomplete="off" aria-label="Find a script">
-          <button type="button" id="fx-refresh">Refresh</button>
-        </div>
-        <div id="fx-list" class="list"></div>
-      </details>
     </div>
+    <div class="card scripts">
+      <div class="subtabs" role="tablist">
+        <button type="button" data-kind="private" class="on">Private</button>
+        <button type="button" data-kind="public">Public</button>
+      </div>
+      <h2 id="fx-summary">The scripts</h2>
+      <div class="bar">
+        <button type="button" data-show="all" class="on">All</button>
+        <button type="button" data-show="removed">Removed</button>
+        <input id="fx-find" type="search" placeholder="Find by name or author" spellcheck="false" autocomplete="off" aria-label="Find a script">
+        <button type="button" id="fx-refresh">Refresh</button>
+      </div>
+      <div id="fx-list" class="list"></div>
+      <p class="note">Remove hides a script and runs it for no one: it is kept, its author sees why, and Restore brings it back. Delete is for good.</p>
+    </div>
+    </div>
+    <div class="tab" id="tab-messenger" hidden>
     <div class="card messenger">
       <h2>WhaleTape messenger</h2>
       <details id="ms-fold" class="fold">
@@ -178,6 +246,7 @@
         <div id="ms-list" class="list"></div>
       </details>
       <p class="note">The newest 200, the newest first. Taken down, a message leaves every page within seconds; a muted sender is refused by browser and by address.</p>
+    </div>
     </div>
   </section>
 </main>

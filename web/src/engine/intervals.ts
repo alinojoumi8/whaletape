@@ -22,7 +22,7 @@ INTERVALS['blofin-perp'] = { '1m': '1m', '5m': '5m', '15m': '15m', '30m': '30m',
 
 /** What the newer exchanges lack, or start somewhere other than on the chart's boundaries (their names are in venue-pack). */
 const LONG = ['6h', '12h', '1d', '1w', '1M'];
-const LACKS: Record<string, string[]> = { gate: ['1M'], htx: ['2h', ...LONG], bitfinex: ['2h'], deribit: ['4h', ...LONG], coinbase: ['30m', '2h', '4h', '12h', '1w', '1M'], bitstamp: ['1w', '1M'], 'bingx-spot': ['6h', '12h', '1d', '1w', '1M'] };
+const LACKS: Record<string, string[]> = { gate: ['1M'], htx: ['2h', ...LONG], bitfinex: ['2h'], deribit: ['4h', ...LONG], coinbase: ['30m', '2h', '4h', '12h', '1w', '1M'], bitstamp: ['1w', '1M'], 'bingx-spot': ['6h', '12h', '1d', '1w', '1M'], bitunix: ['2h'] };
 
 /** Shorter lengths a missing one is folded from, best first; each divides it on UTC boundaries. */
 const DAY = ['4h', '2h', '1h'];

@@ -26,19 +26,21 @@ use tradoor_store::now_ms;
 use tradoor_venues::MarketRef;
 
 use crate::account;
-use crate::api::{owner, short_owner, ApiError, ApiResult, AppState};
+use crate::api::{owner, ApiError, ApiResult, AppState};
 use crate::dns::Doh;
 
 /// How long a link code is good for: long enough to walk to the phone.
 const CODE_GOOD_FOR: i64 = 15 * 60_000;
 const CODE_LEN: usize = 16;
-/// Telegram allows about one message a second to a chat; this stays under it.
-const SEND_GAP: Duration = Duration::from_millis(250);
+/// Telegram allows a bot about thirty messages a second, and one a second to a
+/// chat; these stay under both.
+const SEND_GAP: Duration = Duration::from_millis(40);
+const CHAT_GAP: Duration = Duration::from_millis(1100);
 /// Seconds Telegram holds a poll open with nothing to say.
 const POLL_SECS: u64 = 25;
 /// Messages waiting to go out. Past this the oldest are dropped rather than
 /// holding up an alert: a notification late by minutes is worse than missing.
-const QUEUE: usize = 256;
+const QUEUE: usize = 8192;
 /// Telegram lets a bot take back its own message for 48 hours, so a window must
 /// leave room to sweep before that runs out.
 pub const MAX_CLEAR_HOURS: i32 = 47;
@@ -55,6 +57,8 @@ pub struct Chat {
     pub zone: Option<String>,
     /// Hours a message stays before the bot takes it back; none to keep them.
     pub clear_after_hours: Option<i32>,
+    /// Turned off in Settings: still linked, told nothing.
+    pub muted: bool,
 }
 
 
@@ -91,6 +95,11 @@ impl Telegram {
         let url = format!("https://api.telegram.org/bot{}/{method}", self.token);
         let res = self.http.post(url).header("content-type", "application/json").body(body.to_string()).send().await.map_err(|e| anyhow::anyhow!("{method}: {}", strip_token(&e.to_string(), &self.token)))?;
         let body: Value = serde_json::from_slice(&res.bytes().await?)?;
+        // Too many: Telegram says how long to wait, and every message waits that long.
+        if let Some(wait) = body["parameters"]["retry_after"].as_u64() {
+            tracing::warn!(method, wait, "telegram asks to slow down");
+            sleep(Duration::from_secs(wait.min(60))).await;
+        }
         if body["ok"] != true {
             anyhow::bail!("{method}: {}", body["description"].as_str().unwrap_or("Telegram refused it"));
         }
@@ -119,8 +128,13 @@ impl Telegram {
 
     pub async fn chats(&self, owner: &str) -> ApiResult<Vec<Chat>> {
         let client = self.pool.get().await?;
-        let rows = client.query("SELECT chat_id, name, linked_at, utc_offset, zone, clear_after_hours FROM telegram_chat WHERE owner = $1 ORDER BY linked_at", &[&owner]).await?;
-        Ok(rows.iter().map(|r| Chat { chat_id: r.get(0), name: r.get(1), linked_at: r.get(2), utc_offset: r.get(3), zone: r.get(4), clear_after_hours: r.get(5) }).collect())
+        let rows = client.query("SELECT chat_id, name, linked_at, utc_offset, zone, clear_after_hours, muted FROM telegram_chat WHERE owner = $1 ORDER BY linked_at", &[&owner]).await?;
+        Ok(rows.iter().map(|r| Chat { chat_id: r.get(0), name: r.get(1), linked_at: r.get(2), utc_offset: r.get(3), zone: r.get(4), clear_after_hours: r.get(5), muted: r.get(6) }).collect())
+    }
+
+    pub async fn set_muted(&self, owner: &str, chat_id: i64, muted: bool) -> ApiResult<bool> {
+        let client = self.pool.get().await?;
+        Ok(client.execute("UPDATE telegram_chat SET muted = $3 WHERE owner = $1 AND chat_id = $2", &[&owner, &chat_id, &muted]).await? > 0)
     }
 
     pub async fn unlink(&self, owner: &str, chat_id: i64) -> ApiResult<bool> {
@@ -128,28 +142,25 @@ impl Telegram {
         Ok(client.execute("DELETE FROM telegram_chat WHERE owner = $1 AND chat_id = $2", &[&owner, &chat_id]).await? > 0)
     }
 
-    /// Queue a message to every chat this browser has linked, written in that
-    /// chat's own hours. Dropped when the queue is full: an alert is not worth
-    /// stalling the watcher for.
-    pub async fn send_to_owner(&self, owner: &str, text: impl Fn(i32) -> String) {
+    /// Queue a message to every chat this browser has linked and not turned
+    /// off, written in that chat's own hours; whether any was. Dropped when the
+    /// queue is full: an alert is not worth stalling the watcher for.
+    pub async fn send_to_owner(&self, owner: &str, text: impl Fn(i32) -> String) -> bool {
         let chats = match self.chats(owner).await {
             Ok(chats) => chats,
             Err(e) => {
                 tracing::warn!(error = %e.1, "reading the chats to notify");
-                return;
+                return false;
             }
         };
-        if chats.is_empty() {
-            // Silence here is what makes a missing link hard to see: an alert
-            // fires, nothing arrives, and no line says why.
-            tracing::info!(owner = short_owner(owner), "nothing told: this browser has no telegram chat linked");
-            return;
-        }
-        for chat in chats {
+        let mut told = false;
+        for chat in chats.into_iter().filter(|c| !c.muted) {
+            told = true;
             if self.out.try_send((chat.chat_id, text(chat.utc_offset), chat.clear_after_hours)).is_err() {
                 tracing::warn!(chat = chat.chat_id, "telegram queue full, message dropped");
             }
         }
+        told
     }
 }
 
@@ -177,7 +188,11 @@ pub fn fresh_code() -> String {
 /// One message at a time, spaced out: Telegram counts messages per chat and
 /// answers a burst with `429`.
 async fn send_queued(telegram: Arc<Telegram>, mut rx: mpsc::Receiver<(i64, String, Option<i32>)>) {
+    let mut last: std::collections::HashMap<i64, std::time::Instant> = std::collections::HashMap::new();
     while let Some((chat_id, text, clear_after)) = rx.recv().await {
+        if let Some(wait) = last.get(&chat_id).map(|t| CHAT_GAP.saturating_sub(t.elapsed())).filter(|w| !w.is_zero()) {
+            sleep(wait).await;
+        }
         let body = json!({ "chat_id": chat_id, "text": text, "disable_web_page_preview": true });
         match telegram.call("sendMessage", body).await {
             // Only a message the bot can still name can be taken back later.
@@ -193,6 +208,10 @@ async fn send_queued(telegram: Arc<Telegram>, mut rx: mpsc::Receiver<(i64, Strin
                 }
             }
             Err(e) => tracing::warn!(chat = chat_id, error = %e, "sending a telegram message"),
+        }
+        last.insert(chat_id, std::time::Instant::now());
+        if last.len() > 10_000 {
+            last.retain(|_, t| t.elapsed() < CHAT_GAP);
         }
         sleep(SEND_GAP).await;
     }
@@ -464,19 +483,24 @@ async fn ask_to_sign_in(telegram: &Telegram, update: &Incoming, code: &str) -> O
     let Some(user) = update.user.filter(|_| update.private) else {
         return Some("Sign in from a private chat with the bot, not a group.".to_string());
     };
-    match account::opened(&telegram.pool, code, user).await {
-        Ok(true) => {}
-        Ok(false) => return Some("That sign-in link has expired or was already used. Press Sign in with Telegram in tradoor again.".to_string()),
+    let mode = match account::opened(&telegram.pool, code, user).await {
+        Ok(Some(mode)) => mode,
+        Ok(None) => return Some("That sign-in link has expired or was already used. Press Sign in with Telegram in tradoor again.".to_string()),
         Err(e) => {
             tracing::warn!(error = %e, "opening a sign-in");
             return Some("Something went wrong here; try the link again in a moment.".to_string());
         }
-    }
+    };
+    let (text, yes) = if mode == "link" {
+        ("A browser signed in to a Tradoor Terminal account asked to add this Telegram as another way to sign in to it.\n\nWas this you, just now?", "Yes, link it")
+    } else {
+        ("A browser asked to sign in to tradoor as you. It will get your drawings, layout, watchlists and alerts.\n\nWas this you, just now?", "Yes, sign in")
+    };
     let body = json!({
         "chat_id": update.chat_id,
-        "text": "A browser asked to sign in to tradoor as you. It will get your drawings, layout, watchlists and alerts.\n\nWas this you, just now?",
+        "text": text,
         "reply_markup": { "inline_keyboard": [[
-            { "text": "Yes, sign in", "callback_data": format!("in:{code}:y") },
+            { "text": yes, "callback_data": format!("in:{code}:y") },
             { "text": "No", "callback_data": format!("in:{code}:n") },
         ]] },
     });
@@ -495,10 +519,15 @@ async fn pressed(telegram: &Telegram, press: &Pressed) {
     };
     let (toast, text) = if yes {
         match account::confirm(&telegram.pool, code, press.user, press.chat_id, press.name.as_deref()).await {
-            Ok(Some(owner)) => {
-                telegram.sessions.add_account(&owner);
+            // The id becomes an account's when the browser collects its session
+            // (`Sessions::open`), not before: until then it is still that browser's
+            // own, and a request it sends in between must not be refused.
+            Ok(Some(account::Confirmed::SignedIn(owner))) => {
+                tracing::debug!(owner = crate::api::short_owner(&owner), "sign-in confirmed, waiting for the browser");
                 ("Signed in", "Signed in. Your drawings, layout and alerts are opening in that browser now, and your alerts come to this chat. Send /signout here to sign every browser out.")
             }
+            Ok(Some(account::Confirmed::Linked)) => ("Linked", "Linked. This Telegram now also opens that Tradoor Terminal account, and its alerts come to this chat."),
+            Ok(Some(account::Confirmed::Elsewhere)) => ("Already an account", "This Telegram already opens another Tradoor Terminal account. Go back to Settings → Account in that browser to choose which of the two to keep."),
             Ok(None) => ("Expired", "That sign-in has expired. Press Sign in with Telegram in tradoor again."),
             Err(e) => {
                 tracing::warn!(error = %e, "confirming a sign-in");
@@ -578,6 +607,69 @@ pub fn alert_text(market: &str, condition: &str, level: f64, value: f64, start: 
     text
 }
 
+/// A rule alert as the chat reads it: the market and timeframe, what the rule
+/// is, and the close of the bar it fired on.
+pub fn rule_text(market: &str, title: &str, timeframe: &str, close: f64, message: Option<&str>, at: i64, offset: i32) -> String {
+    let digits = Some(price_precision([close]));
+    let mut text = format!("{} {timeframe} · {title}\nclose {} — {}", tv_name(market), format_price(close, digits), stamp(at, offset));
+    if let Some(note) = message.map(str::trim).filter(|m| !m.is_empty()) {
+        text.push('\n');
+        text.push_str(note);
+    }
+    text.truncate(MAX_TEXT);
+    text
+}
+
+/// A script's text and the alert's own message, a line each, where there are any.
+pub fn joined(text: Option<&str>, message: Option<&str>) -> Option<String> {
+    let parts: Vec<String> = [text, message].into_iter().flatten().map(str::trim).filter(|t| !t.is_empty()).map(unlinked).collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+/// A reader's own words with every address taken out: a message goes out under
+/// the bot's name, and a chat linked by a trick must not become a way to send
+/// someone a link they would trust.
+pub fn unlinked(text: &str) -> String {
+    text.lines()
+        .map(|line| line.split(' ').map(|w| if crate::messenger::has_link(w) { "[link removed]" } else { w }).collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A rule alert the server fired at a close, for the chat's one message about that close.
+pub struct RuleFired {
+    pub market: String,
+    pub title: String,
+    pub timeframe: String,
+    pub close: f64,
+    pub message: Option<String>,
+}
+
+/// What one reader's rule alerts that fired at one close say, as one message: a
+/// move across the market is a message to the reader, not one an alert.
+pub fn rule_batch_text(fired: &[RuleFired], at: i64, offset: i32) -> String {
+    if let [one] = fired {
+        return rule_text(&one.market, &one.title, &one.timeframe, one.close, one.message.as_deref(), at, offset);
+    }
+    let mut text = format!("{} alerts — {}", fired.len(), stamp(at, offset));
+    for f in fired {
+        let digits = Some(price_precision([f.close]));
+        text += &format!("\n\n{} {} · {}\nclose {}", tv_name(&f.market), f.timeframe, f.title, format_price(f.close, digits));
+        if let Some(note) = f.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            text.push('\n');
+            text.push_str(note);
+        }
+    }
+    if text.len() > MAX_TEXT {
+        let mut cut = MAX_TEXT;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+    }
+    text
+}
+
 /// A market as TradingView names it: `BTCUSDT.P` for a perpetual.
 fn tv_name(market: &str) -> String {
     match MarketRef::parse(market) {
@@ -598,13 +690,22 @@ fn condition_label(condition: &str) -> &str {
     }
 }
 
-/// Tell the reader an alert fired, if they linked a chat for it.
-pub async fn notify_fired(telegram: Option<&Arc<Telegram>>, owner: &str, alert: &tokio_postgres::Row, value: f64, at: i64, approach: Option<f64>) {
-    let Some(telegram) = telegram else { return };
-    let (market, condition): (String, String) = (alert.get(1), alert.get(2));
-    let (level, note, start): (f64, Option<String>, Option<f64>) = (alert.get(3), alert.get(4), alert.get(9));
+/// Tell the reader an alert fired, wherever they asked to be told: `market` is
+/// the one it fired on, a watchlist alert's own; `text` what a script's alert(…) said.
+#[allow(clippy::too_many_arguments)]
+pub async fn notify_fired(notify: Option<&Arc<crate::notify::Notifier>>, owner: &str, alert: &tokio_postgres::Row, market: &str, value: f64, at: i64, approach: Option<f64>, text: Option<&str>) {
+    let Some(notify) = notify else { return };
+    let (market, condition): (String, String) = (market.to_string(), alert.get(2));
+    if crate::alerts::on_close(&condition) {
+        let title = crate::alerts::title_of(alert).unwrap_or_else(|| "Indicator alert".into());
+        let timeframe = alert.get::<_, Option<String>>(12).unwrap_or_default();
+        let note = joined(text, alert.get::<_, Option<String>>(4).as_deref());
+        notify.send_to_owner(owner, |offset| rule_text(&market, &title, &timeframe, value, note.as_deref(), at, offset)).await;
+        return;
+    }
+    let (level, note, start): (f64, Option<String>, Option<f64>) = (alert.get(3), alert.get::<_, Option<String>>(4).map(|n| unlinked(&n)), alert.get(9));
     let from = start.or(approach);
-    telegram.send_to_owner(owner, |offset| alert_text(&market, &condition, level, value, from, note.as_deref(), at, offset)).await;
+    notify.send_to_owner(owner, |offset| alert_text(&market, &condition, level, value, from, note.as_deref(), at, offset)).await;
 }
 
 // ---------------------------------------------------------------- the API
@@ -620,7 +721,7 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
         "enabled": true,
         "bot": telegram.bot(),
         "maxClearHours": MAX_CLEAR_HOURS,
-        "chats": chats.iter().map(|c| json!({ "chatId": c.chat_id, "name": c.name, "linkedAt": c.linked_at, "offsetMinutes": c.utc_offset, "zone": c.zone, "clearAfterHours": c.clear_after_hours })).collect::<Vec<_>>(),
+        "chats": chats.iter().map(|c| json!({ "chatId": c.chat_id, "name": c.name, "linkedAt": c.linked_at, "offsetMinutes": c.utc_offset, "zone": c.zone, "clearAfterHours": c.clear_after_hours, "muted": c.muted })).collect::<Vec<_>>(),
     })))
 }
 
@@ -678,6 +779,14 @@ pub async fn test(State(state): State<AppState>, headers: HeaderMap) -> ApiResul
     Ok(Json(json!({ "sent": chats.len() })))
 }
 
+/// `PATCH /api/telegram/{chat_id}`: `{muted}` turns one chat off or back on.
+pub async fn set_muted(State(state): State<AppState>, headers: HeaderMap, Path(chat_id): Path<i64>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+    let owner = owner(&headers)?;
+    let muted = body["muted"].as_bool().ok_or_else(|| ApiError::bad_request("muted must be true or false"))?;
+    let changed = enabled(&state)?.set_muted(&owner, chat_id, muted).await?;
+    Ok(Json(json!({ "changed": changed })))
+}
+
 /// `DELETE /api/telegram/{chat_id}`: stop sending to one chat.
 pub async fn unlink(State(state): State<AppState>, headers: HeaderMap, Path(chat_id): Path<i64>) -> ApiResult<Json<Value>> {
     let owner = owner(&headers)?;
@@ -698,6 +807,30 @@ mod tests {
         assert_eq!(noted, "🟢 SOLUSDT Greater Than 114.80\nfired at 115.20 — 2026-09-24 22:05 UTC\ntake the swing");
         let fell = alert_text("binance-perp:BTCUSDT", "crossing", 80_000.0, 79_990.0, Some(83_000.0), None, at, 0);
         assert!(fell.starts_with("🔴 BTCUSDT.P Crossing"), "set below the price and reached: a fall");
+    }
+
+    #[test]
+    fn a_rule_alert_names_its_rule_and_the_close_it_fired_on() {
+        let at = tradoor_core::time::parse_iso("2026-09-24T22:05:00Z").unwrap();
+        let text = rule_text("binance-perp:BTCUSDT", "RSI 14 Crossing Down 30", "4h", 83_734.9, Some(" watch the bounce "), at, 0);
+        assert_eq!(text, "BTCUSDT.P 4h · RSI 14 Crossing Down 30\nclose 83,734.90 — 2026-09-24 22:05 UTC\nwatch the bounce");
+    }
+
+    #[test]
+    fn a_readers_own_words_go_out_with_no_address_in_them() {
+        assert_eq!(unlinked("buy now https://evil.example/x\nor t.me/scam ok"), "buy now [link removed]\nor [link removed] ok");
+        assert_eq!(unlinked("RSI 28.5 at 51,000.10 $BTC"), "RSI 28.5 at 51,000.10 $BTC");
+        assert_eq!(joined(Some("see www.evil.com"), Some("note")).as_deref(), Some("see [link removed]\nnote"));
+    }
+
+    #[test]
+    fn rule_alerts_fired_at_one_close_go_as_one_message() {
+        let at = tradoor_core::time::parse_iso("2026-09-24T22:00:00Z").unwrap();
+        let fired = |market: &str, title: &str| RuleFired { market: market.into(), title: title.into(), timeframe: "1h".into(), close: 100.5, message: None };
+        let one = rule_batch_text(&[fired("binance-perp:BTCUSDT", "RSI 14 Crossing Down 30")], at, 0);
+        assert_eq!(one, "BTCUSDT.P 1h · RSI 14 Crossing Down 30\nclose 100.50 — 2026-09-24 22:00 UTC");
+        let two = rule_batch_text(&[fired("binance-perp:BTCUSDT", "RSI 14 Crossing Down 30"), fired("bybit-spot:ETHUSDT", "Volume Greater Than 2× average of 20")], at, 0);
+        assert_eq!(two, "2 alerts — 2026-09-24 22:00 UTC\n\nBTCUSDT.P 1h · RSI 14 Crossing Down 30\nclose 100.50\n\nETHUSDT 1h · Volume Greater Than 2× average of 20\nclose 100.50");
     }
 
     #[test]

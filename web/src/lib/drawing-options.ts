@@ -32,6 +32,7 @@ export const KIND_NAMES: Record<string, string> = {
   barspattern: 'Bars pattern',
   avwap: 'Anchored VWAP',
   vprofile: 'Fixed range volume profile',
+  avprofile: 'Anchored volume profile',
   signpost: 'Signpost',
   comment: 'Comment',
   text: 'Text',
@@ -88,10 +89,17 @@ const FIB_LEVELS: Level[] = [
   { value: 4.236, on: false, color: '#e91e63', dash: 'solid' },
 ];
 
+/** An anchored VWAP's bands: a multiple each, the first on. */
+const VWAP_BANDS: Level[] = [
+  { value: 1, on: true, color: '#4caf50', dash: 'solid' },
+  { value: 2, on: false, color: '#808000', dash: 'solid' },
+  { value: 3, on: false, color: '#00897b', dash: 'solid' },
+];
+
 export const serializeLevels = (levels: Level[]): string => levels.map((l) => `${l.value},${l.on ? 1 : 0},${l.color},${l.dash}`).join('|');
 
 export function parseLevels(raw: unknown, kind: string): Level[] {
-  if (typeof raw !== 'string' || raw === '') return (kind === 'channel' ? CHANNEL_LEVELS : FIB_LEVELS).map((l) => ({ ...l }));
+  if (typeof raw !== 'string' || raw === '') return (kind === 'channel' ? CHANNEL_LEVELS : kind === 'avwap' ? VWAP_BANDS : FIB_LEVELS).map((l) => ({ ...l }));
   return raw.split('|').flatMap((item) => {
     const [v, on, color, dash] = item.split(',');
     const value = Number(v);
@@ -99,6 +107,23 @@ export function parseLevels(raw: unknown, kind: string): Level[] {
     return [{ value, on: on !== '0', color: color ?? '', dash: dash === 'dashed' || dash === 'dotted' ? dash : 'solid' }];
   });
 }
+
+/** One of a volume profile's lines, as the engine reads it: `on,color,width,dash`. */
+export interface ProfileLine {
+  on: boolean;
+  color: string;
+  width: number;
+  dash: Dash;
+}
+
+export function parseProfileLine(raw: unknown, fallback: ProfileLine): ProfileLine {
+  if (typeof raw !== 'string' || raw === '') return { ...fallback };
+  const [on, color, width, dash] = raw.split(',');
+  const w = Number(width);
+  return { on: on !== '0', color: color || fallback.color, width: Number.isFinite(w) && w > 0 ? w : fallback.width, dash: dash === 'dashed' || dash === 'dotted' ? dash : 'solid' };
+}
+
+export const serializeProfileLine = (l: ProfileLine): string => `${l.on ? 1 : 0},${l.color},${l.width},${l.dash}`;
 
 export function saveDefaultStyle(kind: string, style: Style): void {
   const all = templates();

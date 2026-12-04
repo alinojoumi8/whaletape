@@ -1,21 +1,25 @@
 import { setSettingsSection, settingsSection, setSmoothZoom, smoothZoom } from '../app/ui';
 import { createSignal, For, type JSX, lazy, onCleanup, Show } from 'solid-js';
-import { api, errorText, type TelegramStatus } from '../lib/api';
+import { api, type DiscordStatus, errorText, json, type PushStatus, type TelegramStatus } from '../lib/api';
 import { OWNER_PATTERN, ownerId, session, switchOwner } from '../lib/owner';
 import { ALL_EXCHANGES, ExchangeLogo } from '../lib/exchanges';
 import { Icon, type IconName } from '../lib/icons';
 import { deviceZone, LOCAL_ZONE, offsetLabel, offsetMinutes, TIME_ZONE_KEY, timeZone } from '../lib/timezone';
-import { CANDLE_PARTS, CHART_THEME, FONT_BOLD, FONT_PX, TEXT_SCALE, UI_THEME } from '../lib/theme';
+import { CANDLE_PARTS, CHART_THEME, FONT_BOLD, FONT_PX, LEGEND, TEXT_SCALE, UI_THEME, WATERMARK } from '../lib/theme';
+import { WATERMARK_PARTS, WATERMARK_PLACES } from './Watermark';
 import { THEMES, themeOf, withTheme, type ThemePreset } from '../lib/themes';
 import { LayoutsMenu } from './LayoutsMenu';
 import { formatDateTime } from '../lib/timezone';
 import { doc, resetWorkspace, setThemeValue, update } from '../workspace/store';
-import { AccountCard, clock } from './Account';
+import { AccountCard, Brand, clock } from './Account';
 import { forgetRecorded, KEEP_DAYS, recorderSettings, setRecorderSettings } from '../lib/fp-recorder';
 import { usage } from '../lib/fp-store';
 import { symbolOf, venueLabel } from '../lib/markets';
 import { tl, tlf } from '../lib/i18n';
 import { LANGS, useLang } from '../lib/i18n-load';
+import { liquidationShape, PER_SECOND, SOUND_IDS, SOUND_MIN_USD, tradeShape, type SizedUse, type SoundPrefs, type SoundUse } from '../lib/sound-logic';
+import { setSoundPrefs, soundPrefs } from '../lib/sound-prefs';
+import { playSound, SOUND_NAMES } from '../lib/sounds';
 
 function Swatch(props: { name: string; label: string; fallback: string }) {
   const value = () => doc.theme[props.name] ?? props.fallback;
@@ -246,7 +250,7 @@ function AccountSection() {
     <>
       <h2>{tl('Account')}</h2>
       <p class="lead">
-        {tl('Your drawings, journal, layout, watchlists and alerts are kept on the server. Sign in with Telegram and they follow you — after clearing this browser\'s history, or on another device, sign in again to have them back.')}
+        {tl('Your drawings, journal, layout, watchlists and alerts are kept on the server. Sign in with Telegram or Discord and they follow you — after clearing this browser\'s history, or on another device, sign in again to have them back.')}
       </p>
       <AccountCard />
     </>
@@ -312,19 +316,41 @@ function TelegramSection() {
 
   return (
     <>
-      <h2>{tl('Telegram alerts')}</h2>
-      <p class="lead">{tl('Price alerts and the signals you turn on fire on the server, so they reach these chats whether or not a tab is open.')}</p>
+      <h2>{tl('Notifications')}</h2>
+      <p class="lead">{tl('Price alerts and the signals you turn on fire on the server, so they reach your phone whether or not a tab is open. Use Telegram, Discord, this device\'s own notifications, or all of them, and turn each one on or off.')}</p>
       <Show when={status()} fallback={<div class="dim">{error() ?? tl('Reading…')}</div>}>
         {(s) => (
-          <Show when={s().enabled} fallback={<div class="set-card dim">{tl('This server has no Telegram bot set up. Give it one with TRADOOR_TELEGRAM_TOKEN.')}</div>}>
-            <div class="set-card">
-              <h3>{tl('Chats')}</h3>
-              <For each={s().chats} fallback={<div class="dim">{tl('No chat yet. Signing in with Telegram links yours, or connect one here.')}</div>}>
+          <Show
+            when={s().enabled}
+            fallback={
+              <div class="set-card notify-card">
+                <div class="notify-head">
+                  <Brand kind="telegram" />
+                  <span class="name">Telegram</span>
+                  <span class="dim">{tl('Not set up on this server')}</span>
+                </div>
+              </div>
+            }
+          >
+            <div class="set-card notify-card">
+              <div class="notify-head">
+                <Brand kind="telegram" />
+                <span class="name">Telegram</span>
+                <span class="dim">{s().chats.length > 0 ? tlf('{0} connected', s().chats.length) : tl('Not connected')}</span>
+              </div>
+              <For each={s().chats}>
                 {(chat) => (
-                  <div class="set-row">
-                    <Icon name="send" size={13} />
-                    <span class="grow">{chat.name ?? tlf('Chat {0}', chat.chatId)}</span>
-                    <span class="num dim">{tl('linked')} {formatDateTime(chat.linkedAt).slice(0, 16)}</span>
+                  <div class="notify-row" classList={{ off: chat.muted }}>
+                    <span class="who">{chat.name ?? tlf('Chat {0}', chat.chatId)}</span>
+                    <span class="since num dim">{tl('since')} {formatDateTime(chat.linkedAt).slice(0, 10)}</span>
+                    <button
+                      class="switch"
+                      classList={{ on: !chat.muted }}
+                      role="switch"
+                      aria-checked={!chat.muted}
+                      data-tip={chat.muted ? 'Off: still linked, sent nothing. Click to turn on' : 'On. Click to stop sending here without disconnecting'}
+                      onClick={() => void act(() => api.telegramMute(chat.chatId, !chat.muted), chat.muted ? 'Turned on.' : 'Turned off.')}
+                    />
                     <button class="btn" onClick={() => void act(() => api.telegramUnlink(chat.chatId), 'Disconnected.')}>
                       {tl('Disconnect')}
                     </button>
@@ -376,7 +402,317 @@ function TelegramSection() {
       </Show>
       <Show when={error()}>{(e) => <div class="warn">▲ {e()}</div>}</Show>
       <Show when={note() && !error()}>{(n) => <div class="dim">{n()}</div>}</Show>
+      <DiscordCard />
+      <PushCard />
     </>
+  );
+}
+
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const onApple = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const installed = () => matchMedia('(display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true;
+
+/** What a device is called in the list: its system first, as the status page counts them. */
+function deviceLabel(): string {
+  const ua = navigator.userAgent;
+  const os = /iPhone|iPod/.test(ua) ? 'iPhone' : onApple() ? 'iPad' : /Android/.test(ua) ? 'Android' : /Windows/.test(ua) ? 'Windows' : /Mac OS X/.test(ua) ? 'Mac' : /Linux|CrOS/.test(ua) ? 'Linux' : 'Device';
+  const browser = /Edg\//.test(ua) ? 'Edge' : /OPR\//.test(ua) ? 'Opera' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : '';
+  return browser ? `${os} · ${browser}` : os;
+}
+
+function keyBytes(b64url: string): Uint8Array<ArrayBuffer> {
+  const raw = atob(b64url.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - (b64url.length % 4)) % 4));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+
+/** The id the server gives a device: the first 8 bytes of its address's SHA-256. */
+async function deviceId(endpoint: string): Promise<string> {
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(endpoint)));
+  return [...hash.slice(0, 8)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** This browser's push subscription, if it has one. */
+async function currentSubscription(): Promise<PushSubscription | null> {
+  if (!pushSupported()) return null;
+  const reg = await navigator.serviceWorker.getRegistration('/');
+  return (await reg?.pushManager.getSubscription()) ?? null;
+}
+
+/**
+ * Alerts as this browser's own notifications (web push): no app or account
+ * anywhere else. On an iPhone they come through Apple, which networks that block
+ * Telegram and Discord still reach, once the site is on the Home Screen.
+ */
+function PushCard() {
+  const [status, setStatus] = createSignal<PushStatus | null>(null);
+  const [here, setHere] = createSignal<string | null>(null);
+  const [error, setError] = createSignal<string | null>(null);
+  const [note, setNote] = createSignal<string | null>(null);
+  const [busy, setBusy] = createSignal(false);
+
+  const load = async () => {
+    try {
+      const next = await json<PushStatus>('/api/push');
+      setStatus(next);
+      const sub = await currentSubscription();
+      setHere(sub ? await deviceId(sub.endpoint) : null);
+      const now = clock();
+      if (next.devices.some((d) => d.offsetMinutes !== now.offsetMinutes || d.zone !== now.zone)) {
+        await json('/api/push', { method: 'PATCH', body: now });
+        setStatus(await json<PushStatus>('/api/push'));
+      }
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+  void load();
+
+  const thisOn = () => !!here() && !!status()?.devices.some((d) => d.id === here());
+
+  const enable = async () => {
+    setError(null);
+    setNote(null);
+    setBusy(true);
+    try {
+      // Asked first, while the tap still counts: Safari asks only from one.
+      const permission = await Notification.requestPermission();
+      if (permission !== 'granted') {
+        setError(permission === 'denied' ? 'Notifications are blocked for this site. Allow them in the browser\'s site settings, then try again.' : 'Notifications were not allowed.');
+        return;
+      }
+      const key = status()?.publicKey;
+      if (!key) throw new Error('the server has no push key');
+      const reg = await navigator.serviceWorker.register('/sw.js');
+      await navigator.serviceWorker.ready;
+      let sub = await reg.pushManager.getSubscription();
+      // One made for another server's key cannot be used: start again.
+      const theirs = sub?.options.applicationServerKey;
+      if (sub && (!theirs || btoa(String.fromCharCode(...new Uint8Array(theirs))) !== btoa(String.fromCharCode(...keyBytes(key))))) {
+        await sub.unsubscribe();
+        sub = null;
+      }
+      try {
+        sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(key) });
+      } catch (e) {
+        // The browser could not reach its own push service: nothing of ours yet.
+        const brave = 'brave' in navigator;
+        throw new Error(
+          brave
+            ? 'Brave keeps push off: turn on Settings → Privacy and security → "Use Google services for push messaging", restart Brave, then try again.'
+            : `This browser could not reach its push service (${e instanceof Error ? e.message : String(e)}). A VPN or network that blocks Google can cause it, as can browsers built without Google's services. Try another browser, or Telegram or Discord.`,
+        );
+      }
+      const j = sub.toJSON();
+      await json('/api/push', { method: 'POST', body: { endpoint: j.endpoint, keys: j.keys, label: deviceLabel(), ...clock() } });
+      setNote('On for this device. A first notification is on its way.');
+      await load();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (id: string) => {
+    setError(null);
+    try {
+      await json(`/api/push/${id}`, { method: 'DELETE' });
+      if (id === here()) await (await currentSubscription())?.unsubscribe();
+      setNote('Removed.');
+      await load();
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
+  const act = async (what: () => Promise<unknown>, done: string) => {
+    setError(null);
+    try {
+      await what();
+      setNote(done);
+      await load();
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
+  return (
+    <Show when={status()} fallback={<Show when={error()}>{(e) => <div class="warn">▲ {e()}</div>}</Show>}>
+      {(s) => (
+        <div class="set-card notify-card">
+          <div class="notify-head">
+            <span class="notify-logo notify-bell">
+              <Icon name="alarm" size={14} />
+            </span>
+            <span class="name">{tl('Browser notifications')}</span>
+            <span class="dim">{!s().enabled ? tl('Not running on this server') : s().devices.length > 0 ? tlf('{0} devices', s().devices.length) : tl('Not on yet')}</span>
+          </div>
+          <Show when={s().enabled}>
+            <Show when={!pushSupported()}>
+              <div class="dim">
+                {onApple() && !installed()
+                  ? tl('On iPhone and iPad: tap Share, then Add to Home Screen, open Tradoor from that icon, and turn notifications on here.')
+                  : tl('This browser cannot show notifications from a site.')}
+              </div>
+            </Show>
+            <Show when={pushSupported() && s().devices.length === 0}>
+              <div class="dim">{tl('Alerts appear as this device\'s own notifications, even with the tab closed. No other app or account needed.')}</div>
+            </Show>
+            <For each={s().devices}>
+              {(device) => (
+                <div class="notify-row" classList={{ off: device.muted }}>
+                  <span class="who">
+                    {device.label ?? tl('Device')}
+                    <Show when={device.id === here()}>
+                      <span class="dim"> · {tl('this device')}</span>
+                    </Show>
+                  </span>
+                  <span class="since num dim">{tl('since')} {formatDateTime(device.linkedAt).slice(0, 10)}</span>
+                  <button
+                    class="switch"
+                    classList={{ on: !device.muted }}
+                    role="switch"
+                    aria-checked={!device.muted}
+                    data-tip={device.muted ? 'Off: still set up, sent nothing. Click to turn on' : 'On. Click to stop sending here without removing it'}
+                    onClick={() => void act(() => json(`/api/push/${device.id}`, { method: 'PATCH', body: { muted: !device.muted } }), device.muted ? 'Turned on.' : 'Turned off.')}
+                  />
+                  <button class="btn" onClick={() => void remove(device.id)}>
+                    {tl('Remove')}
+                  </button>
+                </div>
+              )}
+            </For>
+            <div class="set-actions">
+              <Show when={pushSupported() && !thisOn()}>
+                <button class="btn" disabled={busy()} onClick={() => void enable()}>
+                  {busy() ? tl('Turning on…') : tl('Turn on for this device')}
+                </button>
+              </Show>
+              <Show when={s().devices.length > 0}>
+                <button class="btn" onClick={() => void act(() => json('/api/push/test', { method: 'POST' }), 'Test notification sent.')}>
+                  {tl('Send a test')}
+                </button>
+              </Show>
+            </div>
+          </Show>
+          <Show when={error()}>{(e) => <div class="warn">▲ {e()}</div>}</Show>
+          <Show when={note() && !error()}>{(n) => <div class="dim">{n()}</div>}</Show>
+        </div>
+      )}
+    </Show>
+  );
+}
+
+/**
+ * Alerts on Discord, for readers whose network blocks Telegram. Connecting
+ * opens Discord's authorize page in a new tab; the server adds the reader to
+ * the Tradoor Terminal server so its bot may message them, and this card reads
+ * the status again until the account appears.
+ */
+function DiscordCard() {
+  const [status, setStatus] = createSignal<DiscordStatus | null>(null);
+  const [error, setError] = createSignal<string | null>(null);
+  const [note, setNote] = createSignal<string | null>(null);
+  const [waiting, setWaiting] = createSignal(false);
+
+  const load = async () => {
+    try {
+      const next = await api.discord();
+      if (next.users.length > (status()?.users.length ?? 0)) setWaiting(false);
+      setStatus(next);
+      const now = clock();
+      if (next.users.some((u) => u.offsetMinutes !== now.offsetMinutes || u.zone !== now.zone)) {
+        await api.discordClock(now);
+        setStatus(await api.discord());
+      }
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+  void load();
+  // Only while Discord's page is out: nothing else changes the list.
+  const timer = setInterval(() => waiting() && void load(), 3_000);
+  onCleanup(() => clearInterval(timer));
+
+  const connect = async () => {
+    setError(null);
+    // Opened before the request, while the click still counts, so a popup blocker lets it through.
+    const tab = window.open('', '_blank');
+    try {
+      const { url } = await api.discordLink(clock());
+      if (tab) {
+        tab.opener = null;
+        tab.location.href = url;
+      } else location.href = url;
+      setWaiting(true);
+    } catch (e) {
+      tab?.close();
+      setError(errorText(e));
+    }
+  };
+
+  const act = async (what: () => Promise<unknown>, done: string) => {
+    setError(null);
+    try {
+      await what();
+      setNote(done);
+      await load();
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
+  return (
+    <Show when={status()} fallback={<Show when={error()}>{(e) => <div class="warn">▲ {e()}</div>}</Show>}>
+      {(s) => (
+        <div class="set-card notify-card">
+          <div class="notify-head">
+            <Brand kind="discord" />
+            <span class="name">Discord</span>
+            <span class="dim">{!s().enabled ? tl('Not set up on this server') : s().users.length > 0 ? tlf('{0} connected', s().users.length) : tl('Not connected')}</span>
+          </div>
+          <Show when={s().enabled}>
+            <Show when={s().users.length === 0}>
+              <div class="dim">{tl('Connecting adds you to the Tradoor Terminal server, so the bot can send you direct messages.')}</div>
+            </Show>
+            <For each={s().users}>
+              {(user) => (
+                <div class="notify-row" classList={{ off: user.muted }}>
+                  <span class="who">{user.name ?? tl('Discord account')}</span>
+                  <span class="since num dim">{tl('since')} {formatDateTime(user.linkedAt).slice(0, 10)}</span>
+                  <button
+                    class="switch"
+                    classList={{ on: !user.muted }}
+                    role="switch"
+                    aria-checked={!user.muted}
+                    data-tip={user.muted ? 'Off: still connected, sent nothing. Click to turn on' : 'On. Click to stop sending here without disconnecting'}
+                    onClick={() => void act(() => api.discordMute(user.userId, !user.muted), user.muted ? 'Turned on.' : 'Turned off.')}
+                  />
+                  <button class="btn" onClick={() => void act(() => api.discordUnlink(user.userId), 'Disconnected.')}>
+                    {tl('Disconnect')}
+                  </button>
+                </div>
+              )}
+            </For>
+            <div class="set-actions">
+              <button class="btn" onClick={() => void connect()}>
+                {s().users.length > 0 ? tl('Connect another account') : tl('Connect Discord')}
+              </button>
+              <Show when={s().users.length > 0}>
+                <button class="btn" onClick={() => void act(() => api.discordTest(), 'Test message sent.')}>
+                  {tl('Send a test')}
+                </button>
+              </Show>
+              <Show when={waiting()}>
+                <span class="warn">{tl('waiting for Discord…')}</span>
+              </Show>
+            </div>
+          </Show>
+          <Show when={error()}>{(e) => <div class="warn">▲ {e()}</div>}</Show>
+          <Show when={note() && !error()}>{(n) => <div class="dim">{n()}</div>}</Show>
+        </div>
+      )}
+    </Show>
   );
 }
 
@@ -426,6 +762,143 @@ function TextCard() {
             <input type="checkbox" checked={doc.theme[FONT_BOLD.name] === '1'} onChange={(e) => setThemeValue(FONT_BOLD.name, e.currentTarget.checked ? '1' : null)} />
             <span>{doc.theme[FONT_BOLD.name] === '1' ? tl('Bold text on the page and the charts') : tl('Regular text')}</span>
           </label>
+        </Row>
+      </div>
+    </>
+  );
+}
+
+const LEGEND_PARTS = [
+  { key: LEGEND.bar, label: 'Bar', tip: 'Beside the symbol: the timeframe and exchange, then the bar\'s open, high, low, close, change and volume', on: 'Timeframe, exchange, open, high, low, close', off: 'The symbol alone' },
+  { key: LEGEND.inputs, label: 'Indicator settings', tip: 'The figures an indicator is set with, after its name: Stochastics 14 3 3', on: 'Name and settings', off: 'Name alone' },
+  { key: LEGEND.values, label: 'Indicator values', tip: 'Each indicator\'s figures at the crosshair, or at the last bar', on: 'Figures beside the name', off: 'No figures' },
+];
+
+/** What every chart's legend writes, each part on or off; the eye, gear and bin stay. */
+function LegendCard() {
+  return (
+    <>
+      <h3 class="set-sub">{tl('Chart legend')}</h3>
+      <p class="lead">{tl('What the writing at a chart\'s top left shows. Off leaves the names and their buttons, so a busy chart reads cleaner.')}</p>
+      <div class="set-card">
+        <For each={LEGEND_PARTS}>
+          {(p) => (
+            <Row label={p.label} tip={p.tip}>
+              <label class="set-check">
+                <input type="checkbox" checked={doc.theme[p.key] !== '0'} onChange={(e) => setThemeValue(p.key, e.currentTarget.checked ? null : '0')} />
+                <span>{tl(doc.theme[p.key] !== '0' ? p.on : p.off)}</span>
+              </label>
+            </Row>
+          )}
+        </For>
+      </div>
+    </>
+  );
+}
+
+/** A faint mark behind every chart: the market, its exchange and timeframe, and a line of the reader's own. */
+function WatermarkCard() {
+  const on = () => doc.theme[WATERMARK.on] === '1';
+  const parts = () => splitParts(doc.theme[WATERMARK.parts] ?? WATERMARK_PARTS.map((p) => p.value).join(','));
+  const setPart = (part: string, keep: boolean) => {
+    const next = WATERMARK_PARTS.map((p) => p.value).filter((p) => (p === part ? keep : parts().includes(p)));
+    setThemeValue(WATERMARK.parts, next.length === WATERMARK_PARTS.length ? null : next.join(',') || 'none');
+  };
+  return (
+    <>
+      <h3 class="set-sub">{tl('Chart watermark')}</h3>
+      <p class="lead">{tl('A faint mark behind every chart: its symbol, exchange and timeframe, and a line of your own. Handy for screenshots.')}</p>
+      <div class="set-card">
+        <Row label="Show" tip="The symbol with its exchange's logo, the timeframe under it">
+          <label class="set-check">
+            <input type="checkbox" checked={on()} onChange={(e) => setThemeValue(WATERMARK.on, e.currentTarget.checked ? '1' : null)} />
+            <span>{on() ? tl('On every chart') : tl('Off')}</span>
+          </label>
+        </Row>
+        <Row label="What it shows" tip="The ticker alone, your text alone, or any of them together">
+          <div class="set-checks">
+            <For each={WATERMARK_PARTS}>
+              {(p) => (
+                <label class="set-check">
+                  <input type="checkbox" disabled={!on()} checked={parts().includes(p.value)} onChange={(e) => setPart(p.value, e.currentTarget.checked)} />
+                  <span>{tl(p.label)}</span>
+                </label>
+              )}
+            </For>
+          </div>
+        </Row>
+        <Row label="Position">
+          <select class="box wide" disabled={!on()} onChange={(e) => setThemeValue(WATERMARK.at, e.currentTarget.value === 'mc' ? null : e.currentTarget.value)}>
+            <For each={WATERMARK_PLACES}>
+              {(p) => (
+                <option value={p.value} selected={(doc.theme[WATERMARK.at] ?? 'mc') === p.value}>
+                  {tl(p.label)}
+                </option>
+              )}
+            </For>
+          </select>
+        </Row>
+        <Row label="Your text" tip="A line under the timeframe: your name, a channel, a note. Up to 40 letters">
+          <input class="box wide" disabled={!on()} maxLength={40} placeholder={tl('Optional')} value={doc.theme[WATERMARK.text] ?? ''} onChange={(e) => setThemeValue(WATERMARK.text, e.currentTarget.value.trim() || null)} />
+        </Row>
+        <Row label="Colour and opacity" tip="The page's text colour unless you pick one; how strongly it shows over the chart">
+          <div class="set-inline">
+            <input type="color" disabled={!on()} value={doc.theme[WATERMARK.color] ?? '#dfe6e0'} onInput={(e) => setThemeValue(WATERMARK.color, e.currentTarget.value)} />
+            <input type="range" disabled={!on()} min={2} max={60} value={doc.theme[WATERMARK.alpha] ?? '9'} onInput={(e) => setThemeValue(WATERMARK.alpha, e.currentTarget.value === '9' ? null : e.currentTarget.value)} />
+            <span class="num dim">{doc.theme[WATERMARK.alpha] ?? '9'}%</span>
+          </div>
+        </Row>
+      </div>
+    </>
+  );
+}
+
+const splitParts = (raw: string) => raw.split(',').filter(Boolean);
+
+/** A number kept in the theme, empty for the engine's own. */
+function NumberRow(props: { label: string; tip: string; name: string; fallback: number; min: number; max: number; unit: string }) {
+  return (
+    <Row label={props.label} tip={props.tip}>
+      <div class="set-inline">
+        <input
+          class="box num"
+          type="number"
+          min={props.min}
+          max={props.max}
+          value={doc.theme[props.name] ?? props.fallback}
+          onChange={(e) => {
+            const v = Number(e.currentTarget.value);
+            setThemeValue(props.name, Number.isFinite(v) && v >= props.min && v <= props.max && v !== props.fallback ? String(v) : null);
+          }}
+        />
+        <span class="dim">{tl(props.unit)}</span>
+      </div>
+    </Row>
+  );
+}
+
+/** The charts' room around the bars, the lines between panes, and the crosshair. */
+function ChartCard() {
+  const sepOff = () => doc.theme.separatorOff === '1';
+  return (
+    <>
+      <h3 class="set-sub">{tl('Chart')}</h3>
+      <p class="lead">{tl('Room around the bars on every chart, the lines between its panes, and the crosshair.')}</p>
+      <div class="set-card">
+        <NumberRow label="Top margin" tip="Empty room above the highest bar on screen" name="marginTop" fallback={20} min={0} max={45} unit="%" />
+        <NumberRow label="Bottom margin" tip="Empty room under the lowest bar on screen" name="marginBottom" fallback={10} min={0} max={45} unit="%" />
+        <NumberRow label="Right margin" tip="Empty bars right of the last one, where the chart opens or resets" name="rightBars" fallback={2} min={0} max={200} unit="bars" />
+        <Row label="Pane separators" tip="The line between the price pane and each pane under it">
+          <div class="set-inline">
+            <label class="set-check">
+              <input type="checkbox" checked={!sepOff()} onChange={(e) => setThemeValue('separatorOff', e.currentTarget.checked ? null : '1')} />
+              <span>{sepOff() ? tl('None') : tl('Shown')}</span>
+            </label>
+            <input type="color" disabled={sepOff()} value={doc.theme.separator ?? doc.theme.border ?? '#232823'} onInput={(e) => setThemeValue('separator', e.currentTarget.value)} />
+          </div>
+        </Row>
+        <Row label="Crosshair" tip="The crosshair's lines; the theme's colour unless you pick one">
+          <input type="color" value={doc.theme.crosshair ?? '#7c847d'} onInput={(e) => setThemeValue('crosshair', e.currentTarget.value)} />
         </Row>
       </div>
     </>
@@ -498,7 +971,102 @@ function GeneralSection() {
         </Row>
       </div>
       <TextCard />
+      <ChartCard />
+      <LegendCard />
+      <WatermarkCard />
       <BrowserFootprints />
+    </>
+  );
+}
+
+type SoundPlace = 'alerts' | 'liquidations' | 'trades';
+
+/** What a place's preview plays: a buy then a sell, or a long then a short closed out, at ten times the smallest size. */
+function preview(place: SoundPlace): void {
+  const use = soundPrefs()[place];
+  if (place === 'alerts') return playSound(use.sound, use.volume);
+  const min = (use as SizedUse).minUsd;
+  const shape = place === 'trades' ? tradeShape : liquidationShape;
+  playSound(use.sound, use.volume, shape(min * 10, min, place === 'trades'));
+  setTimeout(() => playSound(use.sound, use.volume, shape(min * 10, min, place !== 'trades')), 450);
+}
+
+/** One place a sound plays: on or off, which, how loud, and from what size. */
+function SoundCard(props: { place: SoundPlace; title: string; hint: string }) {
+  const use = (): SoundUse => soundPrefs()[props.place];
+  const sized = () => (props.place === 'alerts' ? null : (use() as SizedUse));
+  const set = (patch: Partial<SizedUse>) => setSoundPrefs({ [props.place]: { ...use(), ...patch } } as Partial<SoundPrefs>);
+  return (
+    <div class="set-card">
+      <h3>{tl(props.title)}</h3>
+      <Row label="Play" tip={props.hint}>
+        <label class="set-check">
+          <input type="checkbox" checked={use().on} onChange={(e) => set({ on: e.currentTarget.checked })} />
+          <span>{use().on ? tl('On') : tl('Off')}</span>
+        </label>
+      </Row>
+      <Row label="Sound">
+        <div class="set-inline">
+          <select class="box wide" onChange={(e) => set({ sound: e.currentTarget.value as SoundUse['sound'] })}>
+            <For each={SOUND_IDS}>
+              {(id) => (
+                <option value={id} selected={use().sound === id}>
+                  {tl(SOUND_NAMES[id])}
+                </option>
+              )}
+            </For>
+          </select>
+          <button class="btn" data-tip={props.place === 'alerts' ? 'Play it' : props.place === 'trades' ? 'Play it for a buy, then a sell' : 'Play it for a short closed out, then a long'} onClick={() => preview(props.place)}>
+            {tl('Preview')}
+          </button>
+        </div>
+      </Row>
+      <Row label="Volume">
+        <div class="set-inline">
+          <input type="range" min="0" max="100" step="5" value={Math.round(use().volume * 100)} style={{ flex: 1, 'accent-color': 'var(--primary)' }} onChange={(e) => set({ volume: Number(e.currentTarget.value) / 100 })} />
+          <span class="num dim">{Math.round(use().volume * 100)}%</span>
+        </div>
+      </Row>
+      <Show when={sized()}>
+        {(u) => (
+          <Row label="Smallest" tip="Nothing smaller sounds; the bigger past it, the louder and longer">
+            <select class="box wide" onChange={(e) => set({ minUsd: Number(e.currentTarget.value) })}>
+              <For each={SOUND_MIN_USD}>
+                {(v) => (
+                  <option value={v} selected={u().minUsd === v}>
+                    {`≥ $${v >= 1e6 ? `${v / 1e6}M` : `${v / 1e3}K`}`}
+                  </option>
+                )}
+              </For>
+            </select>
+          </Row>
+        )}
+      </Show>
+    </div>
+  );
+}
+
+function SoundsSection() {
+  return (
+    <>
+      <h3 class="set-sub">{tl('Sounds')}</h3>
+      <p class="lead">{tl('Played in this browser only, not on Telegram or Discord.')}</p>
+      <SoundCard place="alerts" title="Alerts" hint="Price, indicator and script alerts, as they fire in this page" />
+      <SoundCard place="liquidations" title="Liquidations" hint="Each liquidation of the Liquidations panel's ticker, a long closed out lower than a short" />
+      <SoundCard place="trades" title="Big trades" hint="Each order of the Tape panel's market, buys higher than sells" />
+      <div class="set-card">
+        <Row label="At most" tip="In a burst, the biggest play and the rest stay quiet. Alerts always sound.">
+          <select class="box wide" onChange={(e) => setSoundPrefs({ perSecond: Number(e.currentTarget.value) })}>
+            <For each={PER_SECOND}>
+              {(n) => (
+                <option value={n} selected={soundPrefs().perSecond === n}>
+                  {n === 1 ? tl('1 sound a second') : tlf('{0} sounds a second', n)}
+                </option>
+              )}
+            </For>
+          </select>
+        </Row>
+      </div>
     </>
   );
 }
@@ -523,12 +1091,14 @@ function BrowserFootprints() {
   const remove = (market?: string) => {
     const what = market ? `${symbolOf(market)} (${venueLabel(market)})'s footprint` : 'every footprint';
     if (!confirm(`Delete ${what} recorded in this browser? This cannot be undone; the server's own markets are not touched.`)) return;
+    if (!market) void import('../engine/heat-store').then((h) => h.forgetHeat());
     void forgetRecorded(market).then(refresh);
   };
   return (
     <>
       <h3 class="set-sub">{tl('Footprints in this browser')}</h3>
       <p class="lead">{tl('For every market the server does not record, the footprint is recorded here, in this browser alone, while a chart shows it. Nothing is sent to the server, and another device keeps its own.')}</p>
+      <p class="lead">{tl('The order book heatmap is kept here by the same rule: recorded while a chart shows it, for as many days as below, so a reload picks up where it left off.')}</p>
       <div class="set-card">
         <Row label="Record" tip="Off, footprints show only for the markets the server records">
           <label class="set-check">
@@ -752,11 +1322,11 @@ function OwnerRows() {
   );
 }
 
-const SECTIONS: { id: string; label: string; icon: IconName }[] = [
+const SECTIONS: { id: string; label: string; icon: IconName; short?: string }[] = [
   { id: 'account', label: 'Account', icon: 'user' },
-  { id: 'telegram', label: 'Telegram', icon: 'send' },
+  { id: 'telegram', label: 'Notifications', icon: 'alarm', short: 'Notify' },
   // Signed in with Telegram only: an account to keep the trading accounts with.
-  { id: 'trading', label: 'Trading accounts', icon: 'layers' },
+  { id: 'trading', label: 'Trading accounts', icon: 'layers', short: 'Trading' },
   { id: 'general', label: 'General', icon: 'settings' },
   { id: 'themes', label: 'Themes', icon: 'droplet' },
   { id: 'layouts', label: 'Layouts', icon: 'layout' },
@@ -797,7 +1367,8 @@ export function Settings(props: { onClose(): void }) {
               {(s) => (
                 <button classList={{ on: section() === s.id }} onClick={() => setSection(s.id)}>
                   <Icon name={s.icon} size={14} />
-                  <span>{tl(s.label)}</span>
+                  <span class="full">{tl(s.label)}</span>
+                  <Show when={s.short}>{(short) => <span class="short">{tl(short())}</span>}</Show>
                 </button>
               )}
             </For>
@@ -808,9 +1379,10 @@ export function Settings(props: { onClose(): void }) {
             </Show>
             <Show when={section() === 'telegram'}>
               <TelegramSection />
+              <SoundsSection />
             </Show>
             <Show when={section() === 'trading'}>
-              <Show when={tradingOpen()} fallback={<p class="dim">{tl('Sign in with Telegram (Account, above) to add trading accounts.')}</p>}>
+              <Show when={tradingOpen()} fallback={<p class="dim">{tl('Sign in (Account, above) to add trading accounts.')}</p>}>
                 <TradingSettings />
               </Show>
             </Show>

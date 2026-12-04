@@ -9,6 +9,7 @@ import avwap from '../../../crates/frost-script/sources/avwap.frost?raw';
 import bb from '../../../crates/frost-script/sources/bb.frost?raw';
 import cvd from '../../../crates/frost-script/sources/cvd.frost?raw';
 import ema from '../../../crates/frost-script/sources/ema.frost?raw';
+import flowmarks from '../../../crates/frost-script/sources/flowmarks.frost?raw';
 import cvdaggregated from '../../../crates/frost-script/sources/cvdaggregated.frost?raw';
 import ichimoku from '../../../crates/frost-script/sources/ichimoku.frost?raw';
 import keltner from '../../../crates/frost-script/sources/keltner.frost?raw';
@@ -49,6 +50,7 @@ export const SOURCES: Record<string, { name: string; source: string }> = {
   swingmap: { name: 'Swing Structure Map', source: swingmap },
   sessions: { name: 'Trading Sessions', source: sessions },
   moon: { name: 'Moon Phases', source: moon },
+  flow: { name: 'Net Taker Flow Marks', source: flowmarks },
 };
 
 /**
@@ -61,6 +63,12 @@ export const BUILT_IN: Record<string, { name: string; about: string; keywords: s
     where: 'under candles',
     about: 'One coin’s cumulative volume delta on each exchange you tick, a line each, and their total, under the candles or in its own pane: perpetuals, spot or both, in coins or dollars. A Frost Script: its source shows how to read any market with cvd("bybit-perp").',
     keywords: 'cvd cumulative volume delta exchanges aggregate aggregated combined multi exchange screener perp spot binance bybit okx coinbase frost script',
+  },
+  'tradoor.flowmarks': {
+    name: 'Net Taker Flow Marks',
+    where: 'on candles',
+    about: 'Bars whose net taker flow in dollars ran past a size, marked where they closed, the dot larger each time the flow doubles it: from each bar’s own buyers, so as far back as the chart goes, on any market. A Frost Script to copy and change: add another exchange’s flow with delta("bybit-perp").',
+    keywords: 'flow net taker marks delta buyers sellers orderflow aggressor big minute dots frost script',
   },
   'tradoor.obv': {
     name: 'On-Balance Volume',
@@ -76,7 +84,7 @@ export const BUILT_IN: Record<string, { name: string; about: string; keywords: s
   },
 };
 
-export const SCRIPTS: Record<string, string> = { 'tradoor.cvdaggregated': cvdaggregated, 'tradoor.obv': obv, 'tradoor.whaleflow': whaleflow };
+export const SCRIPTS: Record<string, string> = { 'tradoor.cvdaggregated': cvdaggregated, 'tradoor.flowmarks': flowmarks, 'tradoor.obv': obv, 'tradoor.whaleflow': whaleflow };
 
 /** One of them, as the Community gives a script; not found, as it says so. */
 export function builtIn(id: string): CommunityScript & { source: string } {
@@ -91,7 +99,6 @@ export const UNWRITTEN: Record<string, string> = {
   vpvr: 'It reads the bars on screen, which change as you scroll and zoom. A script works out each bar from the bars before it.',
   vwaplevels: 'It reads hourly and daily bars the chart loads beside its own, back to the start of last year, so a minute chart has the year’s levels. A script is given the chart’s own bars alone.',
   oi: 'It reads open interest from the exchanges, beside the candles. A script is given the candles alone.',
-  flow: 'It reads the trades of several exchanges as they happen. A script is given the chart’s candles alone.',
 };
 
 /** To start from in the editor: the built-ins, and one that is not. */

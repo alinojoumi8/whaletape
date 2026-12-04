@@ -40,6 +40,8 @@ const SECTIONS: { id: string; title: string; rows: Row[]; trading?: boolean }[] 
       { what: 'Shorter or longer timeframe', keys: k('←', '→') },
       { what: 'Previous or next market in the watchlist, or the Signal list', keys: k('↑', '↓') },
       { what: 'This chart alone over the layout, and back', keys: k('Alt ↵') },
+      { what: 'Reset the chart view', keys: k('Alt R') },
+      { what: 'Price scale upside down, and back', keys: k('Alt I') },
       { what: 'Zoom time', mouse: 'wheel' },
       { what: 'Pan time; up or down moves the price', mouse: 'drag' },
       { what: 'Scale the price', mouse: 'wheel or drag the price axis' },
@@ -52,7 +54,7 @@ const SECTIONS: { id: string; title: string; rows: Row[]; trading?: boolean }[] 
     id: 'drawing',
     title: 'Drawing',
     rows: [
-      { what: 'Trendline, horizontal level, ray, zone', letters: { mod: 'Alt', list: ['T', 'H', 'J', 'R'] } },
+      { what: 'Trendline, horizontal level, ray, cross', letters: { mod: 'Alt', list: ['T', 'H', 'J', 'X'] } },
       { what: 'Parallel channel, fib, note, measure', letters: { mod: 'Alt', list: ['C', 'F', 'N', 'M'] } },
       { what: 'Long, short, brush, path', letters: { mod: 'Alt', list: ['L', 'S', 'B', 'P'] } },
       { what: 'Magnet: off, weak, strong', keys: k('Alt G') },

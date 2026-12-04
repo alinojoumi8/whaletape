@@ -1,7 +1,7 @@
 /// <reference lib="deno.ns" />
 /** Moving panels: onto a group, beside it, and among a strip's tabs. */
 import { assertEquals } from 'jsr:@std/assert@1';
-import { addPanel, defaultWorkspace, movePanel, newPanel, panelTimeframe, tabsOf, validate, type ChartPanelState, type LayoutNode, type WorkspaceDoc } from './model.ts';
+import { addPanel, defaultWorkspace, movePanel, newPanel, panelTimeframe, tabsOf, validate, type ChartPanelState, type FlowPanelState, type LayoutNode, type WorkspaceDoc } from './model.ts';
 
 const types = (doc: WorkspaceDoc, n: LayoutNode): string => (n.kind === 'tabs' ? `[${n.panels.map((p) => doc.panels[p]!.type).join(',')}]` : `${n.dir}(${n.children.map((c) => types(doc, c)).join(' ')})`);
 const idOf = (doc: WorkspaceDoc, type: string) => Object.values(doc.panels).find((p) => p.type === type)!.id;
@@ -102,4 +102,18 @@ Deno.test('a chart keeps its whale overlay settings, and a whales panel keeps it
   const keptPanel = back.panels[whales.id];
   assertEquals(keptPanel?.type, 'whales');
   assertEquals(keptPanel?.type === 'whales' ? keptPanel.cfg : undefined, 'min=500000;scope=watchlist;alert=1000000');
+});
+
+Deno.test("a Flow panel's sort is kept, and only a column it has", () => {
+  const doc = defaultWorkspace();
+  const flow = Object.values(doc.panels).find((p) => p.type === 'flow')!;
+  const sort = (saved: unknown) => {
+    const back = validate(JSON.parse(JSON.stringify({ ...doc, panels: { ...doc.panels, [flow.id]: { ...flow, sort: saved } } })))!;
+    return (back.panels[flow.id] as FlowPanelState | undefined)?.sort;
+  };
+  assertEquals(sort({ by: 'h4', dir: -1 }), { by: 'h4', dir: -1 });
+  assertEquals(sort({ by: 'market', dir: 1 }), { by: 'market', dir: 1 });
+  assertEquals(sort(undefined), undefined, 'none: the server\'s order');
+  assertEquals(sort({ by: 'price', dir: 1 }), undefined);
+  assertEquals(sort({ by: 'h1', dir: 2 }), undefined);
 });

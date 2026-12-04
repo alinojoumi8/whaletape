@@ -8,7 +8,7 @@ import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show }
 import { send } from '../engine/client';
 import type { HeatHover, HeatIn, HeatLevels, HeatOut } from '../engine/heat-worker';
 import { decimalsOf, formatPrice } from '../lib/format';
-import { colormap, COLORMAPS, css, HEAT_DEFAULTS, heatStep, lutWords, readHeat, sample, SAMPLE_MS, short, writeHeat, type HeatSettings } from '../lib/heatmap';
+import { colormap, COLORMAPS, css, HEAT_DEFAULTS, heatStep, isLight, ramp as rampOf, readHeat, sample, SAMPLE_MS, short, sideStops, words, writeHeat, type HeatSettings } from '../lib/heatmap';
 import { Icon } from '../lib/icons';
 import { bestAsk, bestBid, holdFlow, releaseFlow } from '../lib/orderflow';
 import { catalog, type Product } from '../lib/api';
@@ -16,10 +16,12 @@ import { useDismiss } from '../lib/dismiss';
 import { parseMarket, venueLabel, VENUES, type Venue } from '../lib/markets';
 import { resolveOther } from '../lib/other-markets';
 import { CHART_THEME } from '../lib/theme';
+import { recorderSettings } from '../lib/fp-settings';
 import { doc, marketOf, patchPanel, timeframeOf } from '../workspace/store';
 import type { ChartPanelState } from '../workspace/model';
 import { tfMs } from '../lib/timeframes';
 import { formatClock } from '../lib/timezone';
+import { Segmented, Switch, Tabs } from './controls';
 
 let worker: Worker | null = null;
 const hovers = new Map<string, (cell: HeatHover | null) => void>();
@@ -96,12 +98,12 @@ function record(markets: readonly string[]): () => void {
       // The rows' height is set by the first sample and kept, across reloads too: the columns kept from before line up only at the same rows.
       step ||= server ?? rowsOf(markets[0]!, heatStep(mid, lead.tick()));
       const now = Date.now();
-      const { base, sizes, reach } = sample(live.map((f) => f.book), step, mid);
-      post({ t: 'col', market: key, time: now, step, mid, base, sizes, reach }, [sizes.buffer]);
+      const { base, sizes, bid, reach } = sample(live.map((f) => f.book), step, mid);
+      post({ t: 'col', market: key, time: now, step, mid, base, sizes, bid, reach }, [sizes.buffer]);
       // Aggregated, the chart's own market goes on being recorded too: back to it alone, nothing is missing.
       if (flows.length > 1 && live.includes(flows[0]!)) {
         const own = sample([flows[0]!.book], step, mid);
-        post({ t: 'col', market: markets[0]!, time: now, step, mid, base: own.base, sizes: own.sizes }, [own.sizes.buffer]);
+        post({ t: 'col', market: markets[0]!, time: now, step, mid, base: own.base, sizes: own.sizes, bid: own.bid }, [own.sizes.buffer]);
       }
     }, SAMPLE_MS);
     r = {
@@ -142,6 +144,8 @@ export interface HeatmapProps {
   /** Its settings open, under the toolbar's button. */
   menu: boolean;
   onMenu: (open: boolean) => void;
+  /** A finger's crosshair, where the chart draws it: the lens follows it, as a mouse's pointer. */
+  finger?: { x: number; y: number } | null;
 }
 
 /** A position on the slider, 0 to 1, for a size between the least and most held: sizes in a book run over orders of magnitude. */
@@ -185,7 +189,7 @@ export function Heatmap(own: HeatmapProps) {
   const settings = () => readHeat(props.settings);
   const change = (patch: Partial<HeatSettings>) => props.onSettings(writeHeat({ ...settings(), ...patch }));
   const [size, setSize] = createSignal({ width: 0, height: 0, dpr: devicePixelRatio });
-  const [cell, setCell] = createSignal<{ h: HeatHover; x: number; y: number } | null>(null);
+  const [cell, setCell] = createSignal<{ h: HeatHover; x: number; y: number; finger?: boolean } | null>(null);
   const open = () => props.menu;
   const setOpen = (v: boolean | ((was: boolean) => boolean)) => props.onMenu(typeof v === 'function' ? v(open()) : v);
   /** Where the settings open: under the toolbar's Heatmap button, else (from the quick toolbar) atop the chart. */
@@ -212,7 +216,7 @@ export function Heatmap(own: HeatmapProps) {
     levelsOf.set(id, setLevels);
 
     // The magnifier: asked of the worker once a frame at most, as the pointer moves.
-    let at: { x: number; y: number } | null = null;
+    let at: { x: number; y: number; finger?: boolean } | null = null;
     let frame = 0;
     hovers.set(id, (h) => setCell(h && at ? { h, ...at } : null));
     const move = (e: PointerEvent) => {
@@ -221,13 +225,32 @@ export function Heatmap(own: HeatmapProps) {
       at = { x: e.clientX - r.left, y: e.clientY - r.top };
       frame ||= requestAnimationFrame(() => {
         frame = 0;
-        if (at) post({ t: 'hover', id, ...at, grid: settings().lensGrid });
+        if (at) post({ t: 'hover', id, x: at.x, y: at.y, grid: settings().lensGrid });
       });
     };
-    const leave = () => {
+    const leave = (e: PointerEvent) => {
+      // A finger lifted can leave its crosshair standing: the lens goes with the crosshair, below.
+      if (e.pointerType === 'touch') return;
       at = null;
       setCell(null);
     };
+    // A finger's crosshair (a hold, then a drag) asks for the lens as the mouse does.
+    let fingered = false;
+    createEffect(() => {
+      const f = own.finger;
+      if (f && settings().lens) {
+        fingered = true;
+        at = { x: f.x, y: f.y, finger: true };
+        frame ||= requestAnimationFrame(() => {
+          frame = 0;
+          if (at) post({ t: 'hover', id, x: at.x, y: at.y, grid: settings().lensGrid });
+        });
+      } else if (fingered) {
+        fingered = false;
+        at = null;
+        setCell(null);
+      }
+    });
     props.box.addEventListener('pointermove', move, { passive: true });
     props.box.addEventListener('pointerleave', leave);
     onCleanup(() => {
@@ -260,15 +283,23 @@ export function Heatmap(own: HeatmapProps) {
     for (const v of venues) if (on) next.add(v); else next.delete(v);
     change({ exchanges: [...next].join(',') });
   };
+  // Kept in this browser as long as Settings, General keeps footprints.
+  createEffect(() => post({ t: 'keep', ...recorderSettings() }));
   createEffect(() => onCleanup(record(markets())));
   // The background is the heatmap's to paint under a see-through chart; a theme change reaches both.
   createEffect(() => send({ t: 'heat', id, bg: `${hex(props.background)}00` }));
-  const colors = () => colormap(settings().colormap);
+  /** A light chart takes the heatmap's light colours: the faint end fades into the white. */
+  const light = () => isLight(hex(props.background));
+  const colors = () => colormap(settings().colormap, light());
   /** The candles' colours, as the chart's theme has them now. */
   const candle = (name: 'bull' | 'bear') => doc.theme[name] ?? CHART_THEME.find((t) => t.name === name)?.value ?? (name === 'bull' ? '#a4c588' : '#d97161');
   /** The book now's colours, bids then asks: the candles' unless chosen. */
   const sides = (): [string, string] => [settings().bidColor || candle('bear'), settings().askColor || candle('bull')];
-  createEffect(() => post({ t: 'set', id, market: tapeKey(markets()), settings: settings(), lut: lutWords(settings().colormap), colors: colors().map(css), sides: sides(), bg: props.background, barMs: props.barMs, ...size() }));
+  /** Bids' and asks' ramps, for the two sides apart: dark to their colour to near white. */
+  const sideColors = createMemo(() => sides().map((c) => rampOf(sideStops(hex(c)), light())));
+  /** The colormap, then bids' and asks' ramps, 256 each, as the worker takes them. */
+  const lut = () => words([...colors(), ...sideColors()[0]!, ...sideColors()[1]!]);
+  createEffect(() => post({ t: 'set', id, market: tapeKey(markets()), settings: settings(), lut: lut(), colors: colors().map(css), sides: sides(), bg: props.background, barMs: props.barMs, ...size() }));
   createEffect(() => {
     if (!settings().lens) setCell(null);
   });
@@ -335,13 +366,7 @@ export function Heatmap(own: HeatmapProps) {
   const Choice = <T extends string | number | boolean>(p: { label: string; value: T; options: readonly (readonly [T, string])[]; set: (v: T) => void; tip?: string }) => (
     <div class="heat-row" data-tip={p.tip}>
       <span class="dim">{p.label}</span>
-      <For each={p.options}>
-        {([v, label]) => (
-          <button class="tb" classList={{ on: p.value === v }} onClick={() => p.set(v)}>
-            {label}
-          </button>
-        )}
-      </For>
+      <Segmented label={p.label} items={p.options.map(([id, label]) => ({ id, label }))} value={p.value} onChange={p.set} />
     </div>
   );
   const onOff = [
@@ -368,25 +393,22 @@ export function Heatmap(own: HeatmapProps) {
           <div class="heatmenu" style={{ left: `${Math.max(8, Math.min(at().left, innerWidth - 328))}px`, top: `${at().top}px` }} onPointerDown={(e) => e.stopPropagation()}>
             <div class="heat-row heat-head">
               <b>Heatmap</b>
-              <button class="heat-switch on" aria-label="Turn the heatmap off" data-tip="Turn the heatmap off" onClick={() => props.onClose()}>
-                <i />
-              </button>
-              <button class="iconbtn" aria-label="Close the settings" onClick={() => setOpen(false)}>
+              <Switch on label="Turn the heatmap off" onChange={() => props.onClose()} />
+              <button class="iconbtn heat-x" aria-label="Close the settings" onClick={() => setOpen(false)}>
                 <Icon name="close" size={12} />
               </button>
             </div>
             <div class="heat-row">
-              <span class="heat-tabs">
-                <button class="tb" classList={{ on: tab() === 'general' }} onClick={() => setTab('general')}>
-                  General
-                </button>
-                <button class="tb" classList={{ on: tab() === 'interaction' }} onClick={() => setTab('interaction')}>
-                  Interaction
-                </button>
-                <button class="tb" classList={{ on: tab() === 'aggregate' }} onClick={() => setTab('aggregate')}>
-                  Aggregate{markets().length > 1 ? ` ${markets().length}` : ''}
-                </button>
-              </span>
+              <Tabs
+                class="heat-tabs"
+                items={[
+                  { id: 'general', label: 'General' },
+                  { id: 'interaction', label: 'Interaction' },
+                  { id: 'aggregate', label: `Aggregate${markets().length > 1 ? ` ${markets().length}` : ''}` },
+                ]}
+                value={tab()}
+                onChange={setTab}
+              />
             </div>
             <Show when={tab() === 'general'}>
               <Choice label="Resolution" value={settings().resolution} options={[['hd', 'HD'], ['sd', 'SD']] as const} set={(resolution) => change({ resolution })} tip="HD: a cell a row of the book, for lower timeframes. SD: four rows a cell, for higher ones" />
@@ -428,6 +450,13 @@ export function Heatmap(own: HeatmapProps) {
                 <span class="num">{Math.round(settings().opacity * 100)}%</span>
               </div>
               <Choice label="Draw" value={settings().show} options={[['heat', 'Heatmap'], ['profile', 'Book now'], ['both', 'Both']] as const} set={(show) => change({ show })} />
+              <Choice
+                label="Book sides"
+                value={settings().sides}
+                options={[['together', 'Together'], ['apart', 'Apart'], ['bids', 'Bids'], ['asks', 'Asks']] as const}
+                set={(sides) => change({ sides })}
+                tip="Together: bids and asks summed in the colormap. Apart: bids and asks in their own colours. Bids or Asks: that side alone"
+              />
               <div class="heat-row" data-tip="The book now's bids and asks: the candles' colours, following the theme, unless chosen here">
                 <span class="dim">Book colours</span>
                 <label class="heat-colour" data-tip="Bids' colour">
@@ -508,7 +537,9 @@ export function Heatmap(own: HeatmapProps) {
           const n = () => h().times.length;
           const width = () => (n() === 5 ? 340 : 252);
           const left = () => Math.min(c().x + 16, props.box.clientWidth - width() - 8);
-          const top = () => Math.max(4, Math.min(c().y + 16, props.box.clientHeight - (n() === 5 ? 230 : 176)));
+          const tall = () => (n() === 5 ? 230 : 176);
+          // Under a finger it opens above it, where the hand does not cover it.
+          const top = () => Math.max(4, Math.min(c().finger && c().y - tall() - 40 >= 4 ? c().y - tall() - 40 : c().y + (c().finger ? 40 : 16), props.box.clientHeight - tall()));
           const mid = () => Math.floor(n() / 2);
           const away = () => (h().mid > 0 ? ((h().prices[mid()]! + h().step / 2) / h().mid - 1) * 100 : 0);
           const digits = () => decimalsOf(h().step);
@@ -529,9 +560,13 @@ export function Heatmap(own: HeatmapProps) {
                       <span class="dim price">{formatPrice(h().prices[r()]!, digits())}</span>
                       <For each={row}>
                         {(v, i) => {
-                          const s = h().shades[r()]![i()]!;
+                          const shade = h().shades[r()]![i()]!;
+                          // Apart, a bid's colour is from the bids' ramp and an ask's (256 on) from the asks'.
+                          const apart = settings().sides === 'apart';
+                          const s = shade % 256;
+                          const colour = shade < 0 ? undefined : css((apart ? sideColors()[shade >= 256 ? 1 : 0]! : colors())[s]!);
                           return (
-                            <span class="heat-cell" classList={{ mid: r() === mid() && i() === mid(), lit: s > 170 }} style={{ background: s >= 0 ? css(colors()[s]!) : undefined }}>
+                            <span class="heat-cell" classList={{ mid: r() === mid() && i() === mid(), lit: s > 170 }} style={{ background: colour }}>
                               {v > 0 ? unit(v) : '·'}
                             </span>
                           );

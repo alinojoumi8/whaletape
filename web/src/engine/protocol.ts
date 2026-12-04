@@ -117,14 +117,16 @@ export type ChartEvent =
   | { type: 'paneWeights'; value: string }
   | { type: 'footprintTable'; value: number }
   | { type: 'autoScale'; value: boolean }
-  | { type: 'alertMoved'; id: number; price: number };
+  | { type: 'alertMoved'; id: number; price: number }
+  /** Liquidations the page is to read and pass back: exchanges besides Binance and Bybit, for a coin the server does not follow. */
+  | { type: 'liquidationsDirect'; markets: string[] };
 
 export interface ChartStatus {
   loading: boolean;
   error: string | null;
   bars: number;
   /** Stored partitions, or the exchange's REST API for a market nobody archived. */
-  source: 'archive' | 'exchange' | 'ratio' | null;
+  source: 'archive' | 'exchange' | 'ratio' | 'trades' | null;
   live: LiveStatus;
   /** Through the tradoor server, because this network blocks the exchange. */
   relayed: boolean;
@@ -331,7 +333,7 @@ export type ToWorker =
   | { t: 'depth'; id: string; bars: number }
   | { t: 'hidden'; id: string; value: string }
   | { t: 'studyStyles'; id: string; value: string }
-  | { t: 'log'; id: string; value: boolean }
+  | { t: 'log'; id: string; value: number }
   /** A TPO period — `1d`, `london`, `custom`… — drawn as profiles of the loaded bars. Empty: candles. */
   | { t: 'tpo'; id: string; value: string }
   /** TPO options, `key=value;key=value`. */
@@ -388,6 +390,7 @@ export type ToWorker =
   | { t: 'loseGpu'; id: string; ms: number }
   /** The ticker's perpetual on each exchange that lists it, for the liquidation feed. */
   | { t: 'liquidationMarkets'; id: string; markets: string[] }
+  | { t: 'liquidated'; id: string; usd: number; long: boolean; venue: string }
   | { t: 'call'; req: number; name: CallName; args: unknown };
 
 export type FromWorker =

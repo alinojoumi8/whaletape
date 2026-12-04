@@ -11,6 +11,7 @@ import { formatDateTime, formatHm, timeZone, zoneLabel } from '../lib/timezone';
 import type { EconPanelState } from '../workspace/model';
 import { patchPanel } from '../workspace/store';
 import { tl } from '../lib/i18n';
+import { Segmented } from '../components/controls';
 
 const SETTLED_MS = 60_000;
 const WAITING_MS = 15_000;
@@ -160,12 +161,14 @@ export function EconPanel(props: { panel: EconPanelState }) {
         )}
       </Show>
       <div class="toolbar">
-        <button class="tb" classList={{ on: scope() === 'all' }} data-tip="CPI, PPI, the FOMC, jobs, retail sales, PMIs, PCE and GDP" onClick={() => setScope('all')}>
-          {tl('All')}
-        </button>
-        <button class="tb" classList={{ on: scope() === 'core' }} data-tip="Only the three releases markets wait for" onClick={() => setScope('core')}>
-          CPI, PPI, FOMC
-        </button>
+        <Segmented
+          items={[
+            { id: 'all', label: tl('All'), tip: 'CPI, PPI, the FOMC, jobs, retail sales, PMIs, PCE and GDP' },
+            { id: 'core', label: 'CPI, PPI, FOMC', tip: 'Only the three releases markets wait for' },
+          ]}
+          value={scope()}
+          onChange={setScope}
+        />
         <span class="spacer" />
         <Show when={pending() > 0 && events() !== null}>
           <span class="ec-note">{tl('Reading')} {pending()} {tl('more days')}</span>

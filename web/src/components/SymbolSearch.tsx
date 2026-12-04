@@ -6,12 +6,14 @@
 import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, onMount, Show } from 'solid-js';
 import { call } from '../engine/client';
 import { catalog, errorText, type Product } from '../lib/api';
+import { lastOf, watchDay } from '../lib/day-feed';
 import { formatPct, formatPrice, formatTurnover, priceDecimals } from '../lib/format';
 import { ExchangeLogo, exchangeOfVenue, LIVE_EXCHANGES, type ExchangeId } from '../lib/exchanges';
 import { isChartMarket, isMarket, ratioOf, symbolOf, venueLabel } from '../lib/markets';
 import { CATEGORIES, inCategory, popularity, rank, type Category, type Kind, type Sort } from '../lib/symbol-rank';
 import { tl, tlf } from '../lib/i18n';
 import { Icon } from '../lib/icons';
+import { Tabs } from './controls';
 
 const EXCHANGE_IDS = LIVE_EXCHANGES.map((e) => e.id);
 
@@ -29,6 +31,15 @@ const QUOTES = new Set(['USDT', 'USDC', 'USD', 'BUSD', 'FDUSD', 'TUSD', 'DAI', '
  * filtering only it, and the best of each made into one market priced in the
  * other. Null unless both sides find a market, and neither is a bare quote.
  */
+/** How many of the first rows stream their price while the search is open. */
+const LIVE_ROWS = 25;
+
+/** A market this page streams (a watchlist's, a chart's day) shows its price live; the others, the catalogue's. */
+const priceOf = (p: Product): number | null => {
+  const last = lastOf(p.market);
+  return last?.live ? last.close : p.lastPrice;
+};
+
 function ratio(products: readonly Product[], query: string): [Product, Product] | null {
   const sides = query.split('/');
   if (sides.length !== 2) return null;
@@ -70,7 +81,9 @@ export function SymbolSearch(props: {
   const [venuesOpen, setVenuesOpen] = createSignal(false);
   const [shown, setShown] = createSignal(PAGE);
   const [cursor, setCursor] = createSignal(0);
-  const [markets] = createResource(() => catalog());
+  // What the page holds at once, then the server's latest prices once they come (lib/catalog-wire).
+  const [markets, { mutate }] = createResource(() => catalog());
+  void catalog(true).then((c) => markets.latest !== c && mutate(c), () => {});
   const products = () => (markets.state === 'ready' ? markets()!.products : []);
   const pop = createMemo(() => popularity(products()));
   const rows = createMemo(() => rank(products(), query(), kind(), exchange(), sort(), pop(), EXCHANGE_IDS, category()));
@@ -89,6 +102,27 @@ export function SymbolSearch(props: {
   const picked = () => LIVE_EXCHANGES.find((x) => x.id === exchange());
   /** The rows drawn: a page or more of every match. */
   const visible = createMemo(() => rows().slice(0, shown()));
+  // The first rows' prices stream while the search is open, a moment after the list settles
+  // (typing churns it); the catalogue's are minutes old. One socket per exchange carries them.
+  const live = new Map<string, () => void>();
+  let settle: ReturnType<typeof setTimeout> | undefined;
+  createEffect(
+    on(
+      () => visible().slice(0, LIVE_ROWS).map((p) => p.market).join(),
+      (list) => {
+        clearTimeout(settle);
+        settle = setTimeout(() => {
+          const want = new Set(list.split(','));
+          for (const [m, off] of live) if (!want.has(m)) (off(), live.delete(m));
+          for (const m of want) if (m && !live.has(m)) live.set(m, watchDay(m, () => {}));
+        }, 300);
+      },
+    ),
+  );
+  onCleanup(() => {
+    clearTimeout(settle);
+    for (const off of live.values()) off();
+  });
   const more = () => rows().length > shown();
   const onScroll = () => {
     if (more() && list.scrollTop + list.clientHeight > list.scrollHeight - 400) setShown((s) => s + PAGE);
@@ -207,15 +241,7 @@ export function SymbolSearch(props: {
           </button>
         </header>
         <nav class="ss-groups">
-          <div class="ss-tabs">
-            <For each={categories()}>
-              {(c) => (
-                <button classList={{ on: category() === c.id }} onClick={() => setCategory(c.id)}>
-                  {tl(c.label)}
-                </button>
-              )}
-            </For>
-          </div>
+          <Tabs class="ss-tabs" items={categories().map((c) => ({ id: c.id, label: tl(c.label) }))} value={category()} onChange={setCategory} />
           <button class="ss-venue" classList={{ on: venuesOpen(), picked: !!picked() }} aria-expanded={venuesOpen()} aria-label={picked()?.name ?? tl('All exchanges')} onClick={() => setVenuesOpen((o) => !o)}>
             <Show when={picked()} fallback={<Icon name="filter" size={13} />}>
               {(x) => <ExchangeLogo exchange={x()} size={15} />}
@@ -283,7 +309,7 @@ export function SymbolSearch(props: {
                       <span class="badge" classList={{ bull: p.kind === 'perp' }}>
                         {p.kind.toUpperCase()}
                       </span>
-                      <span class="col num muted">{formatPrice(p.lastPrice, p.priceDecimals ?? priceDecimals(p.lastPrice))}</span>
+                      <span class="col num muted">{formatPrice(priceOf(p), p.priceDecimals ?? priceDecimals(priceOf(p)))}</span>
                       <span class="col s num" classList={{ bull: (p.changePct ?? 0) > 0, bear: (p.changePct ?? 0) < 0 }}>
                         {formatPct(p.changePct)}
                       </span>

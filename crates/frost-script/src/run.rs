@@ -12,7 +12,7 @@ use std::rc::Rc;
 use crate::compile::{math, Ex, Field, Fmt, Keep, ListOp, Order, Program, Ret, Run, Series, ShapeOp, Target, Tx};
 use crate::strategy::{Broker, Report, Signals};
 use crate::syntax::{At, Op};
-use crate::{Bars, BoxArt, Candles, Cell, Error, Fill, LabelArt, LineArt, Mark, Output, Plot, Table, MAX_AHEAD, MAX_BOXES, MAX_LABELS, MAX_LINES, MAX_LIST, MAX_LOOKBACK, MAX_LOOP, MAX_MARKETS, MAX_STEPS, TABLE_COLUMNS, TABLE_ROWS};
+use crate::{Bars, BoxArt, Candles, Cell, Alerted, Error, Fill, LabelArt, LineArt, Mark, Output, Plot, Table, MAX_AHEAD, MAX_BOXES, MAX_LABELS, MAX_LINES, MAX_LIST, MAX_LOOKBACK, MAX_LOOP, MAX_MARKETS, MAX_STEPS, TABLE_COLUMNS, TABLE_ROWS};
 use tradoor_core::format::fixed;
 use tradoor_core::num::Within;
 use tradoor_core::time::{civil, month_index, week_index, weekday, year_of, DAY};
@@ -590,6 +590,10 @@ struct Machine<'a> {
     past: Vec<VecDeque<f64>>,
     states: Vec<State>,
     steps: u64,
+    /// Steps a run may take.
+    limit: u64,
+    /// Each alert's text where it held on the newest bar.
+    alerts: Vec<Option<String>>,
     plots: Vec<Vec<f64>>,
     plot_colors: Vec<Option<Vec<u32>>>,
     candles: Option<Vec<[f64; 4]>>,
@@ -619,12 +623,14 @@ pub fn interval_of(bars: &Bars) -> f64 {
     gaps.get(gaps.len() / 2).copied().unwrap_or(NA)
 }
 
-pub fn run(p: &Program, bars: &Bars, decimals: u8) -> Result<Output, Error> {
-    run_with(p, bars, decimals, None).map(|(out, _)| out)
+/// Run, ending with an error past `limit` steps (at most `MAX_STEPS`).
+pub fn run(p: &Program, bars: &Bars, decimals: u8, limit: u64) -> Result<Output, Error> {
+    run_with(p, bars, decimals, None, limit).map(|(out, _)| out)
 }
 
 /// Run as a strategy: its orders filled by `broker` as the bars go by.
-pub fn run_with<'a>(p: &Program, bars: &'a Bars<'a>, decimals: u8, broker: Option<Broker<'a>>) -> Result<(Output, Option<Report>), Error> {
+pub fn run_with<'a>(p: &Program, bars: &'a Bars<'a>, decimals: u8, broker: Option<Broker<'a>>, limit: u64) -> Result<(Output, Option<Report>), Error> {
+    let limit = limit.min(MAX_STEPS);
     let n = bars.len();
     let interval = interval_of(bars);
     let empty: Rc<str> = Rc::from("");
@@ -641,6 +647,8 @@ pub fn run_with<'a>(p: &Program, bars: &'a Bars<'a>, decimals: u8, broker: Optio
         past: vec![VecDeque::new(); p.nums],
         states: p.sites.iter().map(|k| State::new(*k)).collect(),
         steps: 0,
+        limit,
+        alerts: vec![None; p.alerts.len()],
         plots: vec![vec![NA; n]; p.plots.len()],
         plot_colors: p.plots.iter().map(|s| s.per_bar.then(|| vec![0; n])).collect(),
         candles: p.candles.as_ref().map(|_| vec![[NA; 4]; n]),
@@ -706,7 +714,7 @@ pub fn run_with<'a>(p: &Program, bars: &'a Bars<'a>, decimals: u8, broker: Optio
     let boxes = m.shapes.boxes.into_iter().map(|(_, b)| b).filter(|b| ok(&[b.x1, b.y1, b.x2, b.y2])).map(|b| BoxArt { x1: reach(b.x1), x2: reach(b.x2), ..b }).collect();
     let table = (!m.cells.is_empty()).then_some(Table { down: p.table.0, across: p.table.1, cells: m.cells });
     let report = m.broker.map(|b| b.finish(bars));
-    Ok((Output { own_pane: p.own_pane, plots, candles, fills, marks, backgrounds: m.backgrounds, bar_colors: m.bar_colors, lines, labels, boxes, table, wanted: m.wanted.iter().map(|w| w.to_string()).collect(), read: bars.others.iter().zip(&m.read).filter(|(_, r)| **r).map(|(o, _)| o.market.to_string()).collect(), overlay: p.overlay, title: p.title.clone() }, report))
+    Ok((Output { own_pane: p.own_pane, plots, candles, fills, marks, backgrounds: m.backgrounds, bar_colors: m.bar_colors, lines, labels, boxes, table, wanted: m.wanted.iter().map(|w| w.to_string()).collect(), read: bars.others.iter().zip(&m.read).filter(|(_, r)| **r).map(|(o, _)| o.market.to_string()).collect(), overlay: p.overlay, title: p.title.clone(), alerts: p.alerts.iter().zip(m.alerts).map(|(&mark, text)| Alerted { mark, text }).collect() }, report))
 }
 
 /// `v` as a text: a whole number bare, else up to eight decimals with no zeros left over.
@@ -724,7 +732,7 @@ pub(crate) fn plain(v: f64) -> String {
 impl Machine<'_> {
     fn count(&mut self, steps: u64, at: Option<At>) -> Result<(), Error> {
         self.steps += steps;
-        if self.steps > MAX_STEPS {
+        if self.steps > self.limit {
             let message = "this script takes too long to work out: fewer loops, or shorter ones";
             return Err(at.map_or_else(|| Error::whole(message), |at| Error::at(at, message)));
         }
@@ -861,6 +869,19 @@ impl Machine<'_> {
                     let hit = truth(self.ex(e)?);
                     if let Some(cell) = self.marks.get_mut(*index).and_then(|m| m.get_mut(self.i)) {
                         *cell = hit;
+                    }
+                }
+                Run::Alert(which, mark, e, text) => {
+                    let hit = truth(self.ex(e)?);
+                    if let Some(cell) = self.marks.get_mut(*mark).and_then(|m| m.get_mut(self.i)) {
+                        *cell = hit;
+                    }
+                    // Its text is worked out only where it is told: on the newest bar.
+                    if hit && self.i + 1 == self.n {
+                        let text = self.tx(text)?.to_string();
+                        if let Some(slot) = self.alerts.get_mut(*which) {
+                            *slot = Some(text);
+                        }
                     }
                 }
                 Run::Background(index, e) => {

@@ -25,8 +25,10 @@ const DAY_MS = 86_400_000;
 const SAVE_KEY = 'days';
 /** Saved days older than this are dropped: their close is no longer worth a glance. */
 const KEPT_MS = 7 * DAY_MS;
-/** Trades come in bursts: a market's figures are redrawn this often at most. */
-const TRADE_MS = 250;
+/** Trades come in bursts: a market's figures are redrawn this often at most. Each redraw
+ *  costs the page a style, a layout and a paint; a list of busy markets on a wild day
+ *  added up to a hundred a second at 250. */
+const TRADE_MS = 500;
 
 function saved(): Record<string, Day> {
   try {

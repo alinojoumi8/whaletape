@@ -6,7 +6,7 @@
  * Every operation here mutates a draft; the store clones, applies and
  * reconciles, so the tree functions stay plain and testable.
  */
-import { DEFAULT_MARKET, isChartMarket, isMarket } from '../lib/markets';
+import { DEFAULT_MARKET, isChartMarket, isMarket, VENUES, type Venue } from '../lib/markets';
 import { readStyles, type StudyStyles } from '../lib/study-style';
 import { FLAGS, isSection, SECTION_NAME_MAX, sectionName } from '../lib/watchlist';
 
@@ -86,6 +86,10 @@ export interface ChartPanelState extends PanelBase {
   /** How its studies and layers draw, where changed; see lib/study-style. */
   studyStyles: StudyStyles;
   log: boolean;
+  /** The price pane upside down. */
+  invert?: boolean;
+  /** The price scale at the chart's left edge. */
+  axisLeft?: boolean;
   /** `price:3,pct:1`. */
   paneWeights: string;
   /** TPO period — see TPO_SPLITS — drawn in place of candles; empty, candles. */
@@ -114,6 +118,10 @@ export interface ChartPanelState extends PanelBase {
   legendShut: boolean;
   /** Stoch RSI in a pane of its own rather than in RSI's. */
   pctApart?: boolean;
+  /** Lower panes folded to their legend's height, by group: `oi,cvd`. */
+  paneShut?: string;
+  /** The one pane over the others, which fold to their legends. */
+  paneMax?: string;
   /** A line through the closes in place of the candles. */
   line?: boolean;
   /** The order book heatmap under the candles, and its settings, `key=value;…` (lib/heatmap). */
@@ -137,6 +145,8 @@ export interface WatchlistPanelState extends PanelBase {
   collapsed: string[];
   /** Colour flags by market. */
   flags: Record<string, string>;
+  /** False: the price's glow goes off at once rather than fading out. */
+  fade?: boolean;
 }
 
 export interface ValuesPanelState extends PanelBase {
@@ -175,6 +185,8 @@ export interface TapePanelState extends PanelBase {
   /** Orders smaller than this, in dollars, are left out. */
   minUsd: number;
   unit: SizeUnit;
+  /** Other exchanges whose trades of the same coin print here too (`bybit-perp`...). */
+  venues?: string[];
 }
 
 export interface FlowPanelState extends PanelBase {
@@ -183,7 +195,12 @@ export interface FlowPanelState extends PanelBase {
   coin: string;
   /** The coins' order along the toolbar, as dragged; the rest follow in the server's. */
   order: string[];
+  /** The table sorted by a column, most bought first (-1 most sold or Z–A); none in the server's order. */
+  sort?: { by: FlowSortKey; dir: 1 | -1 };
 }
+
+export type FlowSortKey = 'market' | 'minute' | 'h1' | 'h4' | 'h12' | 'day';
+const FLOW_SORT_KEYS: readonly FlowSortKey[] = ['market', 'minute', 'h1', 'h4', 'h12', 'day'];
 
 export interface WhalesPanelState extends PanelBase {
   type: 'whales';
@@ -432,8 +449,12 @@ function readPanel(id: string, raw: unknown): Panel | null {
     p.removed = str(raw.removed, '');
     p.studyStyles = readStyles(raw.studyStyles);
     p.log = raw.log === true;
+    p.invert = raw.invert === true || undefined;
+    p.axisLeft = raw.axisLeft === true || undefined;
     p.legendShut = raw.legendShut === true;
     p.pctApart = raw.pctApart === true;
+    p.paneShut = typeof raw.paneShut === 'string' && raw.paneShut.length < 200 ? raw.paneShut : undefined;
+    p.paneMax = typeof raw.paneMax === 'string' && raw.paneMax.length < 40 ? raw.paneMax : undefined;
     p.line = raw.line === true;
     p.heat = raw.heat === true;
     // Every setting and every exchange of Aggregate: some 300 characters, with room.
@@ -481,6 +502,7 @@ function readPanel(id: string, raw: unknown): Panel | null {
     const n = Number(raw.minUsd);
     if (Number.isFinite(n) && n >= 0) p.minUsd = n;
     if (p.type !== 'liquidations' && raw.unit === 'coins') p.unit = 'coins';
+    if (p.type === 'tape' && Array.isArray(raw.venues)) p.venues = raw.venues.filter((v: unknown) => VENUES.includes(v as Venue)).slice(0, 40);
     if (p.type === 'dom') {
       const ticks = Number(raw.ticks);
       if (Number.isInteger(ticks) && ticks >= 0 && ticks <= 100_000) p.ticks = ticks;
@@ -493,6 +515,8 @@ function readPanel(id: string, raw: unknown): Panel | null {
   } else if (p.type === 'flow') {
     if (typeof raw.coin === 'string' && /^[A-Z0-9]{1,20}$/.test(raw.coin)) p.coin = raw.coin;
     if (Array.isArray(raw.order)) p.order = [...new Set(raw.order.filter((c: unknown): c is string => typeof c === 'string' && /^[A-Z0-9]{1,20}$/.test(c)))].slice(0, 20);
+    const sort = raw.sort as { by?: unknown; dir?: unknown } | undefined;
+    if (isObj(sort) && FLOW_SORT_KEYS.includes(sort.by as FlowSortKey) && (sort.dir === 1 || sort.dir === -1)) p.sort = { by: sort.by as FlowSortKey, dir: sort.dir };
   } else if (p.type === 'whales' && typeof raw.cfg === 'string' && raw.cfg.length <= 600) {
     p.cfg = raw.cfg;
   } else if (p.type === 'signals') {

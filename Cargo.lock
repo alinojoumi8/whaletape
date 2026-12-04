@@ -2628,7 +2628,7 @@ dependencies = [
 
 [[package]]
 name = "tradoor-backfill"
-version = "0.10.0"
+version = "0.10.11"
 dependencies = [
  "anyhow",
  "clap",
@@ -2644,7 +2644,7 @@ dependencies = [
 
 [[package]]
 name = "tradoor-codec"
-version = "0.10.0"
+version = "0.10.11"
 dependencies = [
  "flate2",
  "serde",
@@ -2653,25 +2653,25 @@ dependencies = [
 
 [[package]]
 name = "tradoor-core"
-version = "0.10.0"
+version = "0.10.11"
 
 [[package]]
 name = "tradoor-footprint-wasm"
-version = "0.10.0"
+version = "0.10.11"
 dependencies = [
  "tradoor-core",
 ]
 
 [[package]]
 name = "tradoor-frost-script"
-version = "0.10.0"
+version = "0.10.11"
 dependencies = [
  "tradoor-core",
 ]
 
 [[package]]
 name = "tradoor-frost-script-wasm"
-version = "0.10.0"
+version = "0.10.11"
 dependencies = [
  "tradoor-core",
  "tradoor-frost-script",
@@ -2679,14 +2679,15 @@ dependencies = [
 
 [[package]]
 name = "tradoor-heatmap-wasm"
-version = "0.10.0"
+version = "0.10.11"
 dependencies = [
  "tradoor-codec",
+ "tradoor-core",
 ]
 
 [[package]]
 name = "tradoor-ingest"
-version = "0.10.0"
+version = "0.10.11"
 dependencies = [
  "reqwest",
  "serde",
@@ -2702,7 +2703,7 @@ dependencies = [
 
 [[package]]
 name = "tradoor-recorder"
-version = "0.10.0"
+version = "0.10.11"
 dependencies = [
  "anyhow",
  "clap",
@@ -2718,24 +2719,34 @@ dependencies = [
 
 [[package]]
 name = "tradoor-render"
-version = "0.10.0"
+version = "0.10.11"
+dependencies = [
+ "tradoor-core",
+]
+
+[[package]]
+name = "tradoor-rules-wasm"
+version = "0.10.11"
 dependencies = [
  "tradoor-core",
 ]
 
 [[package]]
 name = "tradoor-server"
-version = "0.10.0"
+version = "0.10.11"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "brotli",
  "clap",
  "deadpool-postgres",
  "flate2",
  "futures-util",
  "getrandom 0.3.4",
+ "libc",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -2755,7 +2766,7 @@ dependencies = [
 
 [[package]]
 name = "tradoor-store"
-version = "0.10.0"
+version = "0.10.11"
 dependencies = [
  "refinery",
  "serde_json",
@@ -2771,7 +2782,7 @@ dependencies = [
 
 [[package]]
 name = "tradoor-trade"
-version = "0.10.0"
+version = "0.10.11"
 dependencies = [
  "k256",
  "sha3",
@@ -2779,14 +2790,14 @@ dependencies = [
 
 [[package]]
 name = "tradoor-trade-wasm"
-version = "0.10.0"
+version = "0.10.11"
 dependencies = [
  "tradoor-trade",
 ]
 
 [[package]]
 name = "tradoor-venues"
-version = "0.10.0"
+version = "0.10.11"
 dependencies = [
  "serde",
  "serde_json",
@@ -2796,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "tradoor-wasm"
-version = "0.10.0"
+version = "0.10.11"
 dependencies = [
  "js-sys",
  "tradoor-codec",

@@ -125,18 +125,26 @@ pub struct Footprint {
     open: Mutex<HashMap<String, BTreeMap<i64, Bar>>>,
     /// Markets whose past is being read back, once a run (footprint_lighter).
     filling: Mutex<std::collections::HashSet<String>>,
+    /// The same prints as one-second bars (seconds.rs).
+    seconds: crate::seconds::Seconds,
 }
 
 impl Footprint {
     pub fn start(pool: deadpool_postgres::Pool, doh: Arc<Doh>, hub: Arc<TradeHub>) -> Arc<Self> {
-        let it = Arc::new(Self { pool, doh, open: Mutex::new(HashMap::new()), filling: Mutex::new(std::collections::HashSet::new()) });
+        let it = Arc::new(Self {
+            pool,
+            doh,
+            open: Mutex::new(HashMap::new()),
+            filling: Mutex::new(std::collections::HashSet::new()),
+            seconds: Default::default(),
+        });
         let listener = it.clone();
         hub.register(
             "footprint",
             Arc::new(move |t: &NormalizedTrade| {
                 let Some(tick) = tick_of(&t.market) else { return };
                 let at = if t.venue == Venue::LighterPerp { t.at } else { now_ms() };
-                listener.record(&t.market, tick, t.price, t.qty, t.buy, at);
+                listener.record(&t.market, tick, t.price, t.qty, t.buy, at, t.at);
                 if t.venue == Venue::LighterPerp {
                     if let Some(id) = t.lighter_id {
                         if listener.to_fill(&t.market) {
@@ -163,10 +171,12 @@ impl Footprint {
     }
 
     /// One trade, counted to the level its price falls in.
-    fn record(&self, market: &str, tick: f64, price: f64, qty: f64, buy: bool, at: i64) {
+    fn record(&self, market: &str, tick: f64, price: f64, qty: f64, buy: bool, at: i64, exchange_at: i64) {
         if !(price.is_finite() && price > 0.0 && qty.is_finite() && qty > 0.0) {
             return;
         }
+        // Seconds at the exchange's time, as the chart's stream stamps them.
+        self.seconds.add(market, if exchange_at > 0 { exchange_at } else { at }, price, qty, buy);
         let Ok(mut open) = self.open.lock() else { return };
         let minute = at - at.rem_euclid(60_000);
         open.entry(market.to_string()).or_default().entry(minute).or_default().add((price / tick).floor() as i64, qty, buy);
@@ -177,10 +187,20 @@ impl Footprint {
         self.filling.lock().is_ok_and(|mut f| f.insert(market.to_string()))
     }
 
-    /// Flush finished footprint minutes to Postgres on graceful shutdown.
+    /// Flush finished footprint minutes and second bars to Postgres on graceful shutdown.
     pub async fn flush(&self) {
         if let Err(e) = flush(self).await {
             tracing::warn!(error = %e, "flushing footprint minutes on shutdown");
+        }
+        let seconds = self.seconds.take(now_ms());
+        if !seconds.is_empty() {
+            let written = match self.pool.get().await {
+                Ok(client) => crate::seconds::flush(&client, &seconds).await,
+                Err(e) => Err(e.into()),
+            };
+            if let Err(e) = written {
+                tracing::warn!(error = %e, "flushing seconds on shutdown");
+            }
         }
     }
 }
@@ -193,6 +213,16 @@ async fn keep(it: Arc<Footprint>) {
         if let Err(e) = flush(&it).await {
             tracing::warn!(error = %e, "writing footprint minutes");
         }
+        let seconds = it.seconds.take(now_ms());
+        if !seconds.is_empty() {
+            let written = match it.pool.get().await {
+                Ok(client) => crate::seconds::flush(&client, &seconds).await,
+                Err(e) => Err(e.into()),
+            };
+            if let Err(e) = written {
+                tracing::warn!(error = %e, "writing seconds");
+            }
+        }
         if trimmed.elapsed() >= Duration::from_secs(3_600) {
             trimmed = Instant::now();
             let cutoff = now_ms() - KEPT_MS;
@@ -200,6 +230,9 @@ async fn keep(it: Arc<Footprint>) {
                 Ok(client) => {
                     if let Err(e) = client.execute("DELETE FROM footprint_minute WHERE minute < $1", &[&cutoff]).await {
                         tracing::warn!(error = %e, "trimming footprint minutes");
+                    }
+                    if let Err(e) = client.execute("DELETE FROM second_bars WHERE minute < $1", &[&(now_ms() - crate::seconds::KEPT_MS)]).await {
+                        tracing::warn!(error = %e, "trimming seconds");
                     }
                 }
                 Err(e) => tracing::warn!(error = %e, "trimming footprint minutes"),
@@ -305,13 +338,14 @@ mod tests {
             doh: crate::dns::Doh::new().unwrap(),
             open: Mutex::new(HashMap::new()),
             filling: Mutex::new(std::collections::HashSet::new()),
+            seconds: Default::default(),
         };
         let at = 1_800_000_000_000;
-        it.record("binance-perp:BTCUSDT", 1.0, 84_000.7, 0.5, true, at);
-        it.record("binance-perp:BTCUSDT", 1.0, 84_000.2, 0.25, false, at + 500);
-        it.record("binance-perp:BTCUSDT", 1.0, 84_003.0, 1.5, true, at + 1_000);
+        it.record("binance-perp:BTCUSDT", 1.0, 84_000.7, 0.5, true, at, at);
+        it.record("binance-perp:BTCUSDT", 1.0, 84_000.2, 0.25, false, at + 500, at + 500);
+        it.record("binance-perp:BTCUSDT", 1.0, 84_003.0, 1.5, true, at + 1_000, at + 1_000);
         // The next minute is a column of its own.
-        it.record("binance-perp:BTCUSDT", 1.0, 84_010.0, 2.0, true, at + 61_000);
+        it.record("binance-perp:BTCUSDT", 1.0, 84_010.0, 2.0, true, at + 61_000, at + 61_000);
 
         let open = it.open.lock().unwrap();
         let bars = open.get("binance-perp:BTCUSDT").unwrap();

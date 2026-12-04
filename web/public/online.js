@@ -68,6 +68,22 @@
     set('chats', n(t.alertChats));
     set('alerts-active', n(t.activeAlerts));
     set('alerts-sent', typeof t.alertsSent === 'number' ? `${n(t.alertsSent)} · ${n(t.alertsSentToday)}` : '–');
+    const d = s.discord ?? {};
+    set('dc-bot', d.bot ? '● bot on' : '● no bot set up', d.bot ? 'ok' : 'warn');
+    set('dc-accounts', typeof d.accounts === 'number' ? `${n(d.accounts)} · ${n(d.browsers)}` : '–');
+    set('dc-signins', n(d.signIns));
+    set('dc-on', n(d.on));
+    set('dc-new', n(d.newToday));
+    set('dc-sent', typeof d.sent === 'number' ? `${n(d.sent)} · ${n(d.sentToday)}` : '–');
+    set('dc-failed', n(d.failedToday), d.failedToday ? 'warn' : '');
+    const w = s.push ?? {};
+    set('wp-state', w.running ? '● running' : '● not running', w.running ? 'ok' : 'warn');
+    set('wp-devices', typeof w.devices === 'number' ? `${n(w.devices)} · ${n(w.browsers)}` : '–');
+    set('wp-kinds', typeof w.devices === 'number' ? `${n(w.apple)} · ${n(w.android)} · ${n(w.desktop)}` : '–');
+    set('wp-on', n(w.on));
+    set('wp-new', n(w.newToday));
+    set('wp-sent', typeof w.sent === 'number' ? `${n(w.sent)} · ${n(w.sentToday)}` : '–');
+    set('wp-failed', typeof w.failedToday === 'number' ? `${n(w.failedToday)} · ${n(w.expiredToday)}` : '–', w.failedToday ? 'warn' : '');
     const v = s.server ?? {};
     const db = v.db ?? {};
     set('state', db.ok ? '● ok' : '● database not answering', db.ok ? 'ok' : 'bad');
@@ -84,14 +100,117 @@
     set('fx-public', n(fx.public));
     set('fx-new', n(fx.newToday));
     set('fx-removed', n(fx.removed), fx.removed ? 'warn' : '');
+    graph(u.history ?? [], u.sampleMs ?? 300_000, s.now ?? Date.now());
+    days(s.notifyDays);
     if (!announced) void announcement();
-    // Folded and not read yet: how many there are, from the counts.
-    if (!scriptsRead) set('fx-summary', typeof fx.total === 'number' ? `${n(fx.total)} ${fx.total === 1 ? 'script' : 'scripts'}: open to read them` : 'The scripts');
   }
 
-  // ---- Frost Script moderation: every script, the last changed first.
+  // ---- the graph: the most on screen at once in each five minutes, the last day.
+  const SVG = 'http://www.w3.org/2000/svg';
+  const svg = (tag, attrs) => {
+    const e = document.createElementNS(SVG, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, String(v));
+    return e;
+  };
+  let points = [];
+  function graph(history, step, now) {
+    const box = $('graph');
+    const W = 700, H = 150, top = 8, bottom = 18, left = 30;
+    const from = now - 86_400_000;
+    points = history.filter((p) => p[0] >= from - step);
+    const most = Math.max(4, ...points.map((p) => p[1]));
+    // A round top for the scale: 4, 5, 10, 20, 25, 50…
+    const nice = [1, 2, 2.5, 5, 10].map((m) => m * 10 ** Math.floor(Math.log10(most))).find((v) => v >= most) ?? most;
+    const x = (at) => left + ((at - from) / 86_400_000) * (W - left);
+    const y = (v) => top + (1 - v / nice) * (H - top - bottom);
+    const parts = [];
+    for (let i = 0; i <= 4; i++) {
+      const v = (nice * i) / 4;
+      parts.push(svg('line', { class: 'grid', x1: left, x2: W, y1: y(v), y2: y(v) }));
+      const t = svg('text', { x: left - 6, y: y(v) + 3, 'text-anchor': 'end' });
+      t.textContent = Number.isInteger(v) ? String(v) : v.toFixed(1);
+      parts.push(t);
+    }
+    // An hour mark every six hours, on the hour.
+    const hour = 3_600_000;
+    for (let at = Math.ceil(from / (6 * hour)) * 6 * hour; at <= now; at += 6 * hour) {
+      parts.push(svg('line', { class: 'grid', x1: x(at), x2: x(at), y1: top, y2: H - bottom }));
+      const t = svg('text', { x: x(at), y: H - 4, 'text-anchor': 'middle' });
+      t.textContent = clock(at);
+      parts.push(t);
+    }
+    if (points.length) {
+      // Gaps of more than a sample (a restart) are left as gaps.
+      let d = '';
+      let area = '';
+      let run = [];
+      const flush = () => {
+        if (!run.length) return;
+        d += run.map((p, i) => `${i ? 'L' : 'M'}${x(Math.max(p[0], from)).toFixed(1)},${y(p[1]).toFixed(1)}`).join('');
+        area += `M${x(Math.max(run[0][0], from)).toFixed(1)},${y(0)}` + run.map((p) => `L${x(Math.max(p[0], from)).toFixed(1)},${y(p[1]).toFixed(1)}`).join('') + `L${x(Math.max(run[run.length - 1][0], from)).toFixed(1)},${y(0)}Z`;
+        run = [];
+      };
+      for (const p of points) {
+        if (run.length && p[0] - run[run.length - 1][0] > step * 1.5) flush();
+        run.push(p);
+      }
+      flush();
+      parts.push(svg('path', { class: 'area', d: area }), svg('path', { class: 'line', d, 'vector-effect': 'non-scaling-stroke' }));
+      const last = points[points.length - 1];
+      parts.push(svg('circle', { class: 'dot', cx: x(last[0]), cy: y(last[1]), r: 2.5 }));
+    } else {
+      const t = svg('text', { x: (W + left) / 2, y: H / 2, 'text-anchor': 'middle' });
+      t.textContent = 'No samples yet: one is kept every five minutes.';
+      parts.push(t);
+    }
+    box.replaceChildren(...parts);
+  }
+  $('graph').addEventListener('mousemove', (e) => {
+    if (!points.length) return;
+    const r = $('graph').getBoundingClientRect();
+    const frac = (e.clientX - r.left) / r.width;
+    const left = 30 / 700;
+    const at = Date.now() - 86_400_000 + ((frac - left) / (1 - left)) * 86_400_000;
+    const near = points.reduce((a, p) => (Math.abs(p[0] - at) < Math.abs(a[0] - at) ? p : a));
+    set('graph-tip', `${clock(near[0])}: ${n(near[1])} on screen at most`);
+  });
+  $('graph').addEventListener('mouseleave', () => set('graph-tip', 'The most on screen at once in each five minutes, the last 24 hours.'));
+
+  // ---- alert messages a day, per channel.
+  function days(rows) {
+    const body = $('nd-rows');
+    if (!Array.isArray(rows)) return body.replaceChildren(tr([['Not read.', 'zero', 4]]));
+    if (!rows.length) return body.replaceChildren(tr([['None sent this week.', 'zero', 4]]));
+    const label = (ms) => new Date(ms).toLocaleDateString('en-GB', { weekday: 'short', day: '2-digit', month: 'short', timeZone: 'UTC' });
+    const by = new Map();
+    for (const r of rows) {
+      if (!by.has(r.day)) by.set(r.day, {});
+      by.get(r.day)[r.channel] = r;
+    }
+    // Sent plain, refused and expired in yellow when there are any, nothing dim.
+    const of = (r, keys) => {
+      const vs = keys.map((k) => r?.[k] ?? 0);
+      const parts = vs.flatMap((v, i) => [...(i ? [el('span', 'zero', ' · ')] : []), el('span', !v ? 'zero' : i ? 'warn' : '', n(v))]);
+      return [parts];
+    };
+    body.replaceChildren(...[...by].sort((a, b) => b[0] - a[0]).map(([day, c]) => tr([[label(day)], of(c.telegram, ['sent']), of(c.discord, ['sent', 'failed']), of(c.push, ['sent', 'failed', 'expired'])])));
+  }
+  function tr(cells) {
+    const row = document.createElement('tr');
+    for (const [text, cls, span] of cells) {
+      const td = el('td', cls || '', Array.isArray(text) ? undefined : text);
+      if (Array.isArray(text)) td.append(...text);
+      if (span) td.colSpan = span;
+      row.append(td);
+    }
+    return row;
+  }
+
+  // ---- Frost Script moderation: private or public, the last changed first.
   let showing = 'all';
+  let kind = 'private';
   let scriptsRead = 0;
+  let scriptsAsked = 0;
   const admin = (path, init = {}) => fetch(path, { ...init, cache: 'no-store', headers: { authorization: `Bearer ${key}`, ...(init.body ? { 'content-type': 'application/json' } : {}) } });
   const el = (tag, cls, text) => {
     const e = document.createElement(tag);
@@ -103,24 +222,28 @@
 
   async function scripts() {
     scriptsRead = Date.now();
+    // Switched again before this answers: only the last asked is shown.
+    const asked = ++scriptsAsked;
     const list = $('fx-list');
-    const q = showing === 'all' ? '' : `?removed=${showing === 'removed'}`;
+    const q = `?public=${kind === 'public'}&removed=${showing === 'removed'}`;
     let res;
     try {
       res = await admin(`/api/admin/scripts${q}`);
     } catch {
       res = null;
     }
+    if (asked !== scriptsAsked) return;
     if (!res?.ok) {
       list.replaceChildren(el('div', 'empty', res ? `The server answered ${res.status}.` : 'No answer from the server.'));
       return;
     }
     const { scripts: rows } = await res.json();
-    const which = { all: 'scripts', live: 'live scripts', removed: 'removed scripts' }[showing];
+    if (asked !== scriptsAsked) return;
+    const which = `${showing === 'removed' ? 'removed ' : ''}${kind} scripts`;
     // The server gives the newest 300 at most.
     set('fx-summary', rows.length ? `${n(rows.length)} ${which}${rows.length >= 300 ? ', the newest 300' : ''}` : `No ${which}`);
     if (!rows.length) {
-      list.replaceChildren(el('div', 'empty', showing === 'removed' ? 'None removed.' : 'No scripts yet.'));
+      list.replaceChildren(el('div', 'empty', `No ${which}.`));
       return;
     }
     list.replaceChildren(...rows.map(row));
@@ -144,7 +267,8 @@
     const box = el('div', 'script');
     box.dataset.find = `${s.name} ${s.author} ${s.authorId} ${s.username ?? ''} ${s.about ?? ''}`.toLowerCase();
     const head = el('div', 'head');
-    head.append(el('span', 'name', s.name), el('span', s.public ? 'pub' : 'meta', s.public ? `public as @${s.username ?? '?'}` : 'private'), el('span', 'meta', `by ${s.author} · ${s.authorId} · ${when(s.updated)} · ${(s.size / 1024).toFixed(1)} kB · ${s.checks ? 'checks' : 'has a mistake'}`));
+    head.append(el('span', 'name', s.name), el('span', s.public ? 'pub' : 'meta', s.public ? `public as @${s.username ?? '?'}` : 'private'), el('span', 'meta', `by ${s.author} · ${s.authorId} · ${when(s.updated)} · ${(s.size / 1024).toFixed(1)} kB${s.checks ? ' · no mistakes' : ''}`));
+    if (!s.checks) head.append(el('span', 'mistake', 'has a mistake'));
     if (s.removed) head.append(el('span', 'gone', `removed${s.why ? `: ${s.why}` : ''}`));
     if (s.public) {
       const shown = el('a', 'meta', 'on the showcase ↗');
@@ -179,6 +303,7 @@
       acts.append(back);
     } else {
       const off = el('button', 'danger', 'Remove');
+      off.title = 'Hidden and run for no one, kept: its author sees why, and Restore brings it back';
       off.onclick = () => {
         const why = prompt(`Remove "${s.name}"? It is kept, and runs for no one. Why, for its author:`, '');
         if (why !== null) void act('remove', why);
@@ -186,6 +311,7 @@
       acts.append(off);
     }
     const del = el('button', 'danger', 'Delete');
+    del.title = 'Gone for good, for its author too: cannot be undone';
     del.onclick = () => {
       if (confirm(`Delete "${s.name}" for good? This cannot be undone.`)) void act('delete');
     };
@@ -304,12 +430,36 @@
       void scripts();
     });
   }
+  for (const b of document.querySelectorAll('[data-kind]')) {
+    b.addEventListener('click', () => {
+      kind = b.dataset.kind;
+      for (const x of document.querySelectorAll('[data-kind]')) x.classList.toggle('on', x === b);
+      void scripts();
+    });
+  }
   $('fx-refresh').addEventListener('click', () => void scripts());
   $('fx-find').addEventListener('input', find);
-  // Folded, the list is not read at all: opened, it is, and kept fresh while it stays open.
-  $('fx-fold').addEventListener('toggle', () => {
-    if ($('fx-fold').open && Date.now() - scriptsRead > 5_000) void scripts();
-  });
+
+  // ---- the sections, one shown at a time, kept in the address's #.
+  const TABS = ['dashboard', 'scripts', 'messenger'];
+  let tab = 'dashboard';
+  function open(name) {
+    tab = TABS.includes(name) ? name : 'dashboard';
+    for (const t of TABS) $(`tab-${t}`).hidden = t !== tab;
+    for (const b of document.querySelectorAll('[data-tab]')) {
+      b.classList.toggle('on', b.dataset.tab === tab);
+      b.setAttribute('aria-selected', String(b.dataset.tab === tab));
+    }
+    // A list is read only when its section is shown.
+    if (key && tab === 'scripts' && Date.now() - scriptsRead > 5_000) void scripts();
+  }
+  for (const b of document.querySelectorAll('[data-tab]')) {
+    b.addEventListener('click', () => {
+      history.replaceState(null, '', b.dataset.tab === 'dashboard' ? location.pathname : `#${b.dataset.tab}`);
+      open(b.dataset.tab);
+    });
+  }
+  open(location.hash.slice(1));
 
   async function read() {
     clearTimeout(timer);
@@ -333,7 +483,7 @@
       document.body.classList.add('stale');
       set('state', res ? `● the server answered ${res.status}` : '● no answer', 'bad');
     }
-    if (key && $('fx-fold').open && Date.now() - scriptsRead > 60_000) void scripts();
+    if (key && tab === 'scripts' && Date.now() - scriptsRead > 60_000) void scripts();
     if (key && $('ms-fold').open && Date.now() - messagesRead > 15_000) void messages();
     if (document.visibilityState === 'visible') timer = setTimeout(read, EVERY_MS);
   }

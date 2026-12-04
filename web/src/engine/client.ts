@@ -145,6 +145,9 @@ export function holdChart(panelId: string, handlers: SlotHandlers): HeldChart {
   return chart;
 }
 
+/** The engine slot a chart panel draws in, for a message to it from outside the panel. */
+export const chartSlot = (panelId: string): string | undefined => charts.get(panelId)?.id;
+
 /** The panel's chart is off screen: kept, paused, while the panel still exists; freed once it does not. */
 export function releaseChart(panelId: string, stillOpen: boolean): void {
   const chart = charts.get(panelId);

@@ -5,12 +5,14 @@
  */
 import init, { ChartEngine, LiveFeedEngine, bar_start, fold_candles, indicator_values, profile_spec, study_catalog, timeframe_info } from '../wasm/pkg/tradoor_wasm.js';
 import wasmUrl from '../wasm/pkg/tradoor_wasm_bg.wasm?url';
+import secondsUrl from './seconds.ts?worker&url';
 import { decimalsOf, MAX_PRICE_DECIMALS } from '../lib/format';
 import { demoHit } from '../lib/demo';
 import { PERP_MARKS, markIndex } from '../lib/mark-order';
 import { parseMarket, ratioLegs, type MarketRef } from '../lib/markets';
 import { concatCols, emptyCols, formingRows, intervalMs, lowerBound, openSeries, rangeCols, sameCols, sliceCols, type CandleSeries, type Cols, type Series } from './history';
 import type { RatioSeries } from './ratio';
+import type { TradeSeries } from './seconds';
 import { lacksUtcOf, marketInterval } from './intervals';
 import { nativeOf } from '../lib/native';
 import type { CallName, Calls, ChartEvent, ChartStatus, DailyBars, FormulaRun, FromWorker, IndicatorValues, PointerKind, StrategyDrawing, StudyDefinition, ToWorker } from './protocol';
@@ -26,6 +28,10 @@ import { OtherMarkets } from './others';
 
 /** Closed bars a chart opens with: enough for EMA 200 to settle, with room to scroll. */
 const CHART_BARS = 1_500;
+/** The forming bar goes into the engine no oftener than this, however many trades move it. */
+const LIVE_MS = 100;
+/** And on a footprint chart, whose cells come no oftener than twice a second, four times. */
+const FOOTPRINT_LIVE_MS = 250;
 /**
  * A chart of 15 minutes or shorter keeps an open world: its engine holds only
  * the bars about the view — the newest few thousand, back to the week's open
@@ -66,7 +72,9 @@ const GPU_GONE = 'graphics lost — reload to redraw';
 /** A closed bar REST has not vouched for yet is asked for again after these,
  *  the last repeating until it answers. */
 const ASK_MS = [4_000, 15_000, 30_000, 60_000];
-/** How late a price may go out when no frame is drawn to carry it. */
+/** How late a price may go out: on its own timer, not with each frame. The canvas moves ten
+ *  times a second; each figure the page writes costs it a style, a layout and a paint, and four
+ *  charts' headers at ten pegged a laptop on a busy day. */
 const PRICE_UNDRAWN_MS = 250;
 
 interface TfInfo {
@@ -173,6 +181,13 @@ const baseBars = (series: CandleSeries, tf: TfInfo, bars: number): number =>
 /** A chart's candles: one market's series, or one market priced in another. */
 async function openChartSeries(market: string, tf: TfInfo): Promise<CandleSeries> {
   const legs = ratioLegs(market);
+  // Seconds: Binance spot serves them back like any other length; anywhere else they are built from trades.
+  if (tf.base === '1s' && (legs || parseMarket(market)?.venue !== 'binance-spot')) {
+    if (legs) throw new Error('seconds are built from one market’s own trades, not a ratio');
+    // A file of its own, fetched with the first seconds chart: inlined, every visitor's worker carried it.
+    await import(/* @vite-ignore */ secondsUrl);
+    return (self as unknown as { tradoorSeconds: typeof import('./seconds').openTrades }).tradoorSeconds(market);
+  }
   if (!legs) return openSeries(market, tf.base, tf.interval);
   const [a, b] = await Promise.all(legs.map((leg) => openSeries(leg, tf.base, tf.interval)));
   const fold = (c: Cols) => fold_candles(tf.timeframe, c.time, c.open, c.high, c.low, c.close, c.volume, c.buy, Date.now()) as unknown as Cols;
@@ -239,6 +254,10 @@ class Slot {
   private live: Bar | null = null;
   /** A trade moved the forming bar since the last frame: it goes to the engine once a frame. */
   private liveDue = false;
+  /** When the forming bar last went into the engine. */
+  private liveAt = 0;
+  /** Footprint columns stand in for the candles: their cells change twice a second, and each frame writes hundreds of figures. */
+  footprint = false;
   /** A bar replay's cursor: bars opening from here on are hidden. Null when live. */
   private replayAt: number | null = null;
   /** The bars the engine holds, newest last, and what it holds at rest (see WINDOW_BARS). */
@@ -259,6 +278,8 @@ class Slot {
   private priceTimer: ReturnType<typeof setTimeout> | undefined;
   /** Waiting on the first candles of a market just chosen. */
   private fresh = false;
+  /** The chart opened with no bars, and its view has not been set on any yet. */
+  private unviewed = false;
   /** The closed bars of the market chosen are drawn: until they are, the
    *  forming bar waits, for the chart on screen is still the last market's. */
   private candlesIn = false;
@@ -538,7 +559,10 @@ class Slot {
         live: tf.live,
         group: tf.group,
         fold: (c) => fold_candles(tf.timeframe, c.time, c.open, c.high, c.low, c.close, c.volume, c.buy, Date.now()) as unknown as Cols,
-        need: (series, n) => baseBars(series, tf, n),
+        // The chart's own market read by a script (CVD Aggregated's Binance on a Binance chart) is
+        // the chart's own series: deepened to the chart's bars, it gave the chart more, which
+        // asked for more again, to the whole history (60,000 1h bars, each run over all of them).
+        need: (series, n) => (series === this.series ? 0 : baseBars(series, tf, n)),
         combiner: (history) => combiner(tf.timeframe, history),
         due: () => gen === this.gen && this.formulasDue(),
       });
@@ -664,15 +688,24 @@ class Slot {
     );
   }
 
+  /** One the page read on an exchange this file does not. */
+  passedOn(usd: number, long: boolean, venue: string): void {
+    if (this.liquidationMarkets.some((m) => m.startsWith(`${venue}:`))) this.liquidated(usd, long, markIndex(venue));
+  }
+
   /** One just now: no part of a chart in a replay, which stands in the past. */
   private liquidated(usd: number, long: boolean, mark: number): void {
     if (this.replayAt === null) this.engine.push_liquidation(usd, long, mark, Date.now());
   }
 
   private watchDirectly(markets: string[]): void {
+    // Binance's and Bybit's here; the rest the page reads (lib/liquidation-direct), kept out of this file.
+    const rest = markets.filter((m) => !/^(binance|bybit)-perp:/.test(m));
+    // The page lets go of them itself when it sends the next market's list.
+    if (rest.length > 0) post({ t: 'event', id: this.id, event: { type: 'liquidationsDirect', markets: rest } });
     for (const market of markets) {
       const ref = parseMarket(market);
-      if (!ref?.venue.endsWith('perp')) continue;
+      if (!ref?.venue.endsWith('perp') || rest.includes(market)) continue;
       const mark = markIndex(ref.venue);
       this.liquidationOff.push(
         hub.subscribe(
@@ -807,7 +840,7 @@ class Slot {
    */
   private seed(gen: number, tf: TfInfo): void {
     const ref = parseMarket(this.market);
-    if (!ref || ratioLegs(this.market)) return;
+    if (!ref || ratioLegs(this.market) || this.series?.source === 'trades') return;
     const feed = (this.feed ??= new LiveFeedEngine(this.timeframe));
     const start = bar_start(this.timeframe, Date.now());
     void formingRows(this.market, marketInterval(this.market, ref.venue, tf.live), start)
@@ -876,7 +909,8 @@ class Slot {
   /** The bars the engine holds at rest: see WINDOW_BARS. */
   private restWindow(tf: TfInfo): number {
     if (tf.barMs > WINDOW_MAX_BAR_MS) return Number.POSITIVE_INFINITY;
-    const sinceMonday = Math.ceil((((this.replayAt ?? Date.now()) - MONDAY_MS) % WEEK_MS) / tf.barMs);
+    // Seconds keep no week: a week of them would be 600,000 bars.
+    const sinceMonday = tf.barMs < 60_000 ? 0 : Math.ceil((((this.replayAt ?? Date.now()) - MONDAY_MS) % WEEK_MS) / tf.barMs);
     return Math.max(WINDOW_BARS, this.bars, this.depth, sinceMonday + 100);
   }
 
@@ -918,7 +952,12 @@ class Slot {
       // is loaded too: the message says so, under the forming bar.
       this.fresh = false;
       this.engine.set_loading(false);
-      if (k.time.length > 0) this.engine.reset_view();
+      this.unviewed = k.time.length === 0;
+      if (!this.unviewed) this.engine.reset_view();
+    } else if (this.unviewed && k.time.length > 0) {
+      // Seconds built from trades open with none: the view goes to the first that close.
+      this.unviewed = false;
+      this.engine.reset_view();
     }
     // A bar longer than a day opens before the week, month or year it sits in,
     // so key levels read the daily bars it was folded from where there are any.
@@ -983,6 +1022,10 @@ class Slot {
         if (state === 'live' && (was === 'retrying' || was === 'stalled')) void this.series?.refreshTail().catch(() => undefined);
       },
     };
+    if (this.series?.source === 'trades') {
+      this.cleanup.push((this.series as TradeSeries).listen(listener));
+      return;
+    }
     let off = false;
     this.cleanup.push(() => {
       off = true;
@@ -1079,6 +1122,11 @@ class Slot {
    * between missing, until the next bar closed.
    */
   private confirm(time: number): void {
+    // A second's bar is not asked after each second: the throttled refresh covers them.
+    if (this.series?.interval === '1s') {
+      void this.series.refreshTail().catch(() => undefined);
+      return;
+    }
     if (time > this.owed) {
       this.owed = time;
       this.asks = 0;
@@ -1219,9 +1267,9 @@ class Slot {
   }
 
   /**
-   * The price goes out with the next frame — or, when no frame comes because
-   * the page is in the background or this tab is not shown, a moment later:
-   * the browser tab's title follows it there.
+   * The price goes out a moment later, frame or not (the page in the background,
+   * this tab not shown): the header and the browser tab's title follow it four
+   * times a second, where the canvas moves ten.
    */
   private markPrice(): void {
     this.priceDirty = true;
@@ -1304,7 +1352,7 @@ class Slot {
     }
   }
 
-  /** The forming bar as trades last moved it, into the engine: once a frame, and before a picture. */
+  /** The forming bar as trades last moved it, into the engine: before a picture, and from frames no oftener than LIVE_MS. */
   flushLive(): void {
     if (!this.liveDue) return;
     this.liveDue = false;
@@ -1341,7 +1389,12 @@ class Slot {
   }
 
   frame(now: number): void {
-    this.flushLive();
+    // Every trade drew the whole chart again to move the forming bar, some twenty times a second on BTC:
+    // ten is as smooth to read and half the drawing, which a slow laptop with two charts feels.
+    if (now - this.liveAt >= (this.footprint ? FOOTPRINT_LIVE_MS : LIVE_MS)) {
+      this.liveAt = now;
+      this.flushLive();
+    }
     this.narrow();
     if (this.engine.draw(now)) {
       const legend = this.engine.legend();
@@ -1351,7 +1404,7 @@ class Slot {
         post({ t: 'legend', id: this.id, value: legend });
       }
       const e = this.engine;
-      this.heat?.postMessage([e.visible_from(), e.right_room(), e.bar_time_at(0) ?? NaN, e.bar_time_at(1e9) ?? NaN, e.price_at(0), e.price_at(500), e.price_at(1000), legend.axisX, ...legend.panes.map((p: { top: number }) => p.top)]);
+      this.heat?.postMessage([e.visible_from(), e.right_room(), e.bar_time_at(0) ?? NaN, e.bar_time_at(1e9) ?? NaN, e.price_at(0), e.price_at(500), e.price_at(1000), legend.axisX, legend.panes[legend.panes.findIndex((p: { group: string }) => p.group === 'price') + 1]?.top]);
       this.emitView(false, legend.axisX);
       this.flushEvents();
     }
@@ -1364,7 +1417,6 @@ class Slot {
         post({ t: 'studies', id: this.id, value: studies });
       }
     }
-    this.flushPrice();
   }
 }
 
@@ -1656,6 +1708,9 @@ function handle(msg: ToWorker): void {
     case 'liquidationMarkets':
       slot.watchLiquidations(msg.markets);
       break;
+    case 'liquidated':
+      slot.passedOn(msg.usd, msg.long, msg.venue);
+      break;
     case 'market':
       slot.asked = `${msg.market} ${msg.timeframe}`;
       // A load that throws says so on the chart: unheard, the chart kept the
@@ -1687,7 +1742,7 @@ function handle(msg: ToWorker): void {
       slot.markMeta();
       break;
     case 'log':
-      slot.engine.set_log_scale(msg.value);
+      slot.engine.set_scale(msg.value);
       break;
     case 'tpo':
       slot.engine.set_tpo(msg.value);
@@ -1725,6 +1780,7 @@ function handle(msg: ToWorker): void {
       break;
     }
     case 'footprintShown':
+      slot.footprint = msg.value;
       slot.engine.set_footprint_shown(msg.value);
       break;
     case 'footprintOptions':

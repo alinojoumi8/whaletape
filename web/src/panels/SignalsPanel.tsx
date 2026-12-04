@@ -25,6 +25,7 @@ import { toast } from '../lib/toasts';
 import type { SignalsPanelState } from '../workspace/model';
 import { patchPanel, targetChart } from '../workspace/store';
 import { tl, tlf } from '../lib/i18n';
+import { Segmented } from '../components/controls';
 
 /** How often the list is asked for again; the scan itself runs every four hours. */
 const POLL_MS = 60_000;
@@ -185,7 +186,7 @@ export function SignalsPanel(props: { panel: SignalsPanelState }) {
     try {
       await api.signalsNotify(patch);
       await load();
-      if ((patch.notify || patch.touch || patch.limits) && !state()?.linked) toast({ tone: 'warn', title: 'No Telegram chat linked', body: 'Link one in Settings → Telegram, and these will reach it.' });
+      if ((patch.notify || patch.touch || patch.limits) && !state()?.linked) toast({ tone: 'warn', title: 'Nothing connected to tell you', body: 'Connect Telegram or Discord in Settings → Notifications, and these will reach it.' });
     } catch (e) {
       toast({ tone: 'warn', title: 'Not saved', body: errorText(e) });
     }
@@ -199,26 +200,22 @@ export function SignalsPanel(props: { panel: SignalsPanelState }) {
         </span>
         <span class="dim what">{tl('Three drives · 4H · 1D · 1W')}</span>
         <span class="sep" />
-        <button class="tb" classList={{ on: props.panel.view !== 'record' }} data-tip="The patterns now" onClick={() => patchPanel(props.panel.id, { view: 'list' })}>
-          {tl('Signals')}
-        </button>
-        <button class="tb" classList={{ on: props.panel.view === 'record' }} data-tip="How they went: the rules replayed over months of history, and the live patterns since" onClick={() => patchPanel(props.panel.id, { view: 'record' })}>
-          {tl('Record')}
-        </button>
+        <Segmented
+          items={[
+            { id: 'list', label: tl('Signals'), tip: 'The patterns now' },
+            { id: 'record', label: tl('Record'), tip: 'How they went: the rules replayed over months of history, and the live patterns since' },
+          ]}
+          value={props.panel.view === 'record' ? 'record' : 'list'}
+          onChange={(view) => patchPanel(props.panel.id, { view })}
+        />
         <span class="sep" />
-        <For each={SIDES}>
-          {(s) => (
-            <button class="tb" classList={{ on: props.panel.side === s.value }} data-tip={s.tip} onClick={() => patchPanel(props.panel.id, { side: s.value })}>
-              {tl(s.label)}
-            </button>
-          )}
-        </For>
+        <Segmented items={SIDES.map((s) => ({ id: s.value, label: tl(s.label), tip: s.tip }))} value={props.panel.side} onChange={(side) => patchPanel(props.panel.id, { side })} />
         <span class="spacer" />
         <Show when={state()?.telegram}>
           <button
             class="tb"
             classList={{ on: state()?.notify || state()?.notifyTouch || state()?.notifyLimits }}
-            data-tip="What reaches you on Telegram"
+            data-tip="What reaches you on Telegram and Discord"
             onPointerDown={(e) => e.stopPropagation()}
             onClick={() => setTelegramMenu((v) => !v)}
           >
@@ -521,13 +518,7 @@ function Compare(props: { rows: SignalPlanRow[]; sides: ('bear' | 'bull')[] }) {
         <b>{tl('Plans compared')}</b>
         <span class="dim">{tl('the same patterns, each way of setting the take-profits and the stop')}</span>
         <span class="spacer" />
-        <For each={CUTS}>
-          {(c) => (
-            <button class="tb" classList={{ on: cut() === c.value }} onClick={() => setCut(c.value)}>
-              {tl(c.label)}
-            </button>
-          )}
-        </For>
+        <Segmented items={CUTS.map((c) => ({ id: c.value, label: tl(c.label) }))} value={cut()} onChange={setCut} />
       </div>
       {table('pattern')}
       <div class="sig-cap">

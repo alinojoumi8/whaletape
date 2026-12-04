@@ -11,10 +11,8 @@
 .bt-head .spacer { flex: 1; }
 .bt-head .iconbtn { height: 22px; }
 .bt-head .iconbtn.on { color: var(--primary); }
-.bt-tabs { display: flex; flex: 0 0 22px; border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; }
-.bt-tabs button { flex: none; padding: 0 10px; color: var(--dim); border-bottom: 2px solid transparent; }
-.bt-tabs button:hover { color: var(--text); }
-.bt-tabs button.on { color: var(--text); border-bottom-color: var(--primary); }
+.bt-tabs { padding: 0; }
+.bt-tabs > button { padding: 3px 10px 2px; }
 .bt-body { flex: 1; min-height: 0; overflow: auto; padding: 8px; }
 .bt-empty { margin: 12px 4px; color: var(--muted); }
 .bt .linkbtn { padding: 0; color: var(--info); text-decoration: underline; text-underline-offset: 2px; }

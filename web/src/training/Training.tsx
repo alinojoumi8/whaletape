@@ -50,6 +50,7 @@ import {
   type State,
 } from './model';
 import { tl, tlf } from '../lib/i18n';
+import { Tabs } from '../components/controls';
 
 /** The chart's own settings, kept in this browser: its coin, indicators and view. */
 const PANEL_KEY = 'trainingChart';
@@ -425,20 +426,16 @@ export function Training(props: { chart: typeof ChartPanel }) {
             </Show>
             <Ticket state={state()} symbol={symbol()} priceOf={priceOf} available={value()?.available ?? 0} decimals={decimals(symbol())} busy={busy()} act={act} error={error()} />
             <div class="tr-tabs">
-              <nav class="chips jr-tabs">
-                <button classList={{ on: tab() === 'positions' }} onClick={() => setTab('positions')}>
-                  {tl('Positions')} <span class="dim">{state()?.positions.length ?? 0}</span>
-                </button>
-                <button classList={{ on: tab() === 'orders' }} onClick={() => setTab('orders')}>
-                  {tl('Orders')} <span class="dim">{state()?.orders.length ?? 0}</span>
-                </button>
-                <button classList={{ on: tab() === 'history' }} onClick={() => setTab('history')}>
-                  {tl('History')}
-                </button>
-                <button classList={{ on: tab() === 'stats' }} onClick={() => setTab('stats')}>
-                  {tl('Statistics')}
-                </button>
-              </nav>
+              <Tabs
+                items={[
+                  { id: 'positions', label: <>{tl('Positions')} <span class="dim">{state()?.positions.length ?? 0}</span></> },
+                  { id: 'orders', label: <>{tl('Orders')} <span class="dim">{state()?.orders.length ?? 0}</span></> },
+                  { id: 'history', label: tl('History') },
+                  { id: 'stats', label: tl('Statistics') },
+                ]}
+                value={tab()}
+                onChange={setTab}
+              />
               <div class="tr-tab">
                 <Show when={tab() === 'positions'}>
                   <Positions state={state()} priceOf={priceOf} markOf={markOf} decimals={decimals} busy={busy()} act={act} onPick={(s) => holdMarket(s)} />

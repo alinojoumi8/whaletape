@@ -202,11 +202,13 @@ pub struct PriceScale {
     pub margins: (f64, f64),
     /// Transformed (min, max).
     pub range: (f64, f64),
+    /// Upside down: the lowest price at the top.
+    pub invert: bool,
 }
 
 impl PriceScale {
     pub fn new(mode: ScaleMode, top: f64, height: f64, margins: (f64, f64)) -> Self {
-        Self { mode, top, height, margins, range: (0.0, 1.0) }
+        Self { mode, top, height, margins, range: (0.0, 1.0), invert: false }
     }
 
     pub fn transform(&self, price: f64) -> f64 {
@@ -245,20 +247,22 @@ impl PriceScale {
     pub fn y(&self, price: f64) -> f64 {
         let (top, h) = self.inner();
         let (lo, hi) = self.range;
-        top + (hi - self.transform(price)) / (hi - lo) * h
+        let t = self.transform(price);
+        top + (if self.invert { t - lo } else { hi - t }) / (hi - lo) * h
     }
 
     pub fn price(&self, y: f64) -> f64 {
         let (top, h) = self.inner();
         let (lo, hi) = self.range;
-        self.untransform(hi - (y - top) / h * (hi - lo))
+        let d = (y - top) / h * (hi - lo);
+        self.untransform(if self.invert { lo + d } else { hi - d })
     }
 
     /// Move the range `dy` pixels, the way dragging paper moves what is on it:
     /// dragging down brings higher prices into view.
     pub fn pan(&mut self, dy: f64) {
         let (lo, hi) = self.range;
-        let shift = dy / self.inner().1 * (hi - lo);
+        let shift = (if self.invert { -dy } else { dy }) / self.inner().1 * (hi - lo);
         if shift.is_finite() {
             self.range = (lo + shift, hi + shift);
         }

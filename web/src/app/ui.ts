@@ -112,7 +112,8 @@ export type { MagnetMode };
 /** Up and Down in a panel with a list of its own to walk, by the panel's id: true when it took the key. */
 export const panelSteps = new Map<string, (step: number) => boolean>();
 
-/** Alt + the key arms a drawing tool on the chart in use, as on TradingView.
+/** Alt + the key arms a drawing tool on the chart in use. Alt+R resets the
+ *  chart's view and Alt+I turns its price scale upside down (App.tsx).
  *  By `KeyboardEvent.code`: on a Mac, Alt changes the letter `key` reports. */
 export const TOOL_KEYS: Record<string, string> = {
   KeyT: 'trendline',
@@ -120,7 +121,6 @@ export const TOOL_KEYS: Record<string, string> = {
   KeyV: 'vertical',
   KeyX: 'cross',
   KeyJ: 'ray',
-  KeyR: 'rect',
   KeyC: 'channel',
   KeyF: 'fib',
   KeyN: 'text',

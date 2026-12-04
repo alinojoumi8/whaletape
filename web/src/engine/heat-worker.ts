@@ -13,7 +13,7 @@
  */
 import heatUrl from '../wasm/heatmap/heatmap.wasm?url';
 import { COLUMNS, ROWS, SAMPLE_MS, short, type HeatSettings } from '../lib/heatmap';
-import { CHUNK, loadChunks, prune, saveChunk } from './heat-store';
+import { deflate, HOUR_COLUMNS, inflate, loadHours, prune, saveHour } from './heat-store';
 
 /** Rows of a chart's picture (HEIGHT in the Rust). */
 const HEIGHT = ROWS * 2;
@@ -22,10 +22,12 @@ const TIME_AXIS = 22;
 
 export type HeatIn =
   | { t: 'chart'; id: string; canvas: OffscreenCanvas; port: MessagePort }
+  /** `lut`: the colormap, then bids' and asks' ramps, 256 colours each. */
   | { t: 'set'; id: string; market: string; settings: HeatSettings; lut: Uint32Array; colors: string[]; sides: [string, string]; bg: string; barMs: number; width: number; height: number; dpr: number }
   | { t: 'drop'; id: string }
-  | { t: 'col'; market: string; time: number; step: number; mid: number; base: number; sizes: Float32Array; reach?: [number, number] }
-  | { t: 'hover'; id: string; x: number; y: number; grid: number };
+  | { t: 'col'; market: string; time: number; step: number; mid: number; base: number; sizes: Float32Array; bid: number; reach?: [number, number] }
+  | { t: 'hover'; id: string; x: number; y: number; grid: number }
+  | { t: 'keep'; on: boolean; days: number };
 
 export interface HeatHover {
   /** The columns shown, oldest first, and how long each covers. */
@@ -34,7 +36,7 @@ export interface HeatHover {
   /** The rows' low prices, highest first, and their height. */
   prices: number[];
   step: number;
-  /** `cells[row][column]`, sizes in the chart's unit, and their colours (-1: none). */
+  /** `cells[row][column]`, sizes in the chart's unit, and their colours (-1: none; bids and asks apart, an ask's 256 on, in the asks' ramp). */
   cells: number[][];
   shades: number[][];
   /** The price when the middle column was taken. */
@@ -59,25 +61,22 @@ interface Heat {
   heat_lut(): number;
   heat_scratch(): number;
   heat_out(): number;
-  chunk_base(): number;
-  chunk_mid(): number;
-  chunk_has(): number;
-  chunk_data(): number;
   tape_new(ms: number): number;
   heat_bytes(len: number): number;
+  heat_bytes_at(): number;
   tape_history_in(id: number, len: number, step: number): number;
   tape_free(id: number): void;
-  tape_put(id: number, time: number, step: number, base: number, mid: number): void;
+  tape_put(id: number, time: number, step: number, base: number, mid: number, bid: number): void;
   tape_newest(id: number): number;
   tape_oldest(id: number): number;
   tape_step(id: number): number;
-  tape_chunk_out(id: number, k0: number): void;
-  tape_chunk_in(id: number, k0: number, step: number, over: number): void;
+  tape_pack(id: number, k0: number, n: number): number;
+  tape_fine_in(id: number, len: number, step: number, over: number): number;
   chart_new(tape: number): number;
   chart_free(id: number): void;
   chart_tape(id: number, tape: number): void;
   chart_colormap(id: number): void;
-  chart_set(id: number, min: number, max: number, gamma: number, usd: number, group: number, sensitivity: number): void;
+  chart_set(id: number, min: number, max: number, gamma: number, usd: number, group: number, sensitivity: number, sides: number): void;
   chart_view(id: number, from: number, room: number, t0: number, tn: number, p0: number, p500: number, p1000: number, w: number, foot: number, barMs: number, extend: number): number;
   chart_live(id: number): number;
   chart_levels(id: number): void;
@@ -98,6 +97,7 @@ let x: Heat | null = null;
 const f64 = (ptr: number, n: number) => new Float64Array(x!.memory.buffer, ptr, n);
 const say = (m: HeatOut) => (self as unknown as Worker).postMessage(m);
 const sensitivity = { high: 0, med: 1, low: 2 } as const;
+const sides = { together: 0, apart: 1, bids: 2, asks: 3 } as const;
 
 /** The widths a chart's columns may be: the first at least a twentieth of its bar. */
 const WIDTHS = [SAMPLE_MS, 15_000, 60_000, 300_000, 900_000, 3_600_000];
@@ -111,8 +111,23 @@ const served: Promise<Map<string, number>> = fetch('/api/heatmap/markets')
 
 /** A market's tapes in the module, by `market|width`. */
 const tapes = new Map<string, number>();
-let pruned = false;
 const key = (market: string, ms: number) => `${market}|${ms}`;
+/** Settings, General: whether this browser keeps the heatmap it records, and for how many days. */
+let keeping = { on: true, days: 7 };
+const DAY_COLUMNS = 86_400_000 / SAMPLE_MS;
+/** The 3 s tapes whose kept hours are in: an hour is saved only once they are, or it would be saved without them. */
+const ready = new Set<number>();
+/** Saves one after another, so an older one never lands over a newer. */
+let saving: Promise<void> = Promise.resolve();
+
+/** What this browser kept older than its days, gone. */
+const tidy = () => void prune(Math.floor((Math.floor(Date.now() / SAMPLE_MS) - keeping.days * DAY_COLUMNS) / HOUR_COLUMNS));
+
+/** Bytes into the module's buffer: room first, then the view, as making room can grow the memory and leave a view made before it on the old. */
+function bytesIn(bytes: Uint8Array): void {
+  const at = x!.heat_bytes(bytes.length);
+  new Uint8Array(x!.memory.buffer, at, bytes.length).set(bytes);
+}
 
 /** A market's tape of columns `ms` wide, made with what this browser kept and what the server holds. */
 function tapeOf(market: string, ms: number): number {
@@ -121,11 +136,7 @@ function tapeOf(market: string, ms: number): number {
   const tape = x!.tape_new(ms);
   tapes.set(key(market, ms), tape);
   const now = Date.now();
-  const from = Math.floor(now / SAMPLE_MS) - Math.round((COLUMNS * ms) / SAMPLE_MS) + 1;
-  if (!pruned) {
-    pruned = true;
-    void prune(Math.floor(now / SAMPLE_MS) - COLUMNS + 1);
-  }
+  const nowK = Math.floor(now / SAMPLE_MS);
   const alive = () => tapes.get(key(market, ms)) === tape;
   const filled = () => {
     for (const c of charts.values()) if (c.tape === tape) c.rebuild();
@@ -133,19 +144,18 @@ function tapeOf(market: string, ms: number): number {
   // An aggregated tape (markets joined by `+`) shows its own market's history where it has none of its own.
   const own = market.split('+')[0]!;
   void (async () => {
-    const since = Math.max(from, Math.floor(now / SAMPLE_MS) - COLUMNS + 1);
+    const since = Math.max(nowK - Math.round((COLUMNS * ms) / SAMPLE_MS) + 1, nowK - keeping.days * DAY_COLUMNS);
     // What this browser kept: the chart's own market's first, then this tape's own laid over it.
     for (const [name, over] of own === market ? ([[market, 0]] as const) : ([[own, 0], [market, 1]] as const)) {
-      const chunks = await loadChunks(name, since);
-      if (!alive()) return;
-      for (const c of chunks) {
-        new Int32Array(x!.memory.buffer, x!.chunk_base(), CHUNK).set(c.base);
-        f64(x!.chunk_mid(), CHUNK).set(c.mid);
-        new Uint8Array(x!.memory.buffer, x!.chunk_has(), CHUNK).set(c.has);
-        new Float32Array(x!.memory.buffer, x!.chunk_data(), CHUNK * ROWS).set(c.data);
-        x!.tape_chunk_in(tape, c.k, c.step, over);
+      for (const hour of await loadHours(name, Math.floor(since / HOUR_COLUMNS))) {
+        const bytes = await inflate(hour.data).catch(() => null);
+        if (!alive()) return;
+        if (!bytes) continue;
+        bytesIn(bytes);
+        x!.tape_fine_in(tape, bytes.length, hour.step, over);
       }
     }
+    ready.add(tape);
     filled();
     // And what the server recorded of the chart's own market, folded to this width, behind both.
     const step = (await served).get(own);
@@ -154,31 +164,29 @@ function tapeOf(market: string, ms: number): number {
     if (!res?.ok || !res.body) return;
     const bytes = new Uint8Array(await new Response(res.body.pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer().catch(() => new ArrayBuffer(0)));
     if (!alive() || bytes.length === 0) return;
-    new Uint8Array(x!.memory.buffer, x!.heat_bytes(bytes.length), bytes.length).set(bytes);
+    bytesIn(bytes);
     if (x!.tape_history_in(tape, bytes.length, step) > 0) filled();
   })();
   return tape;
 }
 
-/** The minute a column falls in, kept now and then, and once more when the next minute starts. */
-function keep(market: string, tape: number, k: number, before: number): void {
-  const save = (k0: number) => {
-    x!.tape_chunk_out(tape, k0);
-    const has = new Uint8Array(x!.memory.buffer, x!.chunk_has(), CHUNK).slice();
-    if (!has.includes(1)) return;
-    void saveChunk({
-      market,
-      k: k0,
-      step: x!.tape_step(tape),
-      base: new Int32Array(x!.memory.buffer, x!.chunk_base(), CHUNK).slice(),
-      mid: f64(x!.chunk_mid(), CHUNK).slice(),
-      has,
-      data: new Float32Array(x!.memory.buffer, x!.chunk_data(), CHUNK * ROWS).slice(),
-    });
+/**
+ * The hour a column falls in, kept every 15 s and once more when the next
+ * hour starts: packed in Rust, deflated here. Not for the markets the server
+ * records (it keeps their 3 s columns a week itself), nor when Settings say not.
+ */
+async function keep(market: string, tape: number, k: number, before: number): Promise<void> {
+  if (!keeping.on || !ready.has(tape) || (await served).has(market)) return;
+  const save = (h: number) => {
+    const len = x!.tape_pack(tape, h * HOUR_COLUMNS, HOUR_COLUMNS);
+    if (len === 0) return;
+    const packed = new Uint8Array(x!.memory.buffer, x!.heat_bytes_at(), len).slice();
+    const step = x!.tape_step(tape);
+    saving = saving.then(async () => saveHour({ market, h, step, data: await deflate(packed) })).catch(() => {});
   };
-  const k0 = k - (k % CHUNK);
-  if (before >= 0 && before < k0) save(before - (before % CHUNK));
-  if (k % 5 === 0 || k - before > 1) save(k0);
+  const h = Math.floor(k / HOUR_COLUMNS);
+  if (before >= 0 && Math.floor(before / HOUR_COLUMNS) < h) save(Math.floor(before / HOUR_COLUMNS));
+  if (k % 5 === 0 || k - before > 1) save(h);
 }
 
 class Chart {
@@ -191,6 +199,9 @@ class Chart {
   private readonly live = new OffscreenCanvas(1, HEIGHT);
   private readonly lctx = this.live.getContext('2d')!;
   private levelsKey = '';
+  /** The engine's last view, as numbers joined, and whether anything changed since the last frame drawn. */
+  private viewKey = '';
+  private stale = true;
   market = '';
   /** The tape it shows: the market's, at the width its timeframe wants. */
   tape = -1;
@@ -213,7 +224,12 @@ class Chart {
   ) {
     this.ctx = canvas.getContext('2d')!;
     this.id = x!.chart_new(0);
+    // Drawn at once, in step with the frame the chart just drew — but only where something moved:
+    // a chart redrawn for a trade, its view the same, leaves the picture as it is.
     port.onmessage = (e: MessageEvent<number[]>) => {
+      const key = e.data.join();
+      if (key === this.viewKey && !this.stale) return;
+      this.viewKey = key;
       this.view = e.data;
       cancelAnimationFrame(this.frame);
       this.frame = 0;
@@ -232,10 +248,10 @@ class Chart {
       letGo(was);
     }
     Object.assign(this, { market: m.market, settings: m.settings, bg: m.bg, barMs: m.barMs, width: m.width, height: m.height, dpr: m.dpr });
-    new Uint32Array(x!.memory.buffer, x!.heat_lut(), 256).set(m.lut);
+    new Uint32Array(x!.memory.buffer, x!.heat_lut(), 256 * 3).set(m.lut.subarray(0, 256 * 3));
     x!.chart_colormap(this.id);
     const s = m.settings;
-    x!.chart_set(this.id, s.min, s.max, s.gamma, s.quote ? 1 : 0, s.resolution === 'sd' ? 4 : 1, sensitivity[s.sensitivity]);
+    x!.chart_set(this.id, s.min, s.max, s.gamma, s.quote ? 1 : 0, s.resolution === 'sd' ? 4 : 1, sensitivity[s.sensitivity], sides[s.sides]);
     this.css = m.colors;
     this.sides = m.sides;
     this.draw();
@@ -248,6 +264,7 @@ class Chart {
 
   /** A frame at the next animation frame, however often it is asked for. */
   draw(): void {
+    this.stale = true;
     this.frame ||= requestAnimationFrame(() => {
       this.frame = 0;
       this.paint();
@@ -255,6 +272,7 @@ class Chart {
   }
 
   private paint(): void {
+    this.stale = false;
     const { ctx, dpr } = this;
     const [w, h] = [Math.round(this.width * dpr), Math.round(this.height * dpr)];
     if (w < 1 || h < 1 || !this.settings) return;
@@ -423,6 +441,7 @@ function letGo(market: string): void {
     if (!k.startsWith(`${market}|`)) continue;
     if (shown.length > 0 && (k === key(market, SAMPLE_MS) || shown.some((c) => c.tape === tape))) continue;
     x!.tape_free(tape);
+    ready.delete(tape);
     tapes.delete(k);
   }
 }
@@ -439,11 +458,14 @@ function handle(m: HeatIn): void {
     const before = x!.tape_newest(fine);
     new Float32Array(x!.memory.buffer, x!.heat_input(), ROWS).set(m.sizes.subarray(0, ROWS));
     // Into every width of it shown: a wider column takes the most at each price.
-    for (const [k, tape] of tapes) if (k.startsWith(`${m.market}|`)) x!.tape_put(tape, m.time, m.step, m.base, m.mid);
-    keep(m.market, fine, Math.floor(m.time / SAMPLE_MS), before);
+    for (const [k, tape] of tapes) if (k.startsWith(`${m.market}|`)) x!.tape_put(tape, m.time, m.step, m.base, m.mid, m.bid);
+    void keep(m.market, fine, Math.floor(m.time / SAMPLE_MS), before);
     if (m.reach) reaches.set(m.market, m.reach);
     else reaches.delete(m.market);
     for (const c of charts.values()) if (c.market === m.market) c.draw();
+  } else if (m.t === 'keep') {
+    keeping = { on: m.on, days: m.days };
+    tidy();
   } else if (m.t === 'hover') say({ t: 'hover', id: m.id, cell: charts.get(m.id)?.hover(m.x, m.y, m.grid) ?? null });
 }
 

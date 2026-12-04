@@ -27,6 +27,8 @@
 //! overlay 30    5                                 in the candle pane along its foot: height and gap above, percent
 //! want    bybit-perp                              another market it read and was not given
 //! read    okx-spot:ETHUSDT                        one it was given and read
+//! alert   3     1     Up at 61,204               an alert(…): its mark (its hits the bars it held on),
+//!                                                 whether it held on the newest bar, its text there
 //! error   3     12    ema(…) …                    line, column, message
 //! ```
 //!
@@ -103,8 +105,21 @@ fn kind(k: PlotKind) -> &'static str {
     }
 }
 
+/// A line of tab-split fields: one printer for every line, as one `format!`
+/// a line would write each its own code into the wasm.
+fn row(t: &mut String, head: &str, fields: &[&dyn std::fmt::Display]) {
+    use std::fmt::Write;
+    t.push_str(head);
+    for f in fields {
+        let _ = write!(t, "\t{f}");
+    }
+    t.push('\n');
+}
+
 fn error(e: &Error) -> String {
-    format!("error\t{}\t{}\t{}\n", e.line, e.col, clean(&e.message))
+    let mut t = String::new();
+    row(&mut t, "error", &[&e.line, &e.col, &clean(&e.message)]);
+    t
 }
 
 /// Space for `len` bytes the page writes into, freed with `fx_free`: on an
@@ -143,10 +158,11 @@ unsafe fn numbers<'a>(ptr: *const f64, len: usize) -> &'a [f64] {
 
 /// What a script draws, as the text and numbers the chart engine reads.
 fn drawing(out: &Output, n: usize) -> (String, Vec<f64>) {
-    let mut t = format!("pane\t{}\n", u8::from(out.own_pane));
+    let mut t = String::new();
+    row(&mut t, "pane", &[&u8::from(out.own_pane)]);
     let mut values = Vec::with_capacity((out.plots.len() + out.marks.len()) * n);
     for p in &out.plots {
-        t += &format!("plot\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", kind(p.kind), colour(p.color), tenths(p.width), style(p.style), p.offset, u8::from(p.colors.is_some()), clean(&p.title));
+        row(&mut t, "plot", &[&kind(p.kind), &colour(p.color), &tenths(p.width), &style(p.style), &p.offset, &u8::from(p.colors.is_some()), &clean(&p.title)]);
         values.extend_from_slice(&p.values);
         if let Some(c) = &p.colors {
             values.extend(c.iter().map(|c| f64::from(*c)));
@@ -154,7 +170,7 @@ fn drawing(out: &Output, n: usize) -> (String, Vec<f64>) {
     }
     if let Some(k) = &out.candles {
         let [a, b, c] = k.paint.each_ref().map(|p| u8::from(p.is_some()));
-        t += &format!("candles\t{}\t{a}\t{b}\t{c}\t{}\n", u8::from(k.ohlc), clean(&k.title));
+        row(&mut t, "candles", &[&u8::from(k.ohlc), &a, &b, &c, &clean(&k.title)]);
         for j in 0..4 {
             values.extend(k.bars.iter().map(|b| b[j]));
         }
@@ -163,10 +179,10 @@ fn drawing(out: &Output, n: usize) -> (String, Vec<f64>) {
         }
     }
     for f in &out.fills {
-        t += &format!("fill\t{}\t{}\t{}\n", f.upper, f.lower, f.color);
+        row(&mut t, "fill", &[&f.upper, &f.lower, &f.color]);
     }
     for m in &out.marks {
-        t += &format!("mark\t{}\t{}\t{}\n", u8::from(m.above), m.color, clean(&m.text));
+        row(&mut t, "mark", &[&u8::from(m.above), &m.color, &clean(&m.text)]);
         values.extend(m.hits.iter().map(|h| if *h { 1.0 } else { 0.0 }));
     }
     for b in &out.backgrounds {
@@ -178,34 +194,37 @@ fn drawing(out: &Output, n: usize) -> (String, Vec<f64>) {
         values.extend(b.iter().map(|c| f64::from(*c)));
     }
     for l in &out.lines {
-        t += &format!("line\t{}\t{}\t{}\t{}\n", l.color, tenths(l.width), l.style, l.extend);
+        row(&mut t, "line", &[&l.color, &tenths(l.width), &l.style, &l.extend]);
         values.extend([l.x1, l.y1, l.x2, l.y2]);
     }
     for l in &out.labels {
-        t += &format!("label\t{}\t{}\t{}\t{}\t{}\t{}\n", l.color, l.text_color, l.place, l.size, u8::from(l.plain), multiline(&l.text));
+        row(&mut t, "label", &[&l.color, &l.text_color, &l.place, &l.size, &u8::from(l.plain), &multiline(&l.text)]);
         values.extend([l.x, l.y]);
     }
     for b in &out.boxes {
-        t += &format!("box\t{}\t{}\t{}\n", b.fill, b.border, tenths(b.width));
+        row(&mut t, "box", &[&b.fill, &b.border, &tenths(b.width)]);
         values.extend([b.x1, b.y1, b.x2, b.y2]);
     }
     if let Some(table) = &out.table {
-        t += &format!("table\t{}\t{}\n", table.down, table.across);
+        row(&mut t, "table", &[&table.down, &table.across]);
         for c in &table.cells {
-            t += &format!("cell\t{}\t{}\t{}\t{}\t{}\n", c.col, c.row, c.color, c.background, multiline(&c.text));
+            row(&mut t, "cell", &[&c.col, &c.row, &c.color, &c.background, &multiline(&c.text)]);
         }
     }
     if let Some(title) = &out.title {
-        t += &format!("title\t{}\n", clean(title));
+        row(&mut t, "title", &[&clean(title)]);
     }
     if let Some((height, gap)) = out.overlay {
-        t += &format!("overlay\t{}\t{}\n", height.round() as u32, gap.round() as u32);
+        row(&mut t, "overlay", &[&(height.round() as u32), &(gap.round() as u32)]);
     }
     for w in &out.wanted {
-        t += &format!("want\t{}\n", clean(w));
+        row(&mut t, "want", &[&clean(w)]);
     }
     for r in &out.read {
-        t += &format!("read\t{}\n", clean(r));
+        row(&mut t, "read", &[&clean(r)]);
+    }
+    for a in &out.alerts {
+        row(&mut t, "alert", &[&a.mark, &u8::from(a.text.is_some()), &clean(a.text.as_deref().unwrap_or(""))]);
     }
     (t, values)
 }
@@ -369,25 +388,29 @@ pub unsafe extern "C" fn fx_describe(src: *const u8, src_len: usize) -> u32 {
     let src = unsafe { text(src, src_len) };
     let (text, ok) = match describe(src) {
         Ok(d) => {
-            let mut t = format!("pane\t{}\n", u8::from(d.own_pane));
+            let mut t = String::new();
+            row(&mut t, "pane", &[&u8::from(d.own_pane)]);
             // Written by tradoor's own printer: the standard one weighs some 20 kB of wasm.
             let num = tradoor_core::format::plain;
             let opt = |v: Option<f64>| v.map_or(String::new(), num);
             for i in &d.inputs {
                 let options: Vec<String> = i.options.iter().map(|o| clean(o)).collect();
-                t += &format!("input\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", i.name, num(i.default), opt(i.min), opt(i.max), num(i.step), clean(&i.label), input_kind(i.kind), options.join("\u{1f}"));
+                row(&mut t, "input", &[&i.name, &num(i.default), &opt(i.min), &opt(i.max), &num(i.step), &clean(&i.label), &input_kind(i.kind), &options.join("\u{1f}")]);
             }
             for (title, k, color) in &d.plots {
-                t += &format!("plot\t{}\t{}\t{}\n", kind(*k), colour(*color), clean(title));
+                row(&mut t, "plot", &[&kind(*k), &colour(*color), &clean(title)]);
             }
             for m in &d.marks {
-                t += &format!("mark\t{}\n", clean(m));
+                row(&mut t, "mark", &[&clean(m)]);
             }
             if d.draws {
                 t += "draws\t1\n";
             }
             if d.strategy {
                 t += "strategy\t1\n";
+            }
+            if d.alerts > 0 {
+                row(&mut t, "alerts", &[&d.alerts]);
             }
             (t, 1)
         }

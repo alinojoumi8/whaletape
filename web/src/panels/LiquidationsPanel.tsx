@@ -4,12 +4,13 @@
  * the tape newest first. The tape belongs to the page, so switching tabs keeps
  * it; the totals belong to the server, so a reload keeps them too.
  */
-import { createEffect, createSignal, For, onCleanup, Show } from 'solid-js';
+import { createEffect, createSignal, For, onCleanup, Show, untrack } from 'solid-js';
 import { api, catalog, type LiquidationStats, type LiquidationWindow } from '../lib/api';
 import { ExchangeLogo, exchangeOfVenue } from '../lib/exchanges';
 import { formatPrice, formatTurnover, priceDecimals } from '../lib/format';
 import { holdTape, releaseTape, type Tape, type TapeHit, type VenueStatus } from '../lib/liquidation-tape';
 import { serverTicker } from '../lib/liquidation-venues';
+import { soundPrefs } from '../lib/sound-prefs';
 import { parseMarket, symbolOf } from '../lib/markets';
 import { formatClock, formatHm, zoneLabel } from '../lib/timezone';
 import type { LiquidationsPanelState } from '../workspace/model';
@@ -88,6 +89,28 @@ export function LiquidationsPanel(props: { panel: LiquidationsPanelState }) {
     else closing = setTimeout(() => setVenuesOpen(false), 150);
   };
   onCleanup(() => clearTimeout(closing));
+
+  // Hits as they print, to the sound set in Settings: the synth loads the first
+  // time it is on, and hits from before (the server's day, a tape kept from
+  // another tab) stay quiet.
+  createEffect(() => {
+    const held = tape();
+    if (!held || !soundPrefs().liquidations.on) return;
+    let sound: typeof import('../lib/sounds') | null = null;
+    void import('../lib/sounds').then((m) => void (sound = m));
+    const from = Date.now() - 3_000;
+    let heard = new Set(untrack(held.hits).map((h) => h.key));
+    createEffect(() => {
+      const rows = held.hits();
+      if (heard.size > 2_000) heard = new Set(rows.map((h) => h.key));
+      for (const h of rows) {
+        if (h.time < from) break;
+        if (heard.has(h.key)) continue;
+        heard.add(h.key);
+        sound?.liquidationSound(h.key, h.usd, h.long);
+      }
+    });
+  });
 
   const min = () => props.panel.minUsd;
   const hits = (): TapeHit[] => (tape()?.hits() ?? []).filter((h) => h.usd >= min());

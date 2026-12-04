@@ -53,21 +53,27 @@ pub fn step_decimals(ticks: &[f64]) -> usize {
 }
 
 /// How significant a bar boundary is: a new year outranks a new month, and so on
-/// down to minutes. Labels are placed most significant first.
+/// down to seconds. Labels are placed most significant first.
 pub fn boundary_weight(prev: Option<i64>, t: i64) -> u8 {
-    let Some(prev) = prev else { return 7 };
+    let Some(prev) = prev else { return 9 };
     let (a, b) = (civil(prev), civil(t));
     if a.year != b.year {
-        7
+        9
     } else if a.month0 != b.month0 {
-        6
+        8
     } else if a.day != b.day {
-        5
+        7
     } else if a.hour != b.hour {
-        if b.hour % 6 == 0 { 4 } else { 3 }
-    } else if b.minute % 30 == 0 {
-        2
-    } else if b.minute % 15 == 0 {
+        if b.hour % 6 == 0 { 6 } else { 5 }
+    } else if a.minute != b.minute {
+        if b.minute % 30 == 0 {
+            4
+        } else if b.minute % 15 == 0 {
+            3
+        } else {
+            2
+        }
+    } else if b.second % 15 == 0 {
         1
     } else {
         0
@@ -80,14 +86,15 @@ const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 pub fn tick_label(t: i64, weight: u8) -> String {
     let c = civil(t);
     match weight {
-        7 => format!("{}", c.year),
-        6 => MONTHS[c.month0 as usize].to_string(),
-        5 => format!("{}", c.day),
-        _ => format!("{:02}:{:02}", c.hour, c.minute),
+        9 => format!("{}", c.year),
+        8 => MONTHS[c.month0 as usize].to_string(),
+        7 => format!("{}", c.day),
+        2.. => format!("{:02}:{:02}", c.hour, c.minute),
+        _ => format!("{:02}:{:02}:{:02}", c.hour, c.minute, c.second),
     }
 }
 
-/// The crosshair's time: minutes on intraday bars, the date otherwise.
+/// The crosshair's time: minutes on intraday bars, seconds on shorter ones, the date otherwise.
 pub fn crosshair_label(t: i64, bar_ms: Option<i64>, monthly: bool) -> String {
     let c = civil(t);
     let yy = c.year.rem_euclid(100);
@@ -96,6 +103,7 @@ pub fn crosshair_label(t: i64, bar_ms: Option<i64>, monthly: bool) -> String {
     }
     let day = format!("{} {:02} {} '{yy:02}", DAYS[tradoor_core::time::weekday(t) as usize], c.day, MONTHS[c.month0 as usize]);
     match bar_ms {
+        Some(ms) if ms < 60_000 => format!("{day} {:02}:{:02}:{:02}", c.hour, c.minute, c.second),
         Some(ms) if ms < DAY => format!("{day} {:02}:{:02}", c.hour, c.minute),
         _ => day,
     }
@@ -147,12 +155,16 @@ mod tests {
     #[test]
     fn boundaries_rank_and_labels_space_out() {
         let t = |s| parse_iso(s).unwrap();
-        assert_eq!(boundary_weight(Some(t("2025-12-31T23:00Z")), t("2026-01-01")), 7);
-        assert_eq!(boundary_weight(Some(t("2026-08-31T23:00Z")), t("2026-09-01")), 6);
-        assert_eq!(boundary_weight(Some(t("2026-09-01T11:00Z")), t("2026-09-01T12:00Z")), 4);
-        assert_eq!(tick_label(t("2026-09-01"), 6), "Sep");
-        let picked = pick_time_labels(&[(5, 100.0, t("2026-09-02")), (6, 120.0, t("2026-09-01")), (3, 200.0, t("2026-09-01T13:00Z"))], 60.0);
+        assert_eq!(boundary_weight(Some(t("2025-12-31T23:00Z")), t("2026-01-01")), 9);
+        assert_eq!(boundary_weight(Some(t("2026-08-31T23:00Z")), t("2026-09-01")), 8);
+        assert_eq!(boundary_weight(Some(t("2026-09-01T11:00Z")), t("2026-09-01T12:00Z")), 6);
+        assert_eq!(boundary_weight(Some(t("2026-09-01T12:00Z")), t("2026-09-01T12:00Z") + 15_000), 1);
+        assert_eq!(boundary_weight(Some(t("2026-09-01T12:00Z")), t("2026-09-01T12:00Z") + 5_000), 0);
+        assert_eq!(tick_label(t("2026-09-01"), 8), "Sep");
+        assert_eq!(tick_label(t("2026-09-01T12:00Z") + 15_000, 1), "12:00:15");
+        let picked = pick_time_labels(&[(7, 100.0, t("2026-09-02")), (8, 120.0, t("2026-09-01")), (5, 200.0, t("2026-09-01T13:00Z"))], 60.0);
         assert_eq!(picked.iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), ["Sep", "13:00"]);
         assert_eq!(crosshair_label(t("2026-09-14T13:05Z"), Some(60_000), false), "Mon 14 Sep '26 13:05");
+        assert_eq!(crosshair_label(t("2026-09-14T13:05Z") + 7_000, Some(1_000), false), "Mon 14 Sep '26 13:05:07");
     }
 }

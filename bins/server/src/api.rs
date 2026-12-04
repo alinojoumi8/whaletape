@@ -13,7 +13,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tradoor_store::DataDir;
 
-use crate::{account, alerts, catalog::Catalog, drawings, econ, favourites, flow, footprint, footprint_history, heatmap, indices, journal, limits, liquidations, long_short, open_interest, relay, session, signals, telegram, training, whale_hyperliquid, whales, workspaces};
+use crate::{account, alerts, catalog::Catalog, discord, drawings, econ, favourites, flow, footprint, footprint_history, heatmap, indices, journal, limits, liquidations, long_short, notify, open_interest, push, relay, seconds, session, signals, telegram, training, whale_hyperliquid, whales, workspaces};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -43,6 +43,12 @@ pub struct AppState {
     pub long_short: Arc<long_short::LongShort>,
     /// Absent when no Telegram bot token was given.
     pub telegram: Option<Arc<telegram::Telegram>>,
+    /// Absent unless all four Discord keys were given.
+    pub discord: Option<Arc<discord::Discord>>,
+    /// Absent only when its key could not be read or made.
+    pub push: Option<Arc<push::Push>>,
+    /// Every place an alert goes; absent when neither bot is set up.
+    pub notify: Option<Arc<notify::Notifier>>,
     /// The exchanges' market data, for browsers on networks that block them.
     pub relay: Arc<relay::Relay>,
     /// What one visitor may ask of the server; see `limits`.
@@ -173,6 +179,7 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/footprint", get(footprint::bars))
         .route("/footprint/markets", get(footprint::recorded))
         .route("/footprint/history", get(footprint_history::history))
+        .route("/seconds", get(seconds::bars))
         .route("/heatmap", get(heatmap::columns))
         .route("/heatmap/markets", get(heatmap::recorded))
         .route("/account", get(account::status))
@@ -186,7 +193,18 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/telegram", get(telegram::status).patch(telegram::set_clock))
         .route("/telegram/link", axum::routing::post(telegram::link))
         .route("/telegram/test", axum::routing::post(telegram::test))
-        .route("/telegram/{chat_id}", delete(telegram::unlink))
+        .route("/telegram/{chat_id}", delete(telegram::unlink).patch(telegram::set_muted))
+        .route("/discord", get(discord::status).patch(discord::set_clock))
+        .route("/discord/link", axum::routing::post(discord::link))
+        .route("/discord/collect/{state}", get(discord::collect))
+        .route("/account/merge/{offer}", get(account::merge_offer).post(account::merge))
+        .route("/account/key/{provider}", delete(account::unlink))
+        .route("/discord/test", axum::routing::post(discord::test))
+        .route("/discord/callback", get(discord::callback))
+        .route("/discord/{user_id}", delete(discord::unlink).patch(discord::set_muted))
+        .route("/push", get(push::status).post(push::subscribe).patch(push::set_clock))
+        .route("/push/test", axum::routing::post(push::test))
+        .route("/push/{id}", delete(push::unlink).patch(push::set_muted))
         .route("/liquidations/{ticker}", get(liquidations::stats))
         .route("/liquidations/{ticker}/live", get(liquidations::live))
         .route("/whales", get(whales::list))
@@ -271,7 +289,7 @@ async fn markets(State(state): State<AppState>) -> Response {
 async fn catalog_wire(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let wire = state.catalog.wire().await;
     let takes_brotli = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|e| e.trim().starts_with("br")));
-    let kept = [(header::CONTENT_TYPE, "application/json"), (header::VARY, "accept-encoding"), (header::CACHE_CONTROL, "public, max-age=300")];
+    let kept = [(header::CONTENT_TYPE, "application/json"), (header::VARY, "accept-encoding"), (header::CACHE_CONTROL, "public, max-age=120")];
     if takes_brotli && !wire.brotli.is_empty() {
         (kept, [(header::CONTENT_ENCODING, "br")], wire.brotli).into_response()
     } else {

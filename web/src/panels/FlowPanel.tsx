@@ -12,8 +12,12 @@
  * The list is the panel; what counts as hard — a size per market, and whether
  * Telegram hears about it — sits under the gear, since it is set once and read
  * every minute after.
+ *
+ * A reader's own coins the server reads on its first eleven markets; on the
+ * other exchanges this browser counts them itself while the panel is open
+ * (lib/flow-local), and those rows say so.
  */
-import { createEffect, createSignal, For, on, onCleanup, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { api, errorText, type FlowCoin, type FlowEvent, type FlowMarket, type FlowSpan, type FlowState } from '../lib/api';
 import { ExchangeLogo, exchangeOfVenue } from '../lib/exchanges';
 import { useDismiss } from '../lib/dismiss';
@@ -24,7 +28,7 @@ import { setOverlay } from '../app/ui';
 import { readUsd, shortUsd } from '../lib/flow';
 import { formatClock, formatDateTime } from '../lib/timezone';
 import { toast } from '../lib/toasts';
-import type { FlowPanelState } from '../workspace/model';
+import type { FlowPanelState, FlowSortKey } from '../workspace/model';
 import { patchPanel } from '../workspace/store';
 import { tl, tlf } from '../lib/i18n';
 
@@ -205,6 +209,66 @@ export function FlowPanel(props: { panel: FlowPanelState }) {
   };
 
   const markets = (): FlowMarket[] => state()?.markets ?? [];
+  // A reader's own coins on the exchanges the server leaves to this browser.
+  const [local, setLocal] = createSignal<FlowMarket[]>([]);
+  const own = () => coins().filter((c) => !fixed(c)).map((c) => c.coin);
+  createEffect(
+    on(
+      () => own().join(),
+      (list) => {
+        if (!list) return setLocal([]);
+        let off: (() => void) | undefined;
+        let gone = false;
+        void import('../lib/flow-local').then((m) => {
+          if (gone) return;
+          off = m.watch(list.split(','));
+          const read = () => setLocal(list.split(',').includes(shown()) ? m.rows(shown()) : []);
+          read();
+          const timer = setInterval(read, 2_000);
+          const stop = off;
+          off = () => {
+            clearInterval(timer);
+            stop();
+          };
+        });
+        onCleanup(() => {
+          gone = true;
+          off?.();
+        });
+      },
+    ),
+  );
+  /** The table's rows: the server's, then this browser's own, in the column's order where one is chosen. */
+  const rows = createMemo((): (FlowMarket & { local?: boolean })[] => {
+    const all = [...markets(), ...local().map((m) => ({ ...m, local: true }))];
+    const sort = props.panel.sort;
+    if (!sort) return all;
+    const { by, dir } = sort;
+    // Exchanges A to Z first; a figure, the most bought first.
+    return by === 'market'
+      ? all.sort((a, b) => dir * venueLabel(a.market).localeCompare(venueLabel(b.market)))
+      : all.sort((a, b) => dir * (b[by] - a[by]));
+  });
+
+  const byMarket = createMemo(() => new Map(rows().map((m) => [m.market, m])));
+  /** Most bought first, then most sold first, then the server's order again. */
+  const sortBy = (by: FlowSortKey) => {
+    const now = props.panel.sort;
+    patchPanel(props.panel.id, { sort: now?.by !== by ? { by, dir: 1 } : now.dir === 1 ? { by, dir: -1 } : undefined });
+  };
+  const Head = (p: { by: FlowSortKey; label: string; right?: boolean }) => (
+    <button
+      class="fl-sort"
+      classList={{ r: p.right, on: props.panel.sort?.by === p.by }}
+      data-tip={p.by === 'market' ? 'Sort by exchange' : 'Sort: most bought first, then most sold, then as the server lists them'}
+      onClick={() => sortBy(p.by)}
+    >
+      {p.label}
+      <Show when={props.panel.sort?.by === p.by}>
+        <span class="arrow">{props.panel.sort!.dir === 1 ? (p.by === 'market' ? '↓' : '▼') : p.by === 'market' ? '↑' : '▲'}</span>
+      </Show>
+    </button>
+  );
   const events = (): FlowEvent[] => state()?.events ?? [];
   /** The markets being weighed for this reader: the rest are only watched. */
   const told = () => markets().filter((m) => m.notify).length;
@@ -406,24 +470,28 @@ export function FlowPanel(props: { panel: FlowPanelState }) {
 
       <div class="flow-table">
         <div class="flow-head">
-          <span>{shown()} {tl('· net taker flow')}</span>
-          <span class="r">{tl('1m')}</span>
-          <span class="r">{tl('1h')}</span>
-          <span class="r">{tl('4h')}</span>
-          <span class="r">{tl('12h')}</span>
-          <span class="r">{tl('24h')}</span>
+          <Head by="market" label={`${shown()} ${tl('· net taker flow')}`} />
+          <Head by="minute" label={tl('1m')} right />
+          <Head by="h1" label={tl('1h')} right />
+          <Head by="h4" label={tl('4h')} right />
+          <Head by="h12" label={tl('12h')} right />
+          <Head by="day" label={tl('24h')} right />
         </div>
-        <For each={markets()} fallback={<div class="empty">{error() ?? tl('This server follows no market’s flow.')}</div>}>
-          {(m) => (
-            <div class="flow-line">
-              <Venue market={m.market} />
-              <span class={`num r ${tone(m.minute)}`}>{money(m.minute)}</span>
-              <span class={`num r ${tone(m.h1)}`}>{money(m.h1)}</span>
-              <span class={`num r ${tone(m.h4)}`}>{money(m.h4)}</span>
-              <span class={`num r ${tone(m.h12)}`}>{money(m.h12)}</span>
-              <span class={`num r ${tone(m.day)}`}>{money(m.day)}</span>
-            </div>
-          )}
+        {/* Keyed by market: each poll changes figures, and the rows stay while only their text does. */}
+        <For each={rows().map((m) => m.market)} fallback={<div class="empty">{error() ?? tl('This server follows no market’s flow.')}</div>}>
+          {(market) => {
+            const m = () => byMarket().get(market) ?? rows()[0]!;
+            return (
+              <div class="flow-line" classList={{ local: m().local }} data-tip={m().local ? 'Counted in this browser while this panel is open, kept here a day' : undefined}>
+                <Venue market={market} />
+                <span class={`num r ${tone(m().minute)}`}>{money(m().minute)}</span>
+                <span class={`num r ${tone(m().h1)}`}>{money(m().h1)}</span>
+                <span class={`num r ${tone(m().h4)}`}>{money(m().h4)}</span>
+                <span class={`num r ${tone(m().h12)}`}>{money(m().h12)}</span>
+                <span class={`num r ${tone(m().day)}`}>{money(m().day)}</span>
+              </div>
+            );
+          }}
         </For>
       </div>
 

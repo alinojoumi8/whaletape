@@ -292,8 +292,11 @@ const CONSTS: [(&str, f64); 13] = [
     ("saturday", 7.0),
 ];
 
+/// An alert's mark: amber, above the bar.
+const ALERT_COLOUR: u32 = 0xff98_00ff;
+
 /// What a script draws along the bars, at its top level.
-const DRAWS: [&str; 11] = ["plot", "candles", "ohlc", "histogram", "hline", "fill", "mark", "background", "barcolor", "overlay", "title"];
+const DRAWS: [&str; 12] = ["plot", "candles", "ohlc", "histogram", "hline", "fill", "mark", "alert", "background", "barcolor", "overlay", "title"];
 /// Shapes it keeps and moves, anywhere.
 const SHAPES: [&str; 22] = [
     "line", "label", "box", "delete", "set_x1", "set_y1", "set_x2", "set_y2", "set_xy1", "set_xy2", "set_x", "set_y", "set_xy", "set_text", "set_color", "set_textcolor", "set_width", "get_x1", "get_y1", "get_x2", "get_y2",
@@ -503,6 +506,8 @@ pub enum Run {
     /// Open, high, low and close, and the body's, wicks' and border's colours where given.
     Candles(Box<[Ex; 4]>, Box<[Option<Ex>; 3]>),
     Mark(usize, Ex),
+    /// `alert(condition, text)`: which alert, the mark it draws, its condition and its text.
+    Alert(usize, usize, Ex, Tx),
     Background(usize, Ex),
     BarColor(Ex),
     Cell(Ex, Ex, Tx, Ex, Ex),
@@ -558,6 +563,8 @@ pub struct Program {
     /// `candles(…)` or `ohlc(…)`, once a script.
     pub candles: Option<CandleSpec>,
     pub marks: Vec<MarkSpec>,
+    /// `alert(…)` calls: the mark each draws.
+    pub alerts: Vec<usize>,
     pub fills: Vec<(usize, usize, u32)>,
     pub backgrounds: usize,
     pub bar_colors: bool,
@@ -1532,12 +1539,31 @@ impl<'a> Compiler<'a> {
                 self.program.fills.push((ia, ib, colour));
                 Ok(None)
             }
-            "mark" => {
-                let spec = ["condition", "text", "place", "color"];
-                let a = self.bind(node.at, name, &spec, args, named)?;
-                let Some(cond) = a[0] else { return Err(Error::at(node.at, "mark(condition, \"Text\", above or below, color)")) };
+            // An alert draws a mark of its own, amber above the bar, and is told where it holds.
+            "mark" | "alert" => {
+                let alert = name == "alert";
+                let spec = if alert { ["condition", "text", "", ""] } else { ["condition", "text", "place", "color"] };
+                let a = self.bind(node.at, name, &spec[..if alert { 2 } else { 4 }], args, named)?;
+                let Some(cond) = a[0] else {
+                    return Err(Error::at(node.at, if alert { "alert(condition, \"Text\"): told on a closed bar where the condition holds" } else { "mark(condition, \"Text\", above or below, color)" }));
+                };
+                // Plain texts: a format's code weighs in the wasm.
+                const _: () = assert!(crate::MAX_ALERTS == 8 && MAX_MARKS == 16);
                 if self.program.marks.len() >= MAX_MARKS {
-                    return Err(Error::at(node.at, format!("{MAX_MARKS} marks at most")));
+                    return Err(Error::at(node.at, "16 marks at most, an alert's counted"));
+                }
+                if alert {
+                    if self.program.alerts.len() >= crate::MAX_ALERTS {
+                        return Err(Error::at(node.at, "8 alerts at most"));
+                    }
+                    let text = match a[1] {
+                        Some(t) => self.text(t, true)?,
+                        None => Tx::Lit(Rc::from("")),
+                    };
+                    let cond = self.num(cond, true)?;
+                    self.program.marks.push(MarkSpec { text: String::new(), above: true, color: ALERT_COLOUR });
+                    self.program.alerts.push(self.program.marks.len() - 1);
+                    return Ok(Some(Run::Alert(self.program.alerts.len() - 1, self.program.marks.len() - 1, cond, text)));
                 }
                 let text = match a[1] {
                     None => String::new(),
@@ -1546,7 +1572,7 @@ impl<'a> Compiler<'a> {
                 if text.chars().count() > 12 {
                     return Err(Error::at(node.at, "a mark's text is 12 characters at most"));
                 }
-                let above = match a[2] {
+                let above = match a.get(2).copied().flatten() {
                     None => false,
                     Some(n) => match &n.expr {
                         Expr::Name(w) if w == "above" => true,
@@ -1554,7 +1580,7 @@ impl<'a> Compiler<'a> {
                         _ => return Err(Error::at(n.at, "above or below")),
                     },
                 };
-                let colour = match self.fixed_colour(a[3])? {
+                let colour = match self.fixed_colour(a.get(3).copied().flatten())? {
                     None => COLOURS[if above { 2 } else { 0 }].1,
                     Some(e) => Self::colour_of(&e).ok_or_else(|| Error::at(node.at, "a mark's colour is the same on every bar"))?.unwrap_or(0),
                 };

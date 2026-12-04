@@ -11,7 +11,7 @@ import { batch, createMemo, createSignal, For, type JSX, Match, onCleanup, onMou
 import { Portal } from 'solid-js/web';
 import { setDrawingsChanged, setJournalOpen, setShownPattern, setShownTrades } from '../app/ui';
 import { AccountCard } from '../components/Account';
-import { NumField } from '../components/NumField';
+import { NumField, Tabs } from '../components/controls';
 import { SymbolSearch } from '../components/SymbolSearch';
 import { api, catalog, errorText, type AccountStatus } from '../lib/api';
 import { readPref, writePref } from '../lib/prefs';
@@ -194,15 +194,7 @@ export function Journal() {
       <header class="jr-head">
         <span class="jr-title">{tl('Journal')}</span>
         <Show when={signedIn()}>
-          <nav class="chips jr-tabs">
-            <For each={TABS}>
-              {([id, label]) => (
-                <button classList={{ on: tab() === id }} onClick={() => setTab(id)}>
-                  {label}
-                </button>
-              )}
-            </For>
-          </nav>
+          <Tabs items={TABS.map(([id, label]) => ({ id, label }))} value={tab()} onChange={setTab} />
         </Show>
         <span class="grow" />
         <Show when={signedIn()}>

@@ -308,7 +308,7 @@ export function WatchlistPanel(props: { panel: WatchlistPanelState }) {
   };
 
   return (
-    <div class="panelcol wl">
+    <div class="panelcol wl" classList={{ plain: props.panel.fade === false }}>
       <div class="toolbar">
         <span class="caps" style={{ padding: '0 4px' }}>
           {tl('Watchlist')}
@@ -469,6 +469,10 @@ export function WatchlistPanel(props: { panel: WatchlistPanelState }) {
               </button>
               <button onClick={run(() => addSymbol(item !== null && isSection(item) ? sectionEnd(items(), at) : item === null ? at : at + 1))}>
                 {tl('Add symbol…')}<span class="dim">{item !== null && isSection(item) ? tl('to this section') : item === null ? '' : tl('below')}</span>
+              </button>
+              <hr />
+              <button onClick={run(() => patchPanel(id, { fade: props.panel.fade === false }))}>
+                {tl('Price glow')}<span class="dim">{props.panel.fade === false ? tl('plain') : tl('fading')}</span>
               </button>
               <Show when={item !== null}>
                 <hr />

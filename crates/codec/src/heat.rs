@@ -10,13 +10,21 @@
 //! next, so most rows change by nothing, and a run of rows that did not is one
 //! number.
 //!
+//! Bids and asks are summed into the rows: the book never crosses, so a row
+//! under the price holds bids alone and one over it asks alone. Only the row the
+//! price is in (`MID`: `base` is always that row less `ROWS / 2`) may hold both,
+//! and how much of it is bids is kept beside the rows, so the two sides can be
+//! told apart in every column.
+//!
 //! ```text
+//! 0, SIDED                           varints: the format with the middle row's bids (none: the first one)
 //! count                              varint
 //! a column each:
 //!   gap                              varint: columns skipped since the one before (the first: its index k)
 //!   base                             signed varint: change from the one before's
 //!   rows                             runs: unchanged rows (varint), then one change (signed varint),
 //!                                    until ROWS rows are told; a run that ends the column needs no change
+//!   bid                              signed varint: the middle row's bids, change from the one before's
 //! ```
 //!
 //! Measured on Binance's BTC perpetual: some 110 bytes a column, 64 deflated.
@@ -25,6 +33,10 @@ use crate::varint::{self, Reader};
 
 /// Rows a column holds.
 pub const ROWS: usize = 256;
+/// The row the price was in when the column was taken: under it bids, over it asks.
+pub const MID: usize = ROWS / 2;
+/// Marks the format that keeps the middle row's bids.
+const SIDED: u64 = 1;
 /// Log steps a doubling of size.
 const PER_DOUBLING: f64 = 16.0;
 /// The smallest size told apart from none: a hundredth of a coin.
@@ -50,11 +62,34 @@ pub struct Column {
     pub base: i64,
     /// `ROWS` kept sizes, the lowest row first.
     pub q: Vec<u32>,
+    /// How much of row `MID` is bids, kept as a size is: the rest of it is asks.
+    pub bid: u32,
+}
+
+impl Column {
+    /// Row `r`'s bids and asks, in coins.
+    pub fn sides(&self, r: usize) -> (f64, f64) {
+        let size = size_of(self.q.get(r).copied().unwrap_or(0));
+        match r.cmp(&MID) {
+            std::cmp::Ordering::Less => (size, 0.0),
+            std::cmp::Ordering::Greater => (0.0, size),
+            std::cmp::Ordering::Equal => {
+                let bid = size_of(self.bid).min(size);
+                (bid, size - bid)
+            }
+        }
+    }
 }
 
 /// The columns, oldest first, as bytes.
 pub fn encode(columns: &[Column]) -> Vec<u8> {
     let mut out = Vec::with_capacity(columns.len() * 128);
+    if columns.is_empty() {
+        varint::put_u(&mut out, 0);
+        return out;
+    }
+    varint::put_u(&mut out, 0);
+    varint::put_u(&mut out, SIDED);
     varint::put_u(&mut out, columns.len() as u64);
     let mut before: Option<&Column> = None;
     for c in columns {
@@ -79,6 +114,7 @@ pub fn encode(columns: &[Column]) -> Vec<u8> {
         if run > 0 {
             varint::put_u(&mut out, run);
         }
+        varint::put_i(&mut out, i64::from(c.bid) - i64::from(before.map_or(0, |b| b.bid)));
         before = Some(c);
     }
     out
@@ -87,7 +123,15 @@ pub fn encode(columns: &[Column]) -> Vec<u8> {
 /// What `encode` wrote, or none where the bytes are not a whole set of columns.
 pub fn decode(bytes: &[u8]) -> Option<Vec<Column>> {
     let mut r = Reader::new(bytes);
-    let count = r.u()? as usize;
+    let mut count = r.u()? as usize;
+    // Written before the middle row's bids were kept: a count alone, that row taken as half each.
+    let sided = count == 0 && !r.is_empty();
+    if sided {
+        if r.u()? != SIDED {
+            return None;
+        }
+        count = r.u()? as usize;
+    }
     let mut out: Vec<Column> = Vec::with_capacity(count.min(1 << 16));
     for _ in 0..count {
         let gap = r.u()? as i64;
@@ -111,7 +155,9 @@ pub fn decode(bytes: &[u8]) -> Option<Vec<Column>> {
             q[row] = u32::try_from(i64::from(was) + r.i()?).ok()?;
             row += 1;
         }
-        out.push(Column { k, base, q });
+        // Half the row: a doubling is PER_DOUBLING steps down.
+        let bid = if sided { (i64::from(before.map_or(0, |b| b.bid)) + r.i()?) as u32 } else { q[MID].saturating_sub(PER_DOUBLING as u32) };
+        out.push(Column { k, base, q, bid });
     }
     r.is_empty().then_some(out)
 }
@@ -130,8 +176,8 @@ pub fn fold(columns: &[Column], by: i64) -> Vec<Column> {
     for c in columns {
         let k = c.k.div_euclid(by.max(1));
         match out.last_mut() {
-            Some(o) if o.k == k => (o.base, o.q) = (c.base, c.q.clone()),
-            _ => out.push(Column { k, base: c.base, q: c.q.clone() }),
+            Some(o) if o.k == k => (o.base, o.q, o.bid) = (c.base, c.q.clone(), c.bid),
+            _ => out.push(Column { k, ..c.clone() }),
         }
     }
     out
@@ -142,7 +188,7 @@ mod tests {
     use super::*;
 
     fn column(k: i64, base: i64, f: impl Fn(usize) -> f64) -> Column {
-        Column { k, base, q: (0..ROWS).map(|r| quantize(f(r))).collect() }
+        Column { k, base, q: (0..ROWS).map(|r| quantize(f(r))).collect(), bid: quantize(f(MID) / 3.0) }
     }
 
     #[test]
@@ -168,6 +214,27 @@ mod tests {
         assert!(same.len() < encode(&[column(1_005, 2_302, |_| 1.0)]).len() + 6, "{}", same.len());
         assert!(decode(&bytes[..bytes.len() - 1]).is_none());
         assert_eq!(decode(&encode(&[])).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn the_middle_row_keeps_its_bids_and_older_columns_still_read() {
+        let mut a = column(7, 500, |r| if r == MID { 9.0 } else { 1.0 });
+        a.bid = quantize(6.0);
+        let b = Column { k: 8, bid: quantize(2.0), ..a.clone() };
+        let back = decode(&encode(&[a.clone(), b.clone()])).unwrap();
+        assert_eq!(back, vec![a.clone(), b]);
+        let (bid, ask) = back[0].sides(MID);
+        assert!((bid - 6.0).abs() < 0.2 && (ask - 3.0).abs() < 0.3, "{bid} {ask}");
+        assert_eq!(back[0].sides(MID - 1).1, 0.0, "under the price: bids alone");
+        assert_eq!(back[0].sides(MID + 1).0, 0.0, "over it: asks alone");
+        // The format before: a count, then the columns, no bids.
+        let mut old = vec![1u8];
+        old.extend_from_slice(&encode(&[Column { bid: 0, ..a.clone() }])[3..]);
+        assert_eq!(old.pop(), Some(0), "no change of bids: a zero");
+        let was = decode(&old).unwrap();
+        assert_eq!(&was[0].q, &a.q);
+        assert!((size_of(was[0].bid) / size_of(a.q[MID]) - 0.5).abs() < 0.03, "half the row taken as bids");
+        assert!(decode(&[0, 9, 0]).is_none(), "a format not known");
     }
 
     #[test]

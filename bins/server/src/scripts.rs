@@ -336,6 +336,8 @@ pub async fn counts(state: &AppState, now: i64) -> Value {
 pub struct Listing {
     /// Removed ones alone, or none of them.
     removed: Option<bool>,
+    /// Public ones alone, or private ones alone.
+    public: Option<bool>,
 }
 
 fn no_store(body: Value) -> Response {
@@ -348,11 +350,18 @@ pub async fn moderate_list(State(state): State<AppState>, headers: HeaderMap, Qu
     if let Some(answer) = refused(&state, &headers) {
         return answer;
     }
-    let filter = match q.removed {
-        Some(true) => "WHERE s.removed_at IS NOT NULL",
-        Some(false) => "WHERE s.removed_at IS NULL",
-        None => "",
-    };
+    let mut filter: Vec<&str> = Vec::new();
+    match q.removed {
+        Some(true) => filter.push("s.removed_at IS NOT NULL"),
+        Some(false) => filter.push("s.removed_at IS NULL"),
+        None => {}
+    }
+    match q.public {
+        Some(true) => filter.push("s.public"),
+        Some(false) => filter.push("NOT s.public"),
+        None => {}
+    }
+    let filter = if filter.is_empty() { String::new() } else { format!("WHERE {}", filter.join(" AND ")) };
     let read = async {
         let rows = state
             .pool

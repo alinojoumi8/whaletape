@@ -40,7 +40,8 @@ use crate::api::{owner, ApiError, ApiResult, AppState};
 use crate::catalog::Catalog;
 use crate::dns::Doh;
 use crate::drives::{self, Fill, Found, Hit, Plan, Point, Setup, Side};
-use crate::telegram::{self, Telegram};
+use crate::notify::Notifier;
+use crate::telegram;
 
 /// Coins screened, by a day's turnover.
 pub(crate) const COINS: usize = 200;
@@ -139,15 +140,15 @@ struct Screener {
     pool: deadpool_postgres::Pool,
     http: reqwest::Client,
     catalog: Arc<Catalog>,
-    telegram: Option<Arc<Telegram>>,
+    notify: Option<Arc<Notifier>>,
     /// The site's address, for the link in a message that opens its chart.
     site: Option<String>,
 }
 
-pub fn start(pool: deadpool_postgres::Pool, doh: &Arc<Doh>, catalog: Arc<Catalog>, telegram: Option<Arc<Telegram>>, site: Option<String>) {
+pub fn start(pool: deadpool_postgres::Pool, doh: &Arc<Doh>, catalog: Arc<Catalog>, notify: Option<Arc<Notifier>>, site: Option<String>) {
     let http = reqwest::Client::builder().dns_resolver(doh.resolver()).timeout(Duration::from_secs(20)).build().unwrap_or_default();
     let site = site.map(|s| s.trim_end_matches('/').to_string()).filter(|s| s.starts_with("http"));
-    let screener = Arc::new(Screener { pool, http, catalog, telegram, site });
+    let screener = Arc::new(Screener { pool, http, catalog, notify, site });
     tokio::spawn(screener.clone().run());
     tokio::spawn(screener.watch());
 }
@@ -341,7 +342,7 @@ impl Screener {
                 &[&bar, &now_ms(), &LIMIT_SCORE],
             )
             .await?;
-        let Some(telegram) = self.telegram.as_ref().filter(|_| !set.is_empty()) else { return Ok(()) };
+        let Some(notify) = self.notify.as_ref().filter(|_| !set.is_empty()) else { return Ok(()) };
         let mut limits: Vec<Limit> = set
             .iter()
             .map(|r| Limit {
@@ -361,7 +362,7 @@ impl Screener {
         limits.sort_by_key(|l| (l.frame == Frame::H4, -l.score));
         for reader in client.query("SELECT owner FROM signal_watch WHERE limits", &[]).await? {
             let owner: String = reader.get(0);
-            telegram.send_to_owner(&owner, |offset| limit_text(&limits, bar, offset)).await;
+            notify.send_to_owner(&owner, |offset| limit_text(&limits, bar, offset)).await;
         }
         Ok(())
     }
@@ -449,10 +450,10 @@ impl Screener {
                 reached.push((market, setup, price, lv));
             }
         }
-        let Some(telegram) = self.telegram.as_ref().filter(|_| !reached.is_empty()) else { return Ok(()) };
+        let Some(notify) = self.notify.as_ref().filter(|_| !reached.is_empty()) else { return Ok(()) };
         for reader in client.query("SELECT owner FROM signal_watch WHERE touch", &[]).await? {
             let owner: String = reader.get(0);
-            telegram.send_to_owner(&owner, |offset| touch_text(&reached, now, offset, |market, at| self.touch_link(market, at))).await;
+            notify.send_to_owner(&owner, |offset| touch_text(&reached, now, offset, |market, at| self.touch_link(market, at))).await;
         }
         Ok(())
     }
@@ -749,7 +750,7 @@ impl Screener {
                 &[&bar, &now_ms(), &Frame::D1.step()],
             )
             .await?;
-        let Some(telegram) = self.telegram.as_ref().filter(|_| !turned.is_empty()) else { return Ok(()) };
+        let Some(notify) = self.notify.as_ref().filter(|_| !turned.is_empty()) else { return Ok(()) };
         let mut lines: Vec<Told> = turned
             .iter()
             .map(|r| Told {
@@ -774,7 +775,7 @@ impl Screener {
         lines.sort_by_key(|t| (t.frame == Frame::H4, -t.score));
         for reader in client.query("SELECT owner FROM signal_watch WHERE notify", &[]).await? {
             let owner: String = reader.get(0);
-            telegram.send_to_owner(&owner, |offset| signal_text(&lines, bar, offset)).await;
+            notify.send_to_owner(&owner, |offset| signal_text(&lines, bar, offset)).await;
         }
         Ok(())
     }
@@ -1174,8 +1175,8 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> ApiResul
     let client = state.pool.get().await?;
     let watch = client.query_opt("SELECT notify, touch, limits FROM signal_watch WHERE owner = $1", &[&owner]).await?;
     let (notify, notify_touch, notify_limits) = watch.map_or((false, false, false), |r| (r.get::<_, bool>(0), r.get::<_, bool>(1), r.get::<_, bool>(2)));
-    let linked = match state.telegram.as_ref() {
-        Some(telegram) => !telegram.chats(&owner).await?.is_empty(),
+    let linked = match state.notify.as_ref() {
+        Some(notify) => notify.linked(&owner).await?,
         None => false,
     };
     let now = now_ms();
@@ -1281,7 +1282,7 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> ApiResul
         "notify": notify,
         "notifyTouch": notify_touch,
         "notifyLimits": notify_limits,
-        "telegram": state.telegram.is_some(),
+        "telegram": state.notify.is_some(),
         "linked": linked,
         "signals": signals,
         "ended": ended,

@@ -60,6 +60,36 @@ export function holdSession(token: string): void {
   location.reload();
 }
 
+/** A Discord sign-in this browser started, kept until it is collected: `state:time`. */
+const DISCORD_KEY = 'discordPending';
+
+/** Remember a Discord sign-in on its way, for whichever load comes back from it. */
+export function awaitDiscord(state: string): void {
+  writePref(DISCORD_KEY, `${state}:${Date.now()}`);
+}
+
+/**
+ * A Discord sign-in this browser started and no tab collected — Discord's page
+ * took the tab it began in, and the reader came back by the Back button, the
+ * page's own link (`?discord=`) or a new tab: collected here, once, within the
+ * fifteen minutes the server keeps it.
+ */
+export async function collectDiscord(): Promise<void> {
+  const fromLink = new URLSearchParams(location.search).get('discord');
+  if (fromLink) history.replaceState(null, '', location.pathname + location.hash);
+  const [kept, at] = (readPref(DISCORD_KEY) ?? '').split(':');
+  const state = fromLink ?? (Date.now() - Number(at) < 15 * 60_000 ? kept : '');
+  if (!state || !/^[a-z0-9]{8,64}$/.test(state)) return;
+  try {
+    const got = await (await fetch(`/api/discord/collect/${state}`, { headers: authHeaders() })).json();
+    if (got.state === 'waiting') return;
+    writePref(DISCORD_KEY, '');
+    if (got.state === 'done' && typeof got.session === 'string') holdSession(got.session);
+  } catch {
+    // Kept: the next load tries again.
+  }
+}
+
 let leaving = false;
 
 /**
@@ -85,4 +115,4 @@ export function takeNotice(): string | null {
 }
 
 /** The server's answer when what this browser holds no longer opens anything. */
-export const SIGNED_OUT = 'Signed out of this browser. Sign in with Telegram in Settings to open your account here again.';
+export const SIGNED_OUT = 'Signed out of this browser. Sign in in Settings → Account to open your account here again.';

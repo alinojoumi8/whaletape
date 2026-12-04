@@ -17,7 +17,7 @@ function setCustomTimeframe(timeframe: string, on: boolean): void {
 }
 
 /**
- * Every timeframe, built in and the reader's own, a column each of minutes,
+ * Every timeframe, built in and the reader's own, a column each of seconds, minutes,
  * hours, days, weeks and months, with a star to keep one in the chart's bar
  * and a row to add one of their own. Loaded the first time it opens.
  */
@@ -46,7 +46,7 @@ export function TimeframeMenu(props: { current: string; up: boolean; left: numbe
   };
   return (
     <div class="menu tf-menu" classList={{ up: props.up }} ref={props.fit} style={props.up ? { left: `${props.left}px`, bottom: '40px' } : { left: `${props.left}px`, top: '25px' }} onPointerDown={(e) => e.stopPropagation()}>
-      <For each={[0, 1, 2, 3, 4]}>
+      <For each={[0, 1, 2, 3, 4, 5]}>
         {(group) => (
           <div class="group">
             <For each={all().filter((tf) => tfGroup(tf) === group)}>
@@ -58,7 +58,7 @@ export function TimeframeMenu(props: { current: string; up: boolean; left: numbe
                     <button
                       class="num"
                       classList={{ cur: tf === props.current }}
-                      data-tip={!built ? tlf('{0} — custom', tfName(tf)) : built.live ? built.name : tlf('{0} — folded from shorter bars; closed bars only', built.name)}
+                      data-tip={!built ? tlf('{0} — custom', tfName(tf)) : tfGroup(tf) === 0 ? tlf('{0} — built from live trades', built.name) : built.live ? built.name : tlf('{0} — folded from shorter bars; closed bars only', built.name)}
                       onClick={() => props.onPick(tf)}
                     >
                       {tl(tfLabel(tf))}

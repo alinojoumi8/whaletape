@@ -22,6 +22,7 @@ const PATHS = {
   forecast: 'M3 18l7-6 3 3 8-9M15 6h6v6',
   barspattern: 'M5 6v12M3 9h4v5H3zM11 4v9M9 6h4v4H9zM17 10v10M15 12h4v5h-4z',
   vprofile: 'M4 3v18M4 5h6M4 9h11M4 13h16M4 17h8M4 21h4',
+  avprofile: 'M20 3v18M20 5h-6M20 9h-11M20 13h-16M20 17h-8M20 21h-4M4 4v4',
   comment: 'M4 4h16v11H9l-5 4z',
   pricerange: 'M12 3v18M8 7l4-4 4 4M8 17l4 4 4-4M5 3h14M5 21h14',
   daterange: 'M3 12h18M7 8l-4 4 4 4M17 8l4 4-4 4M3 5v14M21 5v14',

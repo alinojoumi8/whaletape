@@ -23,6 +23,7 @@ import { toast } from '../lib/toasts';
 import type { ChartPanelState } from '../workspace/model';
 import { doc, patchPanel } from '../workspace/store';
 import { tl, tlf } from '../lib/i18n';
+import { Tabs } from './controls';
 
 /** What the engine keeps of a chart's list (`parse_studies`). */
 const MOST_STUDIES = 12;
@@ -386,10 +387,13 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
             {tl('esc ✕')}
           </button>
         </header>
-        <nav class="ind-tabs" role="tablist" aria-label={tl('Which indicators')}>
-          <For each={TABS}>
-            {(t) => (
-              <button role="tab" aria-selected={tab() === t.id} classList={{ on: tab() === t.id }} onClick={() => choose(t.id)}>
+        <Tabs
+          class="ind-tabs"
+          label={tl('Which indicators')}
+          items={TABS.map((t) => ({
+            id: t.id,
+            label: (
+              <>
                 <Show when={t.id !== 'built-in'}>
                   <Icon name="ice" size={11} />
                 </Show>
@@ -397,10 +401,12 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
                 <Show when={q()}>
                   <span class="n">{found()[t.id].length}</span>
                 </Show>
-              </button>
-            )}
-          </For>
-        </nav>
+              </>
+            ),
+          }))}
+          value={tab()}
+          onChange={choose}
+        />
         <div class="list" ref={list} role="listbox">
           <Show when={tab() !== 'built-in' || defs.state !== 'errored'} fallback={<div class="empty warn">▲ {errorText(defs.error)}</div>}>
             <Show when={flat().length > 0 || (!q() && tab() === 'built-in')} fallback={<Empty />}>

@@ -4,7 +4,6 @@
  */
 import { Icon } from '../lib/icons';
 import { tl } from '../lib/i18n';
-
 export function ReferralDialog(props: { onClose(): void }) {
   return (
     <div class="backdrop" onPointerDown={() => props.onClose()}>

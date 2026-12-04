@@ -14,6 +14,8 @@ export const SAMPLE_MS = 3_000;
 export const COLUMNS = (3 * 3_600_000) / SAMPLE_MS;
 /** Price rows a column holds, centred on the price when it was taken. */
 export const ROWS = 256;
+/** The row the price is in: under it bids alone, over it asks alone (the book never crosses), in it both. */
+export const MID = ROWS / 2;
 
 /**
  * A row's height in price: a round step near 0.04% of the price, never finer
@@ -32,6 +34,8 @@ export interface Column {
   base: number;
   /** Size resting in each row, in coins, both sides of the book. */
   sizes: Float32Array;
+  /** How much of row MID is bids: the rest of it is asks. */
+  bid: number;
   /** Aggregated, the prices between which every book is summed: beyond, the first book alone. */
   reach?: [number, number];
 }
@@ -63,16 +67,20 @@ export function sample(books: readonly { bids: Levels; asks: Levels }[], step: n
       [lo, hi] = [Math.max(lo, low), Math.min(hi, high)];
     }
   }
+  let bid = 0;
   books.forEach((book, i) => {
     for (const side of [book.bids, book.asks]) {
       for (const [price, size] of side) {
         if (i > 0 && (price < lo || price > hi)) continue;
         const r = Math.floor(price / step) - base;
-        if (r >= 0 && r < ROWS && size > 0) sizes[r]! += size;
+        if (r >= 0 && r < ROWS && size > 0) {
+          sizes[r]! += size;
+          if (r === MID && side === book.bids) bid += size;
+        }
       }
     }
   });
-  return books.length > 1 && lo < hi ? { base, sizes, reach: [lo, hi] } : { base, sizes };
+  return books.length > 1 && lo < hi ? { base, sizes, bid, reach: [lo, hi] } : { base, sizes, bid };
 }
 
 /** Settings as stored on the chart: `key=value;…`, every key optional. */
@@ -90,6 +98,8 @@ export interface HeatSettings {
   sensitivity: 'high' | 'med' | 'low';
   /** The heatmap, the book now against the right edge, or both. */
   show: 'heat' | 'profile' | 'both';
+  /** The book's two sides: summed in the colormap, apart in bids' and asks' colours, or one alone. */
+  sides: 'together' | 'apart' | 'bids' | 'asks';
   /** Each cell's size written in it, where it is big enough. */
   cellValues: boolean;
   /** Sizes short: 1.2K. */
@@ -120,6 +130,7 @@ export const HEAT_DEFAULTS: HeatSettings = {
   resolution: 'hd',
   sensitivity: 'med',
   show: 'both',
+  sides: 'together',
   cellValues: true,
   compact: true,
   quote: true,
@@ -153,6 +164,7 @@ export function readHeat(raw: string | undefined): HeatSettings {
     else if (k === 'resolution') s.resolution = one(v, ['hd', 'sd'] as const) ?? s.resolution;
     else if (k === 'sensitivity') s.sensitivity = one(v, ['high', 'med', 'low'] as const) ?? s.sensitivity;
     else if (k === 'show') s.show = one(v, ['heat', 'profile', 'both'] as const) ?? s.show;
+    else if (k === 'sides') s.sides = one(v, ['together', 'apart', 'bids', 'asks'] as const) ?? s.sides;
     else if (k === 'extend') s.extend = one(v, ['off', 'viewport', 'bars'] as const) ?? s.extend;
     else if (k === 'extendBars') s.extendBars = Math.round(num(v, 1, 500) ?? s.extendBars);
     else if (k === 'lensGrid') s.lensGrid = v === '5' ? 5 : 3;
@@ -183,9 +195,28 @@ export const COLORMAPS: Record<string, { name: string; stops: number[] }> = {
   mono: { name: 'Mono', stops: [0x222428, 0x3c4048, 0x5e646e, 0x8c929c, 0xc2c7ce, 0xffffff] },
 };
 
-/** A colormap's 256 colours, `[r, g, b, a]` each, the faint end see-through so it never buries a candle. */
-export function colormap(name: string): [number, number, number, number][] {
-  const stops = (COLORMAPS[name] ?? COLORMAPS.ember!).stops;
+/**
+ * A colormap's 256 colours, `[r, g, b, a]` each, the faint end see-through so it
+ * never buries a candle. On a light chart the faint end all but vanishes into the
+ * white, and only the walls stand solid: a dark ramp half-opaque on white is mud.
+ */
+export function colormap(name: string, light = false): [number, number, number, number][] {
+  return ramp((COLORMAPS[name] ?? COLORMAPS.ember!).stops, light);
+}
+
+/** A side's ramp from its colour (`#rrggbb`): dark and faint, to the colour, to near white for the walls. */
+export function sideStops(hex: string): number[] {
+  const v = Number.parseInt(hex.replace('#', '').slice(0, 6), 16) || 0;
+  const at = (f: number, white: number) =>
+    [16, 8, 0].reduce((w, sh) => {
+      const c = (v >> sh) & 255;
+      return w | (Math.round(Math.min(255, c * f + (255 - c * f) * white)) << sh);
+    }, 0);
+  return [at(0.22, 0), at(0.5, 0), at(0.8, 0), at(1, 0), at(1, 0.35), at(1, 0.75)];
+}
+
+/** Stops spread over 256 colours, `[r, g, b, a]` each. */
+export function ramp(stops: readonly number[], light = false): [number, number, number, number][] {
   const ch = (c: number, s: number) => (c >> s) & 255;
   return Array.from({ length: 256 }, (_, i) => {
     const t = i / 255;
@@ -194,12 +225,23 @@ export function colormap(name: string): [number, number, number, number][] {
     const f = at - j;
     const [a, b] = [stops[j]!, stops[j + 1]!];
     const mix = (s: number) => Math.round(ch(a, s) + (ch(b, s) - ch(a, s)) * f);
-    return [mix(16), mix(8), mix(0), Math.round(255 * (0.45 + 0.55 * t))];
+    return [mix(16), mix(8), mix(0), Math.round(255 * (light ? 0.15 + 0.85 * t * t : 0.45 + 0.55 * t))];
   });
 }
 
 /** A colormap as ImageData words: bytes r, g, b, a in a little-endian word, backwards. */
-export const lutWords = (name: string): Uint32Array => Uint32Array.from(colormap(name), ([r, g, b, a]) => ((a << 24) | (b << 16) | (g << 8) | r) >>> 0);
+export const lutWords = (name: string, light = false): Uint32Array => words(colormap(name, light));
+
+/** Colours as ImageData words: bytes r, g, b, a in a little-endian word, backwards. */
+export const words = (colours: [number, number, number, number][]): Uint32Array => Uint32Array.from(colours, ([r, g, b, a]) => ((a << 24) | (b << 16) | (g << 8) | r) >>> 0);
+
+/** Whether a colour (`#rrggbb`) is a light one: a chart on it wants the heatmap's light colours. */
+export function isLight(hex: string): boolean {
+  const v = Number.parseInt(hex.replace('#', '').slice(0, 6), 16);
+  if (!Number.isFinite(v)) return false;
+  const [r, g, b] = [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 140;
+}
 
 export const css = ([r, g, b, a]: [number, number, number, number]): string => `rgba(${r},${g},${b},${(a / 255).toFixed(2)})`;
 

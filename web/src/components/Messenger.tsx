@@ -20,12 +20,16 @@ import { noteOnline, online } from '../lib/presence';
 import { username } from '../lib/username';
 import { tl, tlf } from '../lib/i18n';
 
+/** The developer's account: usernames are one to an account whatever their case, and a guest never signs. */
+const DEV = '@rsalianto';
+
 const EVERY_MS = 2500;
 const MAX_CHARS = 300;
 /** The ones a trader reaches for; any other can be typed or pasted. */
 const EMOJI = ['👍', '👎', '😂', '🤣', '😅', '😊', '😎', '🤔', '😭', '😡', '🙏', '👏', '🔥', '🚀', '🌙', '💎', '🙌', '💪', '🤝', '👀', '❤️', '💯', '✅', '❌', '⚠️', '📈', '📉', '💰', '💸', '🐂', '🐻', '🐋', '🎯', '⏳', '☕', '🎉', '😴', '🤡', '💀', '🤑'];
 
-const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+/** When a message was sent, short: "2 Dec 14:05". */
+const clock = (ms: number) => new Date(ms).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).replace(',', '');
 
 // ---------------------------------------------------------------- $BTC, priced
 
@@ -247,6 +251,11 @@ export function Messenger(props: { onClose(): void }) {
                     <span class="who" classList={{ signed: m.signed }}>
                       {m.name}
                     </span>
+                    <Show when={m.signed && m.name.toLowerCase() === DEV}>
+                      <i class="msgr-dev" data-tip="tradoor's developer">
+                        DEV
+                      </i>
+                    </Show>
                     <span class="at">{clock(m.at)}</span>
                     <button
                       class="msgr-report"

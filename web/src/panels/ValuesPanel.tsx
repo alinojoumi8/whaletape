@@ -22,6 +22,7 @@ import type { ValuesPanelState } from '../workspace/model';
 import { marketOf, patchPanel, setPanelTimeframe, timeframeOf } from '../workspace/store';
 import { MarketButton, SESSION_NAME, TimeframeSelect } from './common';
 import { tl, tlf } from '../lib/i18n';
+import { Segmented } from '../components/controls';
 
 /** Momentum is read on these, shortest first. */
 const FRAMES = ['15m', '1h', '4h', '1d', '1w'];
@@ -220,12 +221,14 @@ export function ValuesPanel(props: { panel: ValuesPanelState }) {
                 {tl('profile')}
               </span>
               <TimeframeSelect value={timeframe()} onChange={(tf) => setPanelTimeframe(id, tf)} />
-              <button class="tb" classList={{ on: props.panel.basis === 'volume' }} data-tip="Value area weighted by volume traded at each price" onClick={() => patchPanel(id, { basis: 'volume' })}>
-                {tl('Vol')}
-              </button>
-              <button class="tb" classList={{ on: props.panel.basis === 'tpo' }} data-tip="Value area weighted by time spent at each price" onClick={() => patchPanel(id, { basis: 'tpo' })}>
-                TPO
-              </button>
+              <Segmented
+                items={[
+                  { id: 'volume', label: tl('Vol'), tip: 'Value area weighted by volume traded at each price' },
+                  { id: 'tpo', label: 'TPO', tip: 'Value area weighted by time spent at each price' },
+                ]}
+                value={props.panel.basis}
+                onChange={(basis) => patchPanel(id, { basis })}
+              />
             </div>
             <table class="vx-table vx-levels">
               <tbody>

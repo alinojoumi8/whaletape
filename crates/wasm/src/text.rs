@@ -1,6 +1,6 @@
 //! The text layer: a 2D canvas over the GPU one.
 
-use tradoor_render::{Align, Baseline, Frame};
+use tradoor_render::{Align, Baseline, Color, Frame, Rect};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{OffscreenCanvas, OffscreenCanvasRenderingContext2d as Ctx, Path2d};
 
@@ -127,34 +127,52 @@ impl TextLayer {
         }
     }
 
+    /// The frame's text. A canvas's state is costly to change — a font is parsed
+    /// again each time it is set, and a clip is a save, a path and a restore — so
+    /// texts in a row under the same clip share it, and a font, alignment or
+    /// colour is set only when it is not the one already in place.
     fn texts(&self, frame: &Frame) {
         let ctx = &self.ctx;
-        let mut current = (0.0f32, None::<Align>, None::<Baseline>);
+        let mut clip: Option<Rect> = None;
+        // What the canvas holds now; none where a restore may have put back another.
+        let mut size: Option<f32> = None;
+        let mut align: Option<Align> = None;
+        let mut baseline: Option<Baseline> = None;
+        let mut color: Option<Color> = None;
         for t in &frame.texts {
-            if let Some(c) = t.clip {
-                ctx.save();
-                ctx.begin_path();
-                ctx.rect(f64::from(c.x), f64::from(c.y), f64::from(c.w), f64::from(c.h));
-                ctx.clip();
+            if t.clip != clip {
+                if clip.is_some() {
+                    ctx.restore();
+                    (size, align, baseline, color) = (None, None, None, None);
+                }
+                if let Some(c) = t.clip {
+                    ctx.save();
+                    ctx.begin_path();
+                    ctx.rect(f64::from(c.x), f64::from(c.y), f64::from(c.w), f64::from(c.h));
+                    ctx.clip();
+                }
+                clip = t.clip;
             }
-            if t.clip.is_some() || current.0 != t.size {
+            if size != Some(t.size) {
                 ctx.set_font(&font(t.size, self.bold));
+                size = Some(t.size);
             }
-            if t.clip.is_some() || current.1 != Some(t.align) {
+            if align != Some(t.align) {
                 ctx.set_text_align(match t.align {
                     Align::Left => "left",
                     Align::Center => "center",
                     Align::Right => "right",
                 });
+                align = Some(t.align);
             }
-            if t.clip.is_some() || current.2 != Some(t.baseline) {
+            if baseline != Some(t.baseline) {
                 ctx.set_text_baseline(match t.baseline {
                     Baseline::Top => "top",
                     Baseline::Middle => "middle",
                     Baseline::Bottom => "bottom",
                 });
+                baseline = Some(t.baseline);
             }
-            current = (t.size, Some(t.align), Some(t.baseline));
             let (x, y) = (f64::from(t.x), f64::from(t.y));
             if let Some(bg) = t.background {
                 let width = ctx.measure_text(&t.text).map_or(0.0, |m| m.width());
@@ -171,13 +189,16 @@ impl TextLayer {
                 };
                 ctx.set_fill_style_str(&bg.css());
                 ctx.fill_rect(left - 3.0, top, width + 6.0, height);
+                color = Some(bg);
             }
-            ctx.set_fill_style_str(&t.color.css());
+            if color != Some(t.color) {
+                ctx.set_fill_style_str(&t.color.css());
+                color = Some(t.color);
+            }
             let _ = ctx.fill_text(&t.text, x, y);
-            if t.clip.is_some() {
-                ctx.restore();
-                current = (0.0, None, None);
-            }
+        }
+        if clip.is_some() {
+            ctx.restore();
         }
     }
 }

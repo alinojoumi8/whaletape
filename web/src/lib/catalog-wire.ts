@@ -44,9 +44,10 @@ export function readWire(wire: Wire): Listing {
 
 let held: { at: number; value: Promise<Listing> } | null = null;
 
-/** The catalogue, fetched and read once a half hour, shared by whoever asks in this page or worker. */
-export function listing(): Promise<Listing> {
-  if (held && Date.now() - held.at < 30 * 60_000) return held.value;
+/** The catalogue, fetched and read once a half hour, shared by whoever asks in this page or worker;
+ *  `fresh`, again past two minutes, for prices worth reading (the symbol search). */
+export function listing(fresh = false): Promise<Listing> {
+  if (held && Date.now() - held.at < (fresh ? 2 : 30) * 60_000) return held.value;
   const value = read('/api/catalog', {})
     .then((res) => {
       if (!res.ok) throw new Error(`the catalogue answered ${res.status}`);

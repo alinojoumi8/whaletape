@@ -2,7 +2,7 @@
 
 use tradoor_core::num::Within;
 use tradoor_core::format::fixed;
-use tradoor_core::format::format_price;
+use tradoor_core::format::{format_compact, format_price};
 use tradoor_core::studies::Group;
 use tradoor_core::ChartTimeframe;
 
@@ -92,12 +92,14 @@ pub enum DrawingKind {
     AnchoredVwap,
     /// The volume traded at each price between two times.
     VolumeProfile,
+    /// The volume traded at each price from one bar to the newest.
+    AnchoredProfile,
     /// The bars between two times, copied faintly to a third point: a past move laid where it might repeat.
     BarsPattern,
 }
 
 impl DrawingKind {
-    pub const ALL: [DrawingKind; 47] = [
+    pub const ALL: [DrawingKind; 48] = [
         Self::Path,
         Self::Brush,
         Self::Trendline,
@@ -144,6 +146,7 @@ impl DrawingKind {
         Self::Comment,
         Self::AnchoredVwap,
         Self::VolumeProfile,
+        Self::AnchoredProfile,
         Self::BarsPattern,
     ];
 
@@ -195,6 +198,7 @@ impl DrawingKind {
             Self::Comment => "comment",
             Self::AnchoredVwap => "avwap",
             Self::VolumeProfile => "vprofile",
+            Self::AnchoredProfile => "avprofile",
             Self::BarsPattern => "barspattern",
         }
     }
@@ -206,7 +210,7 @@ impl DrawingKind {
     /// Anchors the kind takes — the minimum for a path or brush.
     pub fn arity(self) -> usize {
         match self {
-            Self::Horizontal | Self::Vertical | Self::Cross | Self::Ray | Self::Text | Self::Circle | Self::MarkUp | Self::MarkDown | Self::PriceLabel | Self::Flag | Self::Pin | Self::Signpost | Self::Comment | Self::AnchoredVwap => 1,
+            Self::Horizontal | Self::Vertical | Self::Cross | Self::Ray | Self::Text | Self::Circle | Self::MarkUp | Self::MarkDown | Self::PriceLabel | Self::Flag | Self::Pin | Self::Signpost | Self::Comment | Self::AnchoredVwap | Self::AnchoredProfile => 1,
             Self::Long | Self::Short | Self::Channel | Self::Triangle | Self::RotRect | Self::Arc | Self::Curve | Self::Flat | Self::Disjoint | Self::Pitchfork | Self::Schiff | Self::ModSchiff | Self::FibExt | Self::BarsPattern => 3,
             Self::DCurve => 4,
             _ => 2,
@@ -279,6 +283,99 @@ impl Level {
     }
 }
 
+/// One of a profile's lines: its POC, value area edges, or their developing
+/// paths. `on,color,width,dash` — `1,#ffffff,1,solid`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineSpec {
+    pub on: bool,
+    pub color: Option<Color>,
+    pub width: f32,
+    pub dash: Dash,
+}
+
+impl LineSpec {
+    pub fn parse(s: &str) -> Self {
+        let mut parts = s.split(',').map(str::trim);
+        let on = parts.next().is_none_or(|p| p != "0");
+        let color = parts.next().and_then(Color::parse);
+        let width = parts.next().and_then(tradoor_core::format::parse_number).filter(|w| *w > 0.0).map_or(1.0, |w| w.min(8.0) as f32);
+        Self { on, color, width, dash: parts.next().map_or(Dash::Solid, Dash::parse) }
+    }
+
+    const fn off() -> Self {
+        Self { on: false, color: None, width: 1.0, dash: Dash::Solid }
+    }
+}
+
+/// What a profile's rows show: buying and selling side by side, the two
+/// together, or the one less the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ProfileVolume {
+    #[default]
+    UpDown,
+    Total,
+    Delta,
+}
+
+/// A volume profile's inputs and look.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfileStyle {
+    /// Rows from the low to the high, or ticks a row when `by_ticks`.
+    pub rows: u32,
+    pub by_ticks: bool,
+    pub volume: ProfileVolume,
+    /// The share of the volume in the value area, 0 to 1.
+    pub value_area: f64,
+    /// The histogram drawn at all: off, the lines alone.
+    pub bars: bool,
+    /// Each row's figure by its bar.
+    pub values: bool,
+    pub values_color: Option<Color>,
+    /// The longest row's length, a share of the box's width.
+    pub width: f32,
+    /// Rows grow from the box's right edge; `None`: as the kind has it.
+    pub right: Option<bool>,
+    pub up: Option<Color>,
+    pub down: Option<Color>,
+    pub va_up: Option<Color>,
+    pub va_down: Option<Color>,
+    pub poc: LineSpec,
+    pub vah: LineSpec,
+    pub val: LineSpec,
+    pub dev_poc: LineSpec,
+    pub dev_va: LineSpec,
+    pub box_color: Option<Color>,
+    /// The POC and value area's prices on the price scale; `None`: as the kind has it.
+    pub scale_labels: Option<bool>,
+}
+
+impl Default for ProfileStyle {
+    fn default() -> Self {
+        Self {
+            rows: 24,
+            by_ticks: false,
+            volume: ProfileVolume::UpDown,
+            value_area: 0.7,
+            bars: true,
+            values: false,
+            values_color: None,
+            width: 0.3,
+            right: None,
+            up: None,
+            down: None,
+            va_up: None,
+            va_down: None,
+            poc: LineSpec { on: true, ..LineSpec::off() },
+            vah: LineSpec::off(),
+            val: LineSpec::off(),
+            dev_poc: LineSpec::off(),
+            dev_va: LineSpec::off(),
+            box_color: None,
+            scale_labels: None,
+        }
+    }
+}
+
 /// How a drawing looks — every field optional, falling back to the theme and to
 /// what suits its kind. Keys and values come from the page as strings.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -333,6 +430,15 @@ pub struct DrawingStyle {
     /// The lower pane it is drawn in, by its group (`pct` for RSI and Stoch
     /// RSI, `oi`…), on that pane's values; `None` in the price pane.
     pub pane: Option<Group>,
+    // Anchored VWAP.
+    /// What of each bar is averaged, as the VWAP study numbers it: 0 (H+L+C)/3,
+    /// then open, high, low, close, (H+L)/2, (O+H+L+C)/4, (H+L+C+C)/4.
+    pub source: u8,
+    /// Bands at a percent of the VWAP rather than at standard deviations.
+    pub band_percent: bool,
+    /// Up to three bands: a multiple each, whether drawn, its colour and dash.
+    pub bands: Option<Vec<Level>>,
+    pub profile: ProfileStyle,
 }
 
 impl DrawingStyle {
@@ -400,6 +506,35 @@ impl DrawingStyle {
             "compact" => self.compact = flag(),
             "alwaysStats" => self.always_stats = flag(),
             "locked" => self.locked = flag(),
+            "source" => self.source = num().map_or(0, |v| v.within(0.0, 7.0) as u8),
+            "bandMode" => self.band_percent = value == "pct",
+            "bands" => self.bands = Some(Level::parse_list(value).into_iter().take(3).collect()),
+            "rowsBy" => self.profile.by_ticks = value == "ticks",
+            "rows" => self.profile.rows = num().map_or(24, |v| v.within(1.0, 1000.0) as u32),
+            "volume" => {
+                self.profile.volume = match value {
+                    "total" => ProfileVolume::Total,
+                    "delta" => ProfileVolume::Delta,
+                    _ => ProfileVolume::UpDown,
+                }
+            }
+            "valueArea" => self.profile.value_area = num().map_or(70.0, |v| v.within(1.0, 100.0)) / 100.0,
+            "profileOn" => self.profile.bars = flag(),
+            "values" => self.profile.values = flag(),
+            "valuesColor" => self.profile.values_color = color(),
+            "profileWidth" => self.profile.width = num().map_or(30.0, |v| v.within(1.0, 100.0)) as f32 / 100.0,
+            "placement" => self.profile.right = Some(value == "right"),
+            "upColor" => self.profile.up = color(),
+            "downColor" => self.profile.down = color(),
+            "vaUpColor" => self.profile.va_up = color(),
+            "vaDownColor" => self.profile.va_down = color(),
+            "poc" => self.profile.poc = LineSpec::parse(value),
+            "vah" => self.profile.vah = LineSpec::parse(value),
+            "val" => self.profile.val = LineSpec::parse(value),
+            "devPoc" => self.profile.dev_poc = LineSpec::parse(value),
+            "devVa" => self.profile.dev_va = LineSpec::parse(value),
+            "boxColor" => self.profile.box_color = color(),
+            "scaleLabels" => self.profile.scale_labels = Some(flag()),
             "pane" => self.pane = [Group::Pct, Group::Stoch, Group::Macd, Group::Atr, Group::Oi, Group::Delta, Group::Cvd, Group::Volume].into_iter().find(|g| g.as_str() == value),
             _ => {}
         }
@@ -440,6 +575,15 @@ impl DrawingStyle {
             .map(|(v, on, c)| lvl(v, on, Some(Color::hex(c)), Dash::Solid))
             .collect(),
         }
+    }
+
+    /// An anchored VWAP's three bands: the first drawn at one deviation, the
+    /// others off until set.
+    pub fn vwap_bands(&self) -> Vec<Level> {
+        if let Some(bands) = &self.bands {
+            return bands.clone();
+        }
+        [(1.0, true, 0x4caf50), (2.0, false, 0x808000), (3.0, false, 0x00897b)].into_iter().map(|(value, on, c)| Level { value, on, color: Some(Color::hex(c)), dash: Dash::Solid }).collect()
     }
 
     fn extends(&self, kind: DrawingKind) -> (bool, bool) {
@@ -505,6 +649,43 @@ pub struct Placed<'a> {
     pub series: Vec<(f32, f32, f32)>,
     /// One bar's width on screen, for what draws bars.
     pub bar_px: f32,
+    /// An anchored VWAP's bands, a bar each as its line has them: the upper
+    /// and lower of each of three, NaN where a band is off.
+    pub bands: Vec<[f32; 6]>,
+    /// A volume profile, worked out.
+    pub profile: Option<Profile>,
+}
+
+/// A volume profile's rows and levels, on screen.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Profile {
+    /// Each row from the low up: its top and bottom on screen, then its buying and selling.
+    pub rows: Vec<(f32, f32, f64, f64)>,
+    pub poc: usize,
+    /// The lowest and highest rows of the value area.
+    pub va: (usize, usize),
+    /// The box's left and right edges.
+    pub x0: f32,
+    pub x1: f32,
+    /// The POC, the value area's high and its low as they stood at each bar: x, then the three on screen.
+    pub developing: Vec<(f32, f32, f32, f32)>,
+    /// The prices of the POC, the VAH and the VAL.
+    pub levels: [f64; 3],
+}
+
+impl Profile {
+    pub fn top(&self) -> f32 {
+        self.rows.last().map_or(0.0, |r| r.0)
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.rows.first().map_or(0.0, |r| r.1)
+    }
+
+    /// The middle of a row on screen.
+    pub fn mid(&self, i: usize) -> f32 {
+        self.rows.get(i).map_or(0.0, |r| (r.0 + r.1) / 2.0)
+    }
 }
 
 impl Placed<'_> {
@@ -771,6 +952,113 @@ fn stroke(frame: &mut Frame, a: (f32, f32), b: (f32, f32), width: f32, color: Co
         Dash::Dotted => frame.smooth_dashed_line(a.0, a.1, b.0, b.1, width, color, width.max(1.5), 3.0),
         Dash::Solid if a.1 == b.1 => frame.hline(a.0, b.0, a.1, width, color),
         Dash::Solid => frame.smooth_line(a.0, a.1, b.0, b.1, width, color),
+    }
+}
+
+/// A line through many points, in its dash.
+fn trace(frame: &mut Frame, points: &[(f32, f32)], width: f32, color: Color, dash: Dash) {
+    match dash {
+        Dash::Solid => frame.polyline(points, width, color),
+        Dash::Dashed => frame.dashed_polyline(points, width, color, 6.0, 4.0),
+        Dash::Dotted => frame.dashed_polyline(points, width, color, width.max(1.5), 3.0),
+    }
+}
+
+/// A profile's lines as it has them, with the colour each falls back to: the
+/// POC, the value area's high, its low. `(spec, price, y, colour)`.
+fn profile_lines(d: &Placed<'_>, pr: &Profile, color: Color) -> [(LineSpec, f64, f32, Color); 3] {
+    let p = &d.shape.style.profile;
+    let (vah, val) = (pr.rows.get(pr.va.1).map_or(0.0, |r| r.0), pr.rows.get(pr.va.0).map_or(0.0, |r| r.1));
+    [(p.poc, pr.levels[0], pr.mid(pr.poc), color), (p.vah, pr.levels[1], vah, color.with_alpha(170)), (p.val, pr.levels[2], val, color.with_alpha(170))]
+}
+
+/// What a profile puts on the price scale: the price and colour of each of its lines drawn.
+pub fn profile_tags(d: &Placed<'_>, theme: &Theme) -> Vec<(f64, Color)> {
+    let Some(pr) = &d.profile else { return Vec::new() };
+    let style = &d.shape.style;
+    if !style.profile.scale_labels.unwrap_or(d.shape.kind == DrawingKind::AnchoredProfile) || style.pane.is_some() {
+        return Vec::new();
+    }
+    let color = style.color.unwrap_or(theme.drawing);
+    profile_lines(d, pr, color).into_iter().filter(|l| l.0.on).map(|(spec, price, _, c)| (price, spec.color.unwrap_or(c))).collect()
+}
+
+/// A volume profile: its box, its rows from the box's left or right edge
+/// (buying and selling side by side, together, or one less the other), the
+/// value area's rows the stronger, then its lines.
+fn paint_profile(frame: &mut Frame, d: &Placed<'_>, plot: Rect, theme: &Theme, color: Color, font: f32) {
+    let Some(pr) = &d.profile else { return };
+    let p = &d.shape.style.profile;
+    let (x0, x1, top, bottom) = (pr.x0, pr.x1, pr.top(), pr.bottom());
+    let box_color = p.box_color.unwrap_or(color.with_alpha(14));
+    if box_color.a > 0 {
+        frame.rect(x0, top, x1 - x0, bottom - top, box_color);
+    }
+    if d.selected || d.hovered || d.draft {
+        for (a, b) in [((x0, top), (x1, top)), ((x1, top), (x1, bottom)), ((x1, bottom), (x0, bottom)), ((x0, bottom), (x0, top))] {
+            stroke(frame, a, b, 1.0, color.with_alpha(120), Dash::Dotted);
+        }
+    }
+    let anchored = d.shape.kind == DrawingKind::AnchoredProfile;
+    let right = p.right.unwrap_or(anchored);
+    // An anchored profile runs to now: its rows stand against the price scale, in the room past the
+    // newest bar, not over the bars it counts.
+    let edge = if anchored && right { plot.right() } else { x1 };
+    if p.bars {
+        let reach = (x1 - x0) * p.width;
+        let delta = p.volume == ProfileVolume::Delta;
+        let most = pr.rows.iter().map(|r| if delta { (r.2 - r.3).abs() } else { r.2 + r.3 }).fold(0.0, f64::max);
+        let (up, down) = (p.up.unwrap_or(theme.bull.with_alpha(90)), p.down.unwrap_or(theme.bear.with_alpha(90)));
+        let (va_up, va_down) = (p.va_up.unwrap_or(theme.bull.with_alpha(190)), p.va_down.unwrap_or(theme.bear.with_alpha(190)));
+        let size = font.min(11.0);
+        for (i, &(t, b, buy, sell)) in pr.rows.iter().enumerate().filter(|_| most > 0.0) {
+            let (cu, cd) = if i >= pr.va.0 && i <= pr.va.1 { (va_up, va_down) } else { (up, down) };
+            // A pixel between rows while there is room for one, so each stands apart.
+            let h = (b - t - if b - t > 3.0 { 1.0 } else { 0.0 }).max(1.0);
+            let len = |v: f64| (v / most) as f32 * reach;
+            let (parts, figure) = match p.volume {
+                ProfileVolume::UpDown => ([(len(buy), cu), (len(sell), cd)], buy + sell),
+                ProfileVolume::Total => ([(len(buy + sell), cu), (0.0, cd)], buy + sell),
+                ProfileVolume::Delta => ([(len((buy - sell).abs()), if buy >= sell { cu } else { cd }), (0.0, cd)], buy - sell),
+            };
+            let mut at = 0.0;
+            for (w, c) in parts.into_iter().filter(|(w, _)| *w > 0.0) {
+                frame.rect(if right { edge - at - w } else { x0 + at }, t, w, h, c);
+                at += w;
+            }
+            if p.values && b - t >= size {
+                let text = format_compact(figure);
+                let tone = p.values_color.unwrap_or(theme.text);
+                if right {
+                    frame.text(edge - at - 3.0, (t + b) / 2.0, text, tone, Align::Right, Baseline::Middle, size, None, Some(plot));
+                } else {
+                    frame.text(x0 + at + 3.0, (t + b) / 2.0, text, tone, Align::Left, Baseline::Middle, size, None, Some(plot));
+                }
+            }
+        }
+    }
+    let end = if anchored || d.shape.style.extend_right.unwrap_or(false) { plot.right() } else { x1 };
+    for (spec, _, y, c) in profile_lines(d, pr, color).into_iter().filter(|l| l.0.on) {
+        stroke(frame, (x0, y), (end, y), spec.width, spec.color.unwrap_or(c), spec.dash);
+    }
+    // As they stood bar by bar: steps, each level held until the next bar moves it.
+    let steps = |pick: &dyn Fn(&(f32, f32, f32, f32)) -> f32| {
+        let mut out: Vec<(f32, f32)> = Vec::with_capacity(pr.developing.len() * 2);
+        for q in &pr.developing {
+            if let Some(&(_, y)) = out.last() {
+                out.push((q.0, y));
+            }
+            out.push((q.0, pick(q)));
+        }
+        out
+    };
+    if p.dev_poc.on {
+        trace(frame, &steps(&|q| q.1), p.dev_poc.width, p.dev_poc.color.unwrap_or(color.with_alpha(160)), p.dev_poc.dash);
+    }
+    if p.dev_va.on {
+        let c = p.dev_va.color.unwrap_or(color.with_alpha(160));
+        trace(frame, &steps(&|q| q.2), p.dev_va.width, c, p.dev_va.dash);
+        trace(frame, &steps(&|q| q.3), p.dev_va.width, c, p.dev_va.dash);
     }
 }
 
@@ -1069,7 +1357,20 @@ pub fn paint(frame: &mut Frame, d: &Placed<'_>, plot: Rect, theme: &Theme) {
         }
         (DrawingKind::AnchoredVwap, _, _) => {
             let line: Vec<(f32, f32)> = d.series.iter().map(|p| (p.0, p.1)).collect();
-            frame.polyline(&line, width, color);
+            let bands = style.vwap_bands();
+            let edge = |j: usize| -> Vec<(f32, f32)> { line.iter().zip(&d.bands).map(|(p, b)| (p.0, b[j])).filter(|p| p.1.is_finite()).collect() };
+            // The bands' backgrounds first, each over the one outside it, so the middle is the deepest.
+            if let Some(fill) = fill {
+                for j in (0..3).rev().filter(|j| bands.get(*j).is_some_and(|b| b.on)) {
+                    frame.band(&edge(2 * j), &edge(2 * j + 1), fill);
+                }
+            }
+            for (j, band) in bands.iter().enumerate().take(3).filter(|(_, b)| b.on) {
+                for k in [2 * j, 2 * j + 1] {
+                    trace(frame, &edge(k), width.min(1.5), band.color.unwrap_or(color), band.dash);
+                }
+            }
+            trace(frame, &line, width, color, dash);
             if let Some(end) = line.last() {
                 frame.text(end.0 + 4.0, end.1, "VWAP", text_color, Align::Left, Baseline::Middle, font, None, Some(plot));
             }
@@ -1091,21 +1392,7 @@ pub fn paint(frame: &mut Frame, d: &Placed<'_>, plot: Rect, theme: &Theme) {
                 }
             }
         }
-        (DrawingKind::VolumeProfile, Some(b), _) => {
-            let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
-            for (i, &(top, bottom, len)) in d.series.iter().enumerate() {
-                let poc = i == 0;
-                frame.rect(x0, top, len, (bottom - top - 1.0).max(1.0), if poc { color.with_alpha(200) } else { fill.unwrap_or(color.with_alpha(70)) });
-                if poc {
-                    stroke(frame, (x0, (top + bottom) / 2.0), (x1, (top + bottom) / 2.0), 1.0, color, Dash::Dashed);
-                }
-            }
-            if let (Some(t), Some(btm)) = (d.series.iter().map(|r| r.0).reduce(f32::min), d.series.iter().map(|r| r.1).reduce(f32::max)) {
-                for (p, q) in [((x0, t), (x1, t)), ((x1, t), (x1, btm)), ((x1, btm), (x0, btm)), ((x0, btm), (x0, t))] {
-                    stroke(frame, p, q, 1.0, color.with_alpha(120), Dash::Dotted);
-                }
-            }
-        }
+        (DrawingKind::VolumeProfile | DrawingKind::AnchoredProfile, _, _) => paint_profile(frame, d, plot, theme, color, font),
         (DrawingKind::FibCircles, Some(b), _) => {
             let r = (b.0 - a.0).hypot(b.1 - a.1);
             stroke(frame, a, b, 1.0, color.with_alpha(110), Dash::Dashed);
@@ -1450,14 +1737,16 @@ pub fn distance(d: &Placed<'_>, cursor: (f32, f32), plot: Rect) -> f32 {
         },
         DrawingKind::BarsPattern => d.series.chunks(2).filter_map(|p| p.first()).map(|&(x, h, l)| if cursor.1 >= h && cursor.1 <= l { (cursor.0 - x).abs() } else { f32::INFINITY }).fold(f32::INFINITY, f32::min).min(d.points.iter().map(|p| (cursor.0 - p.0).hypot(cursor.1 - p.1)).fold(f32::INFINITY, f32::min)),
         DrawingKind::AnchoredVwap => d.series.windows(2).map(|w| distance_to_segment(cursor, (w[0].0, w[0].1), (w[1].0, w[1].1))).fold(((cursor.0 - d.points[0].0).hypot(cursor.1 - d.points[0].1) - 4.0).max(0.0), f32::min),
-        DrawingKind::VolumeProfile if d.points.len() >= 2 => {
-            let (x0, x1) = (d.points[0].0.min(d.points[1].0), d.points[0].0.max(d.points[1].0));
-            match (d.series.iter().map(|r| r.0).reduce(f32::min), d.series.iter().map(|r| r.1).reduce(f32::max)) {
-                (Some(t), Some(b)) if cursor.0 >= x0 && cursor.0 <= x1 && cursor.1 >= t && cursor.1 <= b => 0.0,
-                (Some(t), Some(b)) => distance_to_segment(cursor, (x0, t), (x0, b)).min(distance_to_segment(cursor, (x1, t), (x1, b))),
-                _ => f32::INFINITY,
+        DrawingKind::VolumeProfile | DrawingKind::AnchoredProfile => match &d.profile {
+            Some(pr) => {
+                // An anchored one's rows stand against the price scale: picked up there too.
+                let x1 = if kind == DrawingKind::AnchoredProfile && style.profile.right.unwrap_or(true) { plot.right() } else { pr.x1 };
+                let (x0, t, b) = (pr.x0, pr.top(), pr.bottom());
+                let near = d.points.first().map_or(f32::INFINITY, |p| (cursor.0 - p.0).hypot(cursor.1 - p.1));
+                if cursor.0 >= x0 && cursor.0 <= x1 && cursor.1 >= t && cursor.1 <= b { 0.0 } else { near.min(distance_to_segment(cursor, (x0, t), (x0, b))).min(distance_to_segment(cursor, (x1, t), (x1, b))) }
             }
-        }
+            None => d.points.iter().map(|p| (cursor.0 - p.0).hypot(cursor.1 - p.1)).fold(f32::INFINITY, f32::min),
+        },
         DrawingKind::FibCircles if d.points.len() >= 2 => {
             let (a, b) = (d.points[0], d.points[1]);
             let (r, at) = ((b.0 - a.0).hypot(b.1 - a.1), (cursor.0 - a.0).hypot(cursor.1 - a.1));

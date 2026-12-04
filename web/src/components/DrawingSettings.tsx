@@ -10,20 +10,24 @@ import {
   isPosition,
   KIND_NAMES,
   parseLevels,
+  parseProfileLine,
   rememberSize,
   resetDefaultStyle,
   saveDefaultStyle,
   serializeLevels,
+  serializeProfileLine,
   VISIBILITY_UNITS,
   withHidden,
   type Dash,
   type Level,
+  type ProfileLine,
 } from '../lib/drawing-options';
 import { defaultStyle, factoryStyle, visibleOn, type Style } from '../lib/drawing-style';
 import { useDismiss } from '../lib/dismiss';
 import { ColorField } from './ColorField';
 import { PositionTicket } from './PositionTicket';
 import { tl } from '../lib/i18n';
+import { Tabs } from './controls';
 
 export interface DrawingPatch {
   style: Style;
@@ -33,11 +37,14 @@ export interface DrawingPatch {
 
 type Tab = 'inputs' | 'style' | 'text' | 'coordinates' | 'visibility';
 
-const LINE_KINDS = new Set(['trendline', 'ray', 'horizontal', 'vertical', 'cross', 'path', 'brush', 'arc', 'curve', 'dcurve', 'fibtime', 'fibcircles', 'fibfan', 'gannfan', 'avwap']);
+const LINE_KINDS = new Set(['trendline', 'ray', 'horizontal', 'vertical', 'cross', 'path', 'brush', 'arc', 'curve', 'dcurve', 'fibtime', 'fibcircles', 'fibfan', 'gannfan']);
+/** What reads the bars: inputs of their own, as the indicators have. */
+const PROFILE_KINDS = new Set(['vprofile', 'avprofile']);
+const STUDY_KINDS = new Set(['avwap', 'vprofile', 'avprofile']);
 /** Closed shapes: a border and a background, as a zone has. */
 /** Marks drawn in one colour. */
 const MARK_KINDS = new Set(['barspattern', 'marker', 'markup', 'markdown', 'pricelabel', 'pricenote', 'pin', 'flag']);
-const SHAPE_KINDS = new Set(['rotrect', 'disk', 'ellipse', 'triangle', 'regression', 'flat', 'disjoint', 'pitchfork', 'schiff', 'mschiff', 'gannbox', 'vprofile']);
+const SHAPE_KINDS = new Set(['rotrect', 'disk', 'ellipse', 'triangle', 'regression', 'flat', 'disjoint', 'pitchfork', 'schiff', 'mschiff', 'gannbox']);
 
 export function DrawingSettings(props: {
   drawing: Drawing;
@@ -56,7 +63,7 @@ export function DrawingSettings(props: {
   const [style, setStyleState] = createSignal<Style>({ ...factoryStyle(kind), ...(isPosition(kind) ? { sizeBy: 'risk' } : {}), ...original.style });
   const [label, setLabelState] = createSignal<string | null>(original.label);
   const [points, setPointsState] = createSignal<DrawingPoint[]>(original.points);
-  const tabs: Tab[] = isPosition(kind) ? ['inputs', 'style', 'visibility'] : kind === 'text' ? ['style', 'coordinates', 'visibility'] : ['style', 'text', 'coordinates', 'visibility'];
+  const tabs: Tab[] = isPosition(kind) ? ['inputs', 'style', 'visibility'] : STUDY_KINDS.has(kind) ? ['inputs', 'style', 'coordinates', 'visibility'] : kind === 'text' ? ['style', 'coordinates', 'visibility'] : ['style', 'text', 'coordinates', 'visibility'];
   const [tab, setTab] = createSignal<Tab>(tabs[0]!);
   const [templateMenu, setTemplateMenu] = createSignal<true | null>(null);
   useDismiss(templateMenu, () => setTemplateMenu(null));
@@ -178,18 +185,16 @@ export function DrawingSettings(props: {
           ✕
         </button>
       </header>
-      <nav class="dtabs">
-        <For each={tabs}>
-          {(t) => (
-            <button classList={{ on: tab() === t }} onClick={() => setTab(t)}>
-              {t[0]!.toUpperCase() + t.slice(1)}
-            </button>
-          )}
-        </For>
-      </nav>
+      <Tabs items={tabs.map((t) => ({ id: t, label: t[0]!.toUpperCase() + t.slice(1) }))} value={tab()} onChange={setTab} />
 
       <div class="dbody">
-        <Show when={tab() === 'inputs'}>
+        <Show when={tab() === 'inputs' && kind === 'avwap'}>
+          <VwapInputs str={str} num={num} set={set} />
+        </Show>
+        <Show when={tab() === 'inputs' && PROFILE_KINDS.has(kind)}>
+          <ProfileInputs kind={kind} str={str} num={num} flag={flag} set={set} />
+        </Show>
+        <Show when={tab() === 'inputs' && isPosition(kind)}>
           <PositionTicket
             drawingId={props.drawing.id}
             kind={kind}
@@ -281,6 +286,27 @@ export function DrawingSettings(props: {
             </Row>
             <Check label="Middle line" checked={flag('middle')} onChange={(v) => set('middle', v)} />
             <ExtendRow flag={flag} set={set} />
+          </Show>
+
+          <Show when={kind === 'avwap'}>
+            <Row label="VWAP">
+              <LineField color={str('color', '#ff9800')} width={num('width', 1.5)} dash={str('dash', 'solid') as Dash} set={set} />
+            </Row>
+            <For each={parseLevels(style().bands, 'avwap')}>
+              {(band, i) => (
+                <Row label={`Bands #${i() + 1}`}>
+                  <ColorField value={band.color} onChange={(c) => set('bands', serializeLevels(parseLevels(style().bands, 'avwap').map((b, j) => (j === i() ? { ...b, color: c } : b))))} />
+                  <DashSelect value={band.dash} onChange={(d) => set('bands', serializeLevels(parseLevels(style().bands, 'avwap').map((b, j) => (j === i() ? { ...b, dash: d } : b))))} />
+                </Row>
+              )}
+            </For>
+            <Row label="Background">
+              <input type="checkbox" checked={flag('fillOn', true)} onChange={(e) => set('fillOn', e.currentTarget.checked)} />
+              <ColorField value={str('fill', '#4caf500f')} onChange={(v) => set('fill', v)} />
+            </Row>
+          </Show>
+          <Show when={PROFILE_KINDS.has(kind)}>
+            <ProfileStyle kind={kind} str={str} num={num} flag={flag} set={set} />
           </Show>
 
           <Show when={MARK_KINDS.has(kind)}>
@@ -411,6 +437,170 @@ export function DrawingSettings(props: {
         </button>
       </footer>
     </div>
+  );
+}
+
+// ---------------------------------------------------------------- anchored VWAP and volume profiles
+
+type Read = { str(key: string, fallback?: string): string; num(key: string, fallback: number): number; set(key: string, v: string | number | boolean): void };
+type ReadFlags = Read & { flag(key: string, fallback?: boolean): boolean };
+
+/** What of each bar a VWAP averages, numbered as the engine and the VWAP study read it. */
+const SOURCES = ['(H + L + C)/3', 'Open', 'High', 'Low', 'Close', '(H + L)/2', '(O + H + L + C)/4', '(H + L + C + C)/4'];
+
+function VwapInputs(props: Read) {
+  const bands = () => parseLevels(props.str('bands') || undefined, 'avwap');
+  const update = (i: number, patch: Partial<Level>) => props.set('bands', serializeLevels(bands().map((b, j) => (j === i ? { ...b, ...patch } : b))));
+  return (
+    <>
+      <div class="dsection">{tl('Bands settings')}</div>
+      <Row label="Bands calculation">
+        <select class="dinput" value={props.str('bandMode', 'sd')} onChange={(e) => props.set('bandMode', e.currentTarget.value)}>
+          <option value="sd">{tl('Standard deviation')}</option>
+          <option value="pct">{tl('Percentage')}</option>
+        </select>
+      </Row>
+      <For each={bands()}>
+        {(band, i) => (
+          <div class="drow">
+            <label class="dcheck dlabel">
+              <input type="checkbox" checked={band.on} onChange={(e) => update(i(), { on: e.currentTarget.checked })} />
+              {tl('Bands multiplier')} #{i() + 1}
+            </label>
+            <div class="dctl">
+              <input
+                class="dinput narrow"
+                type="number"
+                step="any"
+                min="0"
+                value={band.value}
+                onChange={(e) => {
+                  const v = Number(e.currentTarget.value);
+                  if (Number.isFinite(v) && v >= 0) update(i(), { value: v });
+                }}
+              />
+            </div>
+          </div>
+        )}
+      </For>
+      <Row label="Source">
+        <select class="dinput" value={props.str('source', '0')} onChange={(e) => props.set('source', Number(e.currentTarget.value))}>
+          <For each={SOURCES}>{(s, i) => <option value={i()}>{s}</option>}</For>
+        </select>
+      </Row>
+      <p class="dnote">{tl('Bands at standard deviations of price around the VWAP, or at a percent of it, as the VWAP indicator draws them.')}</p>
+    </>
+  );
+}
+
+function NumberField(props: { value: number; min: number; max: number; step?: number; onChange(v: number): void }) {
+  return (
+    <input
+      class="dinput narrow"
+      type="number"
+      min={props.min}
+      max={props.max}
+      step={props.step ?? 1}
+      value={props.value}
+      onChange={(e) => {
+        const v = Number(e.currentTarget.value);
+        if (Number.isFinite(v)) props.onChange(Math.min(props.max, Math.max(props.min, v)));
+        e.currentTarget.value = String(Math.min(props.max, Math.max(props.min, Number.isFinite(v) ? v : props.value)));
+      }}
+    />
+  );
+}
+
+function ProfileInputs(props: ReadFlags & { kind: string }) {
+  return (
+    <>
+      <Row label="Rows layout">
+        <select class="dinput" value={props.str('rowsBy', 'rows')} onChange={(e) => props.set('rowsBy', e.currentTarget.value)}>
+          <option value="rows">{tl('Number of rows')}</option>
+          <option value="ticks">{tl('Ticks per row')}</option>
+        </select>
+      </Row>
+      <Row label="Row size">
+        <NumberField value={props.num('rows', 24)} min={1} max={1000} onChange={(v) => props.set('rows', Math.round(v))} />
+      </Row>
+      <p class="dnote">{tl('More rows make thinner bars, so low volume nodes stand out. Up to 1000.')}</p>
+      <Row label="Volume">
+        <select class="dinput" value={props.str('volume', 'updown')} onChange={(e) => props.set('volume', e.currentTarget.value)}>
+          <option value="updown">{tl('Buy/Sell')}</option>
+          <option value="total">{tl('Total')}</option>
+          <option value="delta">{tl('Delta')}</option>
+        </select>
+      </Row>
+      <p class="dnote">{tl('Buying and selling from the exchange’s taker flow; where it gives none, from where each bar closed in its range. Delta is the buying less the selling.')}</p>
+      <Row label="Value area volume">
+        <NumberField value={props.num('valueArea', 70)} min={1} max={100} onChange={(v) => props.set('valueArea', v)} />
+      </Row>
+      <Check label="Extend right" checked={props.flag('extendRight')} onChange={(v) => props.set('extendRight', v)} />
+    </>
+  );
+}
+
+function ProfileStyle(props: ReadFlags & { kind: string }) {
+  const main = () => props.str('color', '#2962ff');
+  const line = (key: string, fallback: ProfileLine) => parseProfileLine(props.str(key) || undefined, fallback);
+  const lines: { key: string; label: string; fallback: () => ProfileLine }[] = [
+    { key: 'vah', label: 'VAH', fallback: () => ({ on: false, color: main(), width: 1, dash: 'solid' }) },
+    { key: 'val', label: 'VAL', fallback: () => ({ on: false, color: main(), width: 1, dash: 'solid' }) },
+    { key: 'poc', label: 'POC', fallback: () => ({ on: true, color: main(), width: 1, dash: 'solid' }) },
+    { key: 'devPoc', label: 'Developing POC', fallback: () => ({ on: false, color: main(), width: 1, dash: 'solid' }) },
+    { key: 'devVa', label: 'Developing VA', fallback: () => ({ on: false, color: main(), width: 1, dash: 'solid' }) },
+  ];
+  const setLine = (key: string, fallback: ProfileLine, patch: Partial<ProfileLine>) => props.set(key, serializeProfileLine({ ...line(key, fallback), ...patch }));
+  return (
+    <>
+      <Check label="Volume profile" checked={props.flag('profileOn', true)} onChange={(v) => props.set('profileOn', v)} />
+      <Row label="Values">
+        <input type="checkbox" checked={props.flag('values')} onChange={(e) => props.set('values', e.currentTarget.checked)} />
+        <ColorField value={props.str('valuesColor', '#9598a1')} onChange={(v) => props.set('valuesColor', v)} />
+      </Row>
+      <Row label="Width (% of the box)">
+        <NumberField value={props.num('profileWidth', 30)} min={1} max={100} onChange={(v) => props.set('profileWidth', v)} />
+      </Row>
+      <Row label="Placement">
+        <select class="dinput narrow" value={props.str('placement', props.kind === 'avprofile' ? 'right' : 'left')} onChange={(e) => props.set('placement', e.currentTarget.value)}>
+          <option value="left">{tl('Left')}</option>
+          <option value="right">{tl('Right')}</option>
+        </select>
+      </Row>
+      <Row label="Buy volume">
+        <ColorField value={props.str('upColor', '#a4c5885a')} onChange={(v) => props.set('upColor', v)} />
+      </Row>
+      <Row label="Sell volume">
+        <ColorField value={props.str('downColor', '#d971615a')} onChange={(v) => props.set('downColor', v)} />
+      </Row>
+      <Row label="Value area buy">
+        <ColorField value={props.str('vaUpColor', '#a4c588be')} onChange={(v) => props.set('vaUpColor', v)} />
+      </Row>
+      <Row label="Value area sell">
+        <ColorField value={props.str('vaDownColor', '#d97161be')} onChange={(v) => props.set('vaDownColor', v)} />
+      </Row>
+      <For each={lines}>
+        {(l) => (
+          <div class="drow">
+            <label class="dcheck dlabel">
+              <input type="checkbox" checked={line(l.key, l.fallback()).on} onChange={(e) => setLine(l.key, l.fallback(), { on: e.currentTarget.checked })} />
+              {tl(l.label)}
+            </label>
+            <div class="dctl">
+              <ColorField value={line(l.key, l.fallback()).color} onChange={(c) => setLine(l.key, l.fallback(), { color: c })} />
+              <select class="dinput narrow" data-tip="Thickness" value={String(line(l.key, l.fallback()).width)} onChange={(e) => setLine(l.key, l.fallback(), { width: Number(e.currentTarget.value) })}>
+                <For each={[1, 2, 3, 4]}>{(w) => <option value={w}>{w}{tl('px')}</option>}</For>
+              </select>
+              <DashSelect value={line(l.key, l.fallback()).dash} onChange={(d) => setLine(l.key, l.fallback(), { dash: d })} />
+            </div>
+          </div>
+        )}
+      </For>
+      <Row label="Histogram box">
+        <ColorField value={props.str('boxColor', `${main().slice(0, 7)}0e`)} onChange={(v) => props.set('boxColor', v)} />
+      </Row>
+      <Check label="Labels on price scale" checked={props.flag('scaleLabels', props.kind === 'avprofile')} onChange={(v) => props.set('scaleLabels', v)} />
+    </>
   );
 }
 

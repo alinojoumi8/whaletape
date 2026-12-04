@@ -99,6 +99,7 @@ function commands(): Command[] {
     list.push(
       { group: 'Chart', label: 'Add indicator…', run: () => setOverlay({ kind: 'indicators', panelId: chart.id }) },
       { group: 'Chart', label: chart.log ? 'Linear price scale' : 'Logarithmic price scale', run: () => patchPanel(chart.id, { log: !chart.log }) },
+      { group: 'Chart', label: chart.invert ? 'Price scale the right way up' : 'Invert price scale', hint: 'Alt+I', run: () => patchPanel(chart.id, { invert: !chart.invert }) },
       { group: 'Chart', label: 'Reset chart view', run: () => chartControllers.get(chart.id)?.resetView() },
       { group: 'Chart', label: 'Show all loaded history', run: () => chartControllers.get(chart.id)?.showRange(null) },
       { group: 'Chart style', label: 'Candles', run: () => patchPanel(chart.id, { tpo: '' }) },
@@ -183,6 +184,21 @@ function onKeyDown(e: KeyboardEvent): void {
       if (chart && !mobile() && doc.root.kind === 'split') {
         e.preventDefault();
         toggleMaximized(chart.id);
+      }
+      return;
+    }
+    // The chart in use back to its last bars, every axis autoscaling.
+    if (code === 'KeyR' && control) {
+      e.preventDefault();
+      control.resetView();
+      return;
+    }
+    // The chart in use upside down, and back.
+    if (code === 'KeyI') {
+      const chart = focus?.type === 'chart' ? focus : targetChart();
+      if (chart) {
+        e.preventDefault();
+        patchPanel(chart.id, { invert: !chart.invert });
       }
       return;
     }
@@ -372,6 +388,9 @@ const [messengerOpen, setMessengerOpen] = createSignal(false);
 function StatusBar() {
   return (
     <footer class="statusbar">
+      <a class="ver" href="https://github.com/alinojoumi8/whaletape" target="_blank" rel="noopener" data-tip="WhaleTape on GitHub">
+        v{import.meta.env.VERSION}
+      </a>
       <span class="caps">{focusedPanel() ? panelTitle(focusedPanel()!) : tl('no panel focused')}</span>
       <For
         each={[

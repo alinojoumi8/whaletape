@@ -1057,7 +1057,7 @@ pub fn anchor_period(t: i64, anchor: usize) -> i64 {
 /// What a VWAP's `source` averages of a bar, from `[open, high, low, close, volume]`:
 /// (H+L+C)/3 first, as the usual VWAP, then the open, high, low and close,
 /// (H+L)/2, (O+H+L+C)/4, (H+L+C+C)/4, and the volume itself.
-fn source_price(source: usize, [o, h, l, c, v]: [f64; 5]) -> f64 {
+pub fn source_price(source: usize, [o, h, l, c, v]: [f64; 5]) -> f64 {
     match source {
         8 => v,
         1 => o,

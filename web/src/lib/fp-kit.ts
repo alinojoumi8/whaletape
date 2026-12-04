@@ -8,3 +8,5 @@ export { MinuteBook, toMinute } from './fp-minutes';
 export { listenPrints } from './orderflow';
 export { onRecorded, recordedFootprint, recordStatus, want } from './fp-recorder';
 export { filledOver, handFills } from './fp-hand';
+export { fetchFootprint, flatten, foldMinutes, fromHours, SeenBars } from './footprint';
+export { replayFootprint } from './replay';

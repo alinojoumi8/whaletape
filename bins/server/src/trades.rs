@@ -37,6 +37,7 @@ pub fn stream_urls(venue: Venue) -> &'static [&'static str] {
         Venue::BingxSpot => &["wss://open-api-ws.bingx.com/market"],
         Venue::BingxPerp => &["wss://open-api-swap.bingx.com/swap-market"],
         Venue::BlofinPerp => &["wss://openapi.blofin.com/ws/public"],
+        Venue::BitunixPerp => &["wss://fapi.bitunix.com/public/"],
         // An index is worked out here: nothing trades on it.
         Venue::Index => &[],
     }
@@ -86,6 +87,10 @@ pub fn subscribe(venue: Venue, symbols: &[String]) -> Vec<String> {
         Venue::CoinbaseSpot => vec![format!("{{\"type\":\"subscribe\",\"product_ids\":[{}],\"channels\":[\"matches\",\"heartbeat\"]}}", quoted(symbols))],
         Venue::BitstampSpot | Venue::BitstampPerp => symbols.iter().map(|s| format!("{{\"event\":\"bts:subscribe\",\"data\":{{\"channel\":\"live_trades_{s}\"}}}}")).collect(),
         Venue::BingxSpot | Venue::BingxPerp => symbols.iter().map(|s| format!("{{\"id\":\"{s}\",\"reqType\":\"sub\",\"dataType\":\"{s}@trade\"}}")).collect(),
+        Venue::BitunixPerp => {
+            let args: Vec<String> = symbols.iter().map(|s| format!("{{\"symbol\":\"{s}\",\"ch\":\"trade\"}}")).collect();
+            vec![format!("{{\"op\":\"subscribe\",\"args\":[{}]}}", args.join(","))]
+        }
         // Binance, and Aster, which speaks as Binance does.
         _ => {
             let params: Vec<String> = symbols.iter().map(|s| format!("\"{}@aggTrade\"", s.to_lowercase())).collect();
@@ -109,6 +114,8 @@ pub fn ping(venue: Venue) -> Option<String> {
         Venue::GatePerp => return Some(format!("{{\"time\":{},\"channel\":\"futures.ping\"}}", tradoor_store::now_ms() / 1000)),
         Venue::AsterSpot | Venue::AsterPerp => "{\"method\":\"LIST_SUBSCRIPTIONS\",\"id\":0}",
         Venue::DeribitPerp => "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"public/test\"}",
+        // Bitunix closes a socket that says nothing for a minute; any number is answered.
+        Venue::BitunixPerp => "{\"op\":\"ping\",\"ping\":1}",
         Venue::BitstampSpot | Venue::BitstampPerp => "{\"event\":\"bts:heartbeat\"}",
         // BingX's perpetuals close a socket that sends no Pong for half a minute;
         // one unasked every fifteen seconds is taken, as is the answer to each Ping.
@@ -286,6 +293,17 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
             }
         }
         // OKX's frames, with BloFin's names: sizes are contracts, as OKX's swaps' are.
+        // A trade's own time is to the second; the frame's, to the millisecond.
+        Venue::BitunixPerp => {
+            if frame["ch"] != "trade" {
+                return;
+            }
+            let (Some(symbol), Some(rows)) = (frame["symbol"].as_str(), frame["data"].as_array()) else { return };
+            for r in rows {
+                let (Some(price), Some(qty)) = (num(&r["p"]), num(&r["v"])) else { continue };
+                into.push(plain_print(symbol, price, qty, r["s"] == "buy", millis(&frame["ts"])));
+            }
+        }
         Venue::BlofinPerp => {
             if frame["arg"]["channel"] != "trades" {
                 return;
@@ -609,6 +627,16 @@ mod tests {
     }
 
     // Captured 2026-11-27.
+    // Captured 2026-12-02.
+    #[test]
+    fn bitunix_trades_and_pings() {
+        let frame = r#"{"ch":"trade","symbol":"BTCUSDT","ts":1796219858159,"data":[{"t":"2026-12-02T13:57:37Z","p":"59855","v":"0.0073","s":"sell"},{"t":"2026-12-02T13:57:37Z","p":"59855.1","v":"0.0375","s":"buy"}]}"#;
+        assert_eq!(timed_prints(Venue::BitunixPerp, frame), [("BTCUSDT".to_string(), 59_855.0, 0.0073, false, 1_796_219_858_159), ("BTCUSDT".to_string(), 59_855.1, 0.0375, true, 1_796_219_858_159)]);
+        assert!(prints(Venue::BitunixPerp, r#"{"op":"ping","ts":1796220063015,"pong":1796220063,"ping":1}"#).is_empty());
+        assert_eq!(subscribe(Venue::BitunixPerp, &["BTCUSDT".to_string()]), [r#"{"op":"subscribe","args":[{"symbol":"BTCUSDT","ch":"trade"}]}"#]);
+        assert_eq!(ping(Venue::BitunixPerp).as_deref(), Some(r#"{"op":"ping","ping":1}"#));
+    }
+
     #[test]
     fn blofin_trades_and_pings() {
         let frame = r#"{"arg":{"channel":"trades","instId":"BTC-USDT"},"data":[{"instId":"BTC-USDT","tradeId":"51792032918","price":"60493.5","size":"7","side":"buy","ts":"1795714410337"}]}"#;

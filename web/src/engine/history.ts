@@ -89,7 +89,7 @@ const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
 const FIXED: Record<string, number> = {
-  '1m': MINUTE, '5m': 5 * MINUTE, '15m': 15 * MINUTE, '30m': 30 * MINUTE,
+  '1s': 1_000, '1m': MINUTE, '5m': 5 * MINUTE, '15m': 15 * MINUTE, '30m': 30 * MINUTE,
   '1h': HOUR, '2h': 2 * HOUR, '4h': 4 * HOUR, '6h': 6 * HOUR, '12h': 12 * HOUR,
   '1d': DAY, '1w': 7 * DAY,
 };
@@ -123,8 +123,6 @@ const PAGE_LIMIT: Partial<Record<Venue, number>> = {
   'bybit-perp': 1000,
   'okx-spot': 100,
   'okx-perp': 100,
-  'bitget-spot': 200,
-  'bitget-perp': 200,
   'hyperliquid-perp': 5000,
   'kraken-spot': 720,
   'kraken-perp': 2000,
@@ -136,9 +134,10 @@ const PAGE_LIMIT: Partial<Record<Venue, number>> = {
 /**
  * The newer exchanges': a bar under the thousand Gate takes, as a range may touch
  * one more than it spans, and every one of them can do that. Bitfinex comes
- * through the relay, where few pages count, and Coinbase serves three hundred.
+ * through the relay, where few pages count, and Coinbase serves three hundred;
+ * Bitget and Bitunix two hundred.
  */
-const pageLimit = ({ venue }: MarketRef): number => PAGE_LIMIT[venue] ?? (venue === 'coinbase-spot' ? 299 : venue.startsWith('bitfinex') ? 10000 : 999);
+const pageLimit = ({ venue }: MarketRef): number => PAGE_LIMIT[venue] ?? (venue === 'coinbase-spot' ? 299 : venue.startsWith('bitfinex') ? 10000 : /^bit(get|unix)/.test(venue) ? 200 : 999);
 
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -150,8 +149,8 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
  * rest of the page and its next load are told (see reach).
  */
 // Kraken Futures answers with an empty Access-Control-Allow-Origin, which no browser
-// accepts; Bitfinex's candles and Deribit's chart data with none at all; BingX refuses any page.
-const RELAYED = new Set(['futures.kraken.com', 'api-pub.bitfinex.com', 'www.deribit.com', 'open-api.bingx.com']);
+// accepts; Bitfinex's candles and Deribit's chart data with none at all; BingX and Bitunix refuse any page.
+const RELAYED = new Set(['futures.kraken.com', 'api-pub.bitfinex.com', 'www.deribit.com', 'open-api.bingx.com', 'fapi.bitunix.com']);
 
 /**
  * A request that has not begun to answer by now is taken as refused: a
@@ -365,8 +364,8 @@ function disjoint(list: readonly PartitionInfo[]): PartitionInfo[] {
 
 // ---------------------------------------------------------------- series
 
-/** `ratio`: one market priced in another, its two sides each archive or exchange. */
-export type SeriesSource = 'archive' | 'exchange' | 'ratio';
+/** `ratio`: one market priced in another, its two sides each archive or exchange. `trades`: seconds built from the market's trades (seconds.ts). */
+export type SeriesSource = 'archive' | 'exchange' | 'ratio' | 'trades';
 
 /** What a chart reads its candles from: one market's series, or one market
  *  priced in another (see ratio.ts). */
@@ -386,7 +385,7 @@ const OLDER_BARS = 5_000;
 /** Enough to draw a chart with at once: a screenful, and EMA 200 warmed. */
 const FIRST_BARS = 600;
 /** Intervals of a fixed length, whose pages can be worked out in advance. */
-const EXACT_INTERVALS = new Set(['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '8h', '12h', '1d', '3d', '1w']);
+const EXACT_INTERVALS = new Set(['1s', '1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '8h', '12h', '1d', '3d', '1w']);
 const MAX_TAIL_PAGES = 12;
 /** Between the chunks of history loaded behind a chart's first screen. */
 const BACKFILL_PAUSE_MS = 500;

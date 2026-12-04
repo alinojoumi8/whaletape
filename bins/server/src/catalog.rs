@@ -1,7 +1,7 @@
 //! The market catalogue a symbol search offers: every tradable spot and
 //! perpetual market on Binance, Bybit, OKX, Bitget, Hyperliquid (trade.xyz's
 //! stocks and indices with its coins), Kraken, Lighter, Gate, Aster, HTX,
-//! Bitfinex, Bitstamp, BingX, BloFin (perpetuals alone), Deribit and Coinbase (spot alone), with 24h stats, and each
+//! Bitfinex, Bitstamp, BingX, BloFin and Bitunix (perpetuals alone), Deribit and Coinbase (spot alone), with 24h stats, and each
 //! exchange's own name for it where that is not this app's — and the series
 //! this server works out itself (`indices`).
 //!
@@ -22,9 +22,12 @@ use axum::body::Bytes;
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::Mutex;
-use tradoor_venues::{aster, binance, bingx, bitfinex, blofin, bitget, bitstamp, bybit, coinbase, deribit, gate, htx, hyperliquid, kraken, lighter, okx, Exchange, Product, Venue};
+use tradoor_venues::{aster, binance, bingx, bitfinex, bitunix, blofin, bitget, bitstamp, bybit, coinbase, deribit, gate, htx, hyperliquid, kraken, lighter, okx, Exchange, Product, Venue};
 
 const TTL: Duration = Duration::from_secs(30 * 60);
+/// How often `keep_fresh` reads the lists again: their prices and changes are what the
+/// symbol search shows, and half an hour old was a different market on a wild day.
+const EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// A symbol less its quote, as the page's `coinOf` has it: `BTCUSDT` → `BTC`.
 fn coin_of(symbol: &str) -> &str {
@@ -90,7 +93,7 @@ impl Catalog {
         tokio::spawn(async move {
             loop {
                 catalog.refresh(true).await;
-                tokio::time::sleep(TTL - Duration::from_secs(120)).await;
+                tokio::time::sleep(EVERY).await;
             }
         });
     }
@@ -201,6 +204,10 @@ impl Catalog {
             Exchange::Bingx => {
                 let (list, tickers) = self.pair(bingx::contracts_url(), bingx::perp_tickers_url()).await?;
                 bingx::parse_perps(&list, tickers.as_deref()).map_err(err)
+            }
+            Exchange::Bitunix => {
+                let (list, tickers) = self.pair(bitunix::pairs_url(), bitunix::tickers_url()).await?;
+                bitunix::parse_perps(&list, tickers.as_deref()).map_err(err)
             }
             Exchange::Blofin => {
                 let (list, tickers) = self.pair(blofin::instruments_url(), blofin::tickers_url()).await?;

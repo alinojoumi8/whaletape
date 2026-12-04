@@ -1,20 +1,29 @@
 /**
  * Price alerts as TradingView lists them: every alert with its state — Active,
  * or Stopped once it has triggered — and a log of what fired. An alert is made
- * from the chart's price axis (the clock by the crosshair's price) or here.
+ * from the chart's price axis (the clock by the crosshair's price) or here,
+ * where it may also be a rule on the chart's indicators (components/RuleAlertForm).
  */
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from 'solid-js';
 import { setOverlay } from '../app/ui';
 import { lastPrice } from '../engine/client';
-import { conditionLabel, CONDITIONS, rose } from '../lib/alert-rules';
+import { conditionLabel, CONDITIONS, onClose, rose } from '../lib/alert-rules';
+import { RuleAlertForm, type RuleFormValue } from '../components/RuleAlertForm';
+import { AccountCard } from '../components/Account';
+import { pageOnly } from '../lib/rule-text';
+import { ScriptAlertForm, type ScriptFormValue } from '../components/ScriptAlertForm';
 import {
   alertState,
   clearAlertLog,
   clearAlerts,
   createAlert,
+  createRuleAlert,
+  createScriptAlert,
+  editRuleAlert,
   deleteAlert,
   digitsFor,
   editAlert,
+  loadAlerts,
   markLogSeen,
   openMarket,
   restartAlert,
@@ -22,7 +31,7 @@ import {
   titleOf,
   unread,
 } from '../lib/alerts';
-import { api, errorText, type Alert, type AlertCondition } from '../lib/api';
+import { api, errorText, type Alert, type AlertCondition, type AlertKind, type AlertScript } from '../lib/api';
 import { useDismiss } from '../lib/dismiss';
 import { ExchangeLogo, exchangeOfVenue } from '../lib/exchanges';
 import { formatPrice } from '../lib/format';
@@ -31,8 +40,19 @@ import { parseMarket, symbolOf } from '../lib/markets';
 import { formatAlertTime } from '../lib/timezone';
 import { toast } from '../lib/toasts';
 import type { AlertSort, AlertsPanelState } from '../workspace/model';
-import { marketOf, patchPanel, targetChart } from '../workspace/store';
+import { marketOf, patchPanel, targetChart, timeframeOf } from '../workspace/store';
 import { tl, tlf } from '../lib/i18n';
+import { Tabs } from '../components/controls';
+
+/** Whether the server weighs a rule alert: on all its markets, some, or none. */
+/** Active indicator and script alerts the server leaves, whole or in part, to an open page. */
+const pageWeighed = () => alertState.alerts.filter((a) => a.active && onClose(a.condition) && served(a) !== 'all').length;
+
+const served = (a: Alert): 'all' | 'some' | 'none' => {
+  if (!a.served) return 'none';
+  if (!a.markets) return 'all';
+  return (a.servedMarkets?.length ?? 0) >= a.markets.length ? 'all' : 'some';
+};
 
 const SORTS: { value: AlertSort; label: string }[] = [
   { value: 'newest', label: 'Newest first' },
@@ -40,13 +60,21 @@ const SORTS: { value: AlertSort; label: string }[] = [
   { value: 'state', label: 'Active first' },
 ];
 
-/** The alert being made or edited in the form. */
+/** The alert being made or edited in the form: on a price, or on a rule over the chart's indicators. */
 interface Form {
   id: number | null;
+  kind: 'price' | 'rule' | 'script';
   market: string;
   condition: AlertCondition;
   price: string;
   message: string;
+  /** The chart whose indicators a rule reads, and its timeframe. */
+  chartId: string | null;
+  timeframe: string;
+  rule: string | null;
+  repeat: boolean;
+  markets: string[] | null;
+  script: AlertScript | null;
 }
 
 const failed = (what: string) => (e: unknown) => toast({ tone: 'warn', title: what, body: errorText(e) });
@@ -61,7 +89,7 @@ function MarketTag(props: { market: string }) {
 }
 
 /** Which way the price came to the level: green up, red down, nothing unknown. */
-function Way(props: { condition: AlertCondition; level: number; startPrice: number | null }) {
+function Way(props: { condition: AlertKind; level: number; startPrice: number | null }) {
   const way = () => rose(props.condition, props.level, props.startPrice);
   return (
     <Show when={way() !== null}>
@@ -111,8 +139,9 @@ export function AlertsPanel(props: { panel: AlertsPanelState }) {
   const [telegramMissing, setTelegramMissing] = createSignal(false);
   const readTelegram = async () => {
     try {
-      const state = await api.telegram();
-      setTelegramMissing(state.enabled && state.chats.length === 0);
+      const [telegram, discord] = await Promise.all([api.telegram(), api.discord()]);
+      const reached = telegram.chats.some((c) => !c.muted) || discord.users.some((u) => !u.muted);
+      setTelegramMissing((telegram.enabled || discord.enabled) && !reached);
     } catch {
       setTelegramMissing(false);
     }
@@ -128,9 +157,17 @@ export function AlertsPanel(props: { panel: AlertsPanelState }) {
     const market = marketOf(chart);
     const p = lastPrice(chart.id);
     const price = p && p.market === market ? formatPrice(p.price, digitsFor(market, p.price)).replaceAll(',', '') : '';
-    setForm({ id: null, market, condition: 'crossing', price, message: '' });
+    setForm({ id: null, kind: 'price', market, condition: 'crossing', price, message: '', chartId: chart.id, timeframe: timeframeOf(chart), rule: null, repeat: false, markets: null, script: null });
   };
-  const edit = (a: Alert) => setForm({ id: a.id, market: a.market, condition: a.condition, price: String(a.price), message: a.message ?? '' });
+  const edit = (a: Alert) => {
+    const chart = targetChart();
+    const chartId = chart && marketOf(chart) === a.market ? chart.id : null;
+    if (onClose(a.condition)) setForm({ id: a.id, kind: a.condition === 'script' ? 'script' : 'rule', market: a.market, condition: 'crossing', price: '', message: a.message ?? '', chartId, timeframe: a.timeframe ?? '1h', rule: a.rule ?? null, repeat: !!a.repeat, markets: a.markets ?? null, script: a.script ?? null });
+    else setForm({ id: a.id, kind: 'price', market: a.market, condition: a.condition as AlertCondition, price: String(a.price), message: a.message ?? '', chartId, timeframe: chart ? timeframeOf(chart) : '1h', rule: null, repeat: false, markets: null, script: null });
+  };
+  /** What the rule form last wrote, null while it writes nothing. */
+  const [ruleValue, setRuleValue] = createSignal<RuleFormValue | null>(null);
+  const [scriptValue, setScriptValue] = createSignal<ScriptFormValue | null>(null);
 
   /** What the market costs now, which says which way a level is reached. */
   const marketPrice = (market: string): number | undefined => {
@@ -139,9 +176,51 @@ export function AlertsPanel(props: { panel: AlertsPanelState }) {
     return p && p.market === market && Number.isFinite(p.price) ? p.price : undefined;
   };
 
+  const saveRule = async (f: Form) => {
+    const v = ruleValue();
+    if (!v) {
+      toast({ tone: 'warn', title: 'Give the rule a condition' });
+      return;
+    }
+    const message = f.message.trim() || null;
+    try {
+      if (f.id === null) await createRuleAlert(f.market, v.rule, v.timeframe, v.repeat, message, v.markets);
+      else await editRuleAlert(f.id, { rule: v.rule, timeframe: v.timeframe, repeat: v.repeat, message, ...((v.markets ?? []).join() !== (f.markets ?? []).join() ? { markets: v.markets ?? [f.market] } : {}) });
+      setForm(null);
+    } catch (e) {
+      failed(f.id === null ? 'Alert not created' : 'Alert not saved')(e);
+    }
+  };
+
+  const saveScript = async (f: Form) => {
+    const v = scriptValue();
+    if (!v) {
+      toast({ tone: 'warn', title: 'Choose a script with an alert' });
+      return;
+    }
+    const message = f.message.trim() || null;
+    const same = (a: AlertScript, b: AlertScript | null) => !!b && a.source === b.source && a.inputs.join() === b.inputs.join();
+    try {
+      if (f.id === null) await createScriptAlert(f.market, v.script, v.timeframe, v.repeat, message, v.markets);
+      else
+        await editRuleAlert(f.id, {
+          timeframe: v.timeframe,
+          repeat: v.repeat,
+          message,
+          ...(same(v.script, f.script) ? {} : { script: v.script }),
+          ...((v.markets ?? []).join() !== (f.markets ?? []).join() ? { markets: v.markets ?? [f.market] } : {}),
+        });
+      setForm(null);
+    } catch (e) {
+      failed(f.id === null ? 'Alert not created' : 'Alert not saved')(e);
+    }
+  };
+
   const save = async () => {
     const f = form();
     if (!f) return;
+    if (f.kind === 'rule') return saveRule(f);
+    if (f.kind === 'script') return saveScript(f);
     const price = Number(f.price.replaceAll(',', ''));
     if (!(price > 0)) {
       toast({ tone: 'warn', title: 'Enter a price above zero' });
@@ -175,21 +254,34 @@ export function AlertsPanel(props: { panel: AlertsPanelState }) {
 
   return (
     <div class="panelcol al">
-      <div class="al-tabs">
-        <button classList={{ on: tab() === 'alerts' }} onClick={() => setTab('alerts')}>
-          {tl('Alerts')}
-        </button>
-        <button classList={{ on: tab() === 'log' }} onClick={() => setTab('log')}>
-          {tl('Log')}
-          <Show when={unread() > 0}>
-            <span class="al-badge">{unread()}</span>
-          </Show>
-        </button>
-      </div>
+      <Tabs
+        class="al-tabs"
+        items={[
+          { id: 'alerts', label: tl('Alerts') },
+          {
+            id: 'log',
+            label: (
+              <>
+                {tl('Log')}
+                <Show when={unread() > 0}>
+                  <span class="al-badge">{unread()}</span>
+                </Show>
+              </>
+            ),
+          },
+        ]}
+        value={tab()}
+        onChange={setTab}
+      />
       <Show when={telegramMissing()}>
         <button class="al-notice" onClick={() => setOverlay({ kind: 'settings' })}>
-          {tl('▲ Alerts are not going to Telegram — this browser has no chat linked. Connect it in Settings.')}
+          {tl('▲ Alerts are not reaching your phone — nothing is connected and turned on. Connect Telegram or Discord in Settings.')}
         </button>
+      </Show>
+      <Show when={tab() === 'alerts' && pageWeighed() > 0}>
+        <div class="al-notice al-page-note">
+          {pageWeighed() === 1 ? tl('1 alert is') : `${pageWeighed()} ${tl('alerts are')}`} {tl('checked by this browser (under 15m, or past the server’s share): keep a tradoor tab open, or they stop.')}
+        </div>
       </Show>
       <div class="toolbar">
         <Show when={tab() === 'alerts'}>
@@ -264,26 +356,60 @@ export function AlertsPanel(props: { panel: AlertsPanelState }) {
           >
             <div class="al-form-title">
               {f().id === null ? tl('New alert') : tl('Edit alert')} · <MarketTag market={f().market} />
+              <Show when={f().id === null}>
+                <span class="al-kind">
+                  <button type="button" classList={{ on: f().kind === 'price' }} onClick={() => setForm({ ...f(), kind: 'price' })}>
+                    {tl('Price')}
+                  </button>
+                  <button type="button" classList={{ on: f().kind === 'rule' }} onClick={() => setForm({ ...f(), kind: 'rule' })}>
+                    {tl('Indicator')}
+                  </button>
+                  <button type="button" classList={{ on: f().kind === 'script' }} onClick={() => setForm({ ...f(), kind: 'script' })}>
+                    {tl('Script')}
+                  </button>
+                </span>
+              </Show>
             </div>
-            <label>
-              {tl('Condition')}
-              <select value={f().condition} onChange={(e) => setForm({ ...f(), condition: e.currentTarget.value as AlertCondition })}>
-                <For each={CONDITIONS}>{(c) => <option value={c.value}>{tl(c.label)}</option>}</For>
-              </select>
-            </label>
-            <label>
-              {tl('Price')}
-              <input inputmode="decimal" value={f().price} onInput={(e) => setForm({ ...f(), price: e.currentTarget.value })} />
-            </label>
+            <Show
+              when={f().kind !== 'price'}
+              fallback={
+                <>
+                  <label>
+                    {tl('Condition')}
+                    <select value={f().condition} onChange={(e) => setForm({ ...f(), condition: e.currentTarget.value as AlertCondition })}>
+                      <For each={CONDITIONS}>{(c) => <option value={c.value}>{tl(c.label)}</option>}</For>
+                    </select>
+                  </label>
+                  <label>
+                    {tl('Price')}
+                    <input inputmode="decimal" value={f().price} onInput={(e) => setForm({ ...f(), price: e.currentTarget.value })} />
+                  </label>
+                </>
+              }
+            >
+              {/* Started afresh for each alert: the rows are its own, read once. */}
+              <Show when={`${f().id} ${f().kind}`} keyed>
+                <Show
+                  when={f().kind === 'script'}
+                  fallback={<RuleAlertForm market={f().market} chartId={f().chartId} timeframe={f().timeframe} rule={f().rule} repeat={f().repeat} markets={f().markets} onChange={setRuleValue} />}
+                >
+                  <ScriptAlertForm market={f().market} chartId={f().chartId} timeframe={f().timeframe} script={f().script} repeat={f().repeat} markets={f().markets} onChange={setScriptValue} />
+                </Show>
+              </Show>
+            </Show>
             <label>
               {tl('Message')}
               <input placeholder={tl('Optional')} maxLength={280} value={f().message} onInput={(e) => setForm({ ...f(), message: e.currentTarget.value })} />
             </label>
+            <Show when={f().id === null && !alertState.account}>
+              <div class="rl-note rl-page">{tl('Alerts are kept for an account: sign in with Telegram or Discord to make one.')}</div>
+              <AccountCard onSignedIn={() => void loadAlerts()} />
+            </Show>
             <div class="al-form-actions">
               <button type="button" class="tb" onClick={() => setForm(null)}>
                 {tl('Cancel')}
               </button>
-              <button type="submit" class="tb on">
+              <button type="submit" class="tb on" disabled={f().id === null && !alertState.account}>
                 {f().id === null ? tl('Create') : tl('Save')}
               </button>
             </div>
@@ -303,14 +429,40 @@ export function AlertsPanel(props: { panel: AlertsPanelState }) {
                 <Show when={a.message}>
                   <div class="al-message">{a.message}</div>
                 </Show>
+                <Show when={!a.active && a.error}>
+                  <div class="al-message rl-error">▲ {a.error}</div>
+                </Show>
                 <div class="al-sub">
                   <MarketTag market={a.market} />
                   <span class="dim">•</span>
-                  <Show when={a.active} fallback={<span class="al-state stopped">{tl('Stopped — Triggered')}</span>}>
+                  <Show when={a.active} fallback={<span class="al-state stopped" data-tip={a.error ?? undefined}>{a.error ? tl('Stopped — Error') : tl('Stopped — Triggered')}</span>}>
                     <span class="al-state active">{tl('Active')}</span>
                   </Show>
                   <Show when={!a.active && a.triggeredAt}>
                     <span class="dim">• {formatAlertTime(a.triggeredAt!)}</span>
+                  </Show>
+                  <Show when={a.markets}>
+                    {(list) => (
+                      <span class="dim" data-tip={list().map(symbolOf).join(', ')}>
+                        • {a.firedBars ? Object.keys(a.firedBars).length : 0}/{list().length} {tl('fired')}
+                      </span>
+                    )}
+                  </Show>
+                  <Show when={a.active && onClose(a.condition)}>
+                    <span
+                      classList={{ dim: served(a) !== 'none', 'al-page': served(a) === 'none' }}
+                      data-tip={
+                        served(a) === 'all'
+                          ? 'The server weighs it at each close too: it fires with no page open'
+                          : served(a) === 'some'
+                            ? 'The server weighs its markets on Binance, Bybit, OKX, Bitget, BingX and Hyperliquid; the rest only while a tradoor page is open'
+                            : pageOnly(a.timeframe ?? '')
+                              ? 'Under 15m: checked by this browser only, while a tradoor tab is open. It stops when the last one closes.'
+                              : 'Weighed only while a tradoor page is open: the server weighs a signed-in account’s first 100 markets, from 15m up, on Binance, Bybit, OKX, Bitget, BingX and Hyperliquid'
+                      }
+                    >
+                      • {served(a) === 'all' ? tl('Server') : served(a) === 'some' ? tl('Server, part') : tl('Page only')}
+                    </span>
                   </Show>
                 </div>
                 <div class="al-actions" onClick={(e) => e.stopPropagation()}>
@@ -338,6 +490,9 @@ export function AlertsPanel(props: { panel: AlertsPanelState }) {
                   <Way condition={l.condition} level={l.price} startPrice={l.startPrice} />
                   {titleOf(l)}
                 </div>
+                <Show when={l.text}>
+                  <div class="al-message">{l.text}</div>
+                </Show>
                 <Show when={l.message}>
                   <div class="al-message">{l.message}</div>
                 </Show>
@@ -345,7 +500,7 @@ export function AlertsPanel(props: { panel: AlertsPanelState }) {
                   <MarketTag market={l.market} />
                   <span class="dim">•</span>
                   <span>
-                    {conditionLabel(l.condition)} {tl('at')} {formatPrice(l.value, digitsFor(l.market, l.value))}
+                    {onClose(l.condition) ? tl('Close') : `${conditionLabel(l.condition)} ${tl('at')}`} {formatPrice(l.value, digitsFor(l.market, l.value))}
                   </span>
                   <span class="dim">• {formatAlertTime(l.time)}</span>
                 </div>

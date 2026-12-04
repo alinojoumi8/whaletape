@@ -68,6 +68,7 @@ export const TOOLS: { kind: string; icon: IconName; title: string }[] = [
   { kind: 'pin', icon: 'pin', title: 'Pin — one click' },
   { kind: 'avwap', icon: 'avwap', title: 'Anchored VWAP — click the bar it starts from' },
   { kind: 'vprofile', icon: 'vprofile', title: 'Fixed range volume profile — click the first time, then the last; the volume at each price between' },
+  { kind: 'avprofile', icon: 'avprofile', title: 'Anchored volume profile — click the bar it starts from; the volume at each price since' },
   { kind: 'signpost', icon: 'signpost', title: 'Signpost — click where it stands, then type its note' },
   { kind: 'comment', icon: 'comment', title: 'Comment — click where it points, then type it' },
   { kind: 'flag', icon: 'flag', title: 'Flag — one click' },
@@ -90,7 +91,7 @@ export const GROUPS: { name: string; kinds: string[] }[] = [
   { name: 'Arrows', kinds: ['arrow', 'marker', 'markup', 'markdown'] },
   { name: 'Shapes', kinds: ['rect', 'rotrect', 'path', 'disk', 'ellipse', 'triangle', 'arc', 'curve', 'dcurve'] },
   { name: 'Text and notes', kinds: ['text', 'callout', 'comment', 'pricenote', 'pricelabel', 'signpost', 'pin', 'flag'] },
-  { name: 'Volume', kinds: ['avwap', 'vprofile'] },
+  { name: 'Volume', kinds: ['avwap', 'vprofile', 'avprofile'] },
   { name: 'Forecasting and measure', kinds: ['long', 'short', 'forecast', 'barspattern', 'measure', 'pricerange', 'daterange'] },
 ];
 

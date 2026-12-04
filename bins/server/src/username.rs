@@ -51,15 +51,21 @@ pub struct Claim {
 pub async fn claim(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Claim>) -> ApiResult<Json<Value>> {
     let owner = owner(&headers)?;
     if !state.sessions.is_account(&owner) {
-        return Err(ApiError::forbidden("sign in with Telegram to choose a username"));
+        return Err(ApiError::forbidden("sign in to choose a username"));
     }
     let name = checked(&body.name).map_err(ApiError::bad_request)?;
     let client = state.pool.get().await?;
     if let Some(had) = of(&client, &owner).await? {
         return Err(ApiError::bad_request(format!("your username is @{had}, for good: it cannot be changed")));
     }
-    let Some(user) = client.query_opt("SELECT telegram_user FROM account WHERE owner = $1 ORDER BY since LIMIT 1", &[&owner]).await?.map(|r| r.get::<_, i64>(0)) else {
-        return Err(ApiError::forbidden("sign in with Telegram to choose a username"));
+    // Bound to the account's Telegram user where it has one; an account signed in with Discord alone has none.
+    let Some(user) = client
+        .query_opt("SELECT max(telegram_user), count(*) FROM account WHERE owner = $1", &[&owner])
+        .await?
+        .filter(|r| r.get::<_, i64>(1) > 0)
+        .map(|r| r.get::<_, Option<i64>>(0))
+    else {
+        return Err(ApiError::forbidden("sign in to choose a username"));
     };
     let kept = client
         .query_opt(

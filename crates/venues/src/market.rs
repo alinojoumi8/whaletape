@@ -20,6 +20,7 @@ pub enum Exchange {
     Bitstamp,
     Bingx,
     Blofin,
+    Bitunix,
     /// Series this server works out itself — the crypto market's total
     /// capitalisation and its parts, and indices such as the VIX — rather
     /// than markets anyone trades.
@@ -70,11 +71,12 @@ pub enum Venue {
     BingxSpot,
     BingxPerp,
     BlofinPerp,
+    BitunixPerp,
     Index,
 }
 
 impl Venue {
-    pub const ALL: [Venue; 28] = [
+    pub const ALL: [Venue; 29] = [
         Self::BinanceSpot,
         Self::BinancePerp,
         Self::BybitSpot,
@@ -102,6 +104,7 @@ impl Venue {
         Self::BingxSpot,
         Self::BingxPerp,
         Self::BlofinPerp,
+        Self::BitunixPerp,
         Self::Index,
     ];
 
@@ -134,6 +137,7 @@ impl Venue {
             Self::BingxSpot => "bingx-spot",
             Self::BingxPerp => "bingx-perp",
             Self::BlofinPerp => "blofin-perp",
+            Self::BitunixPerp => "bitunix-perp",
             Self::Index => "index",
         }
     }
@@ -167,6 +171,7 @@ impl Venue {
             Self::BingxSpot => "BingX Spot",
             Self::BingxPerp => "BingX Perp",
             Self::BlofinPerp => "BloFin Perp",
+            Self::BitunixPerp => "Bitunix Perp",
             Self::Index => "Index",
         }
     }
@@ -189,6 +194,7 @@ impl Venue {
             Self::BitstampSpot | Self::BitstampPerp => Exchange::Bitstamp,
             Self::BingxSpot | Self::BingxPerp => Exchange::Bingx,
             Self::BlofinPerp => Exchange::Blofin,
+            Self::BitunixPerp => Exchange::Bitunix,
             Self::Index => Exchange::Index,
         }
     }

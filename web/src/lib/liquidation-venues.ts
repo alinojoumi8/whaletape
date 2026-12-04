@@ -9,7 +9,7 @@ import { parseMarket, type Venue } from './markets';
 
 /** Perpetual venues the page streams liquidations from itself, when the
  *  server does not follow the ticker. The server's feed covers every other. */
-export const PERP_VENUES: readonly Venue[] = ['binance-perp', 'bybit-perp'];
+export const PERP_VENUES: readonly Venue[] = ['binance-perp', 'bybit-perp', 'okx-perp', 'bitget-perp', 'gate-perp', 'htx-perp', 'bitfinex-perp', 'lighter-perp', 'aster-perp', 'deribit-perp', 'kraken-perp'];
 
 export interface LiquidationVenue {
   /** A chart venue, or any exchange the server's feed names. */
@@ -48,10 +48,14 @@ export function liquidationVenues(market: string, products: readonly Product[] |
   // An index has no positions anywhere to close out.
   if (!ref || ref.venue === 'index') return [];
   const own = products?.find((p) => p.market === market);
-  if (!products || !own) return PERP_VENUES.map((venue) => ({ venue, market: `${venue}:${ref.symbol}` }));
+  // Without the catalogue only Binance's and Bybit's names can be guessed: theirs are the ticker.
+  if (!products || !own) return PERP_VENUES.slice(0, 2).map((venue) => ({ venue, market: `${venue}:${ref.symbol}` }));
   const coin = coinOf(own.base);
   return PERP_VENUES.map((venue) => {
-    const listed = products.filter((p) => p.venue === venue && p.kind === 'perp' && p.quote === own.quote && coinOf(p.base) === coin);
+    // The chart's quote first, else the coin in another dollar: Kraken and Lighter quote USD, Deribit USDC.
+    const all = products.filter((p) => p.venue === venue && p.kind === 'perp' && coinOf(p.base) === coin && /^(USDT|USDC|USD)$/.test(p.quote));
+    const same = all.filter((p) => p.quote === own.quote);
+    const listed = same.length > 0 ? same : all;
     // Several contracts for one coin and quote: the one spelled like ours.
     const pick = listed.find((p) => p.symbol === ref.symbol) ?? listed[0];
     return { venue, market: pick?.market ?? null };

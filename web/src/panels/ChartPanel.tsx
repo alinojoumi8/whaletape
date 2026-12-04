@@ -18,10 +18,9 @@ import { before, DrawingHistory, type DrawingChange, type DrawingRef, type Step 
 import { captureChart } from '../lib/capture';
 import { demoRate, forceFlatRenderer } from '../lib/demo';
 import { flowMarks, watchFlowMarks } from '../lib/flow-marks';
-import { fetchFootprint, flatten, foldMinutes, fromHours, recordedMarkets, SeenBars, type Levels, type Minute } from '../lib/footprint';
+import type { Levels, Minute } from '../lib/footprint';
 import { formulaOf, formulaRuns } from '../lib/formulas';
-import { replayFootprint, REPLAY_SPEEDS, REPLAY_STEPS } from '../lib/replay';
-import { recordable, recorderSettings } from '../lib/fp-settings';
+import { recordable, recordedMarkets, recorderSettings } from '../lib/fp-settings';
 /** The recorder, the trade streams and the minute book: a chunk of its own, loaded when a chart needs one (lib/fp-kit). */
 type FpKit = typeof import('../lib/fp-kit');
 import { FOOTPRINT_EXTRAS, FOOTPRINT_MODES } from '../workspace/model';
@@ -30,7 +29,11 @@ import { decimalsOf, formatPrice, formatTurnover, MAX_PRICE_DECIMALS } from '../
 import type { LastPrice } from '../lib/last-price';
 import { Icon, type IconName } from '../lib/icons';
 import { readPref, writePref } from '../lib/prefs';
-import { candleStyles } from '../lib/theme';
+import { candleStyles, LEGEND, WATERMARK } from '../lib/theme';
+/** Loaded once a watermark is turned on: most charts never need it. */
+const Watermark = lazy(() => import('../components/Watermark'));
+/** The price scale's right-click menu, loaded the first time it is opened. */
+const ScaleMenu = lazy(() => import('../components/ScaleMenu'));
 import { VenueTag } from '../lib/exchanges';
 import { WatchlistToggle } from '../components/WatchlistToggle';
 import { liquidationVenues } from '../lib/liquidation-venues';
@@ -38,6 +41,7 @@ import { formatAlertTime, formatClock, formatDateTime, formatFileTime, timeZone,
 import { dropOwner, numberOf, plotStyle, serializeStyles, splitList, withoutLayer } from '../lib/study-style';
 import { serializeTpo, tpoValue, withTpoValue } from '../lib/tpo-settings';
 import { isRatio, symbolOf, venueLabel } from '../lib/markets';
+import { publishStudies } from '../lib/chart-studies';
 import { alertState, createAlert, deleteAlert, digitsFor, editAlert, styleAlert, titleOf } from '../lib/alerts';
 import { toast } from '../lib/toasts';
 import { tfLabel, tfMs, tfName } from '../lib/timeframes';
@@ -46,6 +50,18 @@ import { behindMaximized, doc, marketOf, maximized, patchPanel, setPanelMarket, 
 import { tl, tlf } from '../lib/i18n';
 
 // Drawing settings load when a drawing is first selected: nobody needs them to see a chart.
+/** Steps a second a replay can play at. */
+const REPLAY_SPEEDS = [0.5, 1, 2, 3, 5, 10];
+
+/** The steps shorter than a chart's own bar, where its base bars are short enough. */
+const REPLAY_STEPS = [
+  { label: '1m', ms: 60_000 },
+  { label: '5m', ms: 300_000 },
+  { label: '15m', ms: 900_000 },
+  { label: '1h', ms: 3_600_000 },
+  { label: '4h', ms: 14_400_000 },
+  { label: '1D', ms: 86_400_000 },
+];
 const LiveEntry = lazy(() => import('../trade/LiveEntry'));
 const DrawingSettings = lazy(() => import('../components/DrawingSettings').then((m) => ({ default: m.DrawingSettings })));
 const StudySettings = lazy(() => import('../components/StudySettings').then((m) => ({ default: m.StudySettings })));
@@ -55,6 +71,8 @@ const DrawingToolbar = lazy(() => import('../components/DrawingToolbar').then((m
 const LayersPanel = lazy(() => import('../components/LayersPanel').then((m) => ({ default: m.LayersPanel })));
 const DrawingSheet = lazy(() => import('../components/DrawingSheet').then((m) => ({ default: m.DrawingSheet })));
 const TimeframeMenu = lazy(() => import('../components/TimeframeMenu').then((m) => ({ default: m.TimeframeMenu })));
+/** The card over a flow mark: loaded the first time one is hovered. */
+const FlowLens = lazy(() => import('../components/FlowLens'));
 const FootprintLens = lazy(() => import('../components/FootprintLens').then((m) => ({ default: m.FootprintLens })));
 const Heatmap = lazy(() => import('../components/Heatmap').then((m) => ({ default: m.Heatmap })));
 const WhaleChart = lazy(() => import('../components/WhaleChart'));
@@ -98,6 +116,7 @@ const TOOL_STEPS: Record<string, string> = {
   forecast: 'Forecast: click where it starts, then the target · right-click or esc cancels',
   barspattern: 'Bars pattern: click the first bar, the last, then where the copy goes · right-click or esc cancels',
   vprofile: 'Volume profile: click the first time, then the last · right-click or esc cancels',
+  avprofile: 'Anchored volume profile: click the bar it starts from',
   signpost: 'Signpost: click where it stands',
   comment: 'Comment: click where it points',
   pricerange: 'Price range: click from, then to · right-click or esc cancels',
@@ -215,6 +234,10 @@ export interface TrainingChart {
   hover: (time: number) => JSX.Element | null;
 }
 
+/** When the reader last pointed, scrolled or typed: for a second after, a legend follows every frame. */
+let touchedAt = 0;
+for (const type of ['pointerdown', 'pointermove', 'wheel', 'keydown']) addEventListener(type, () => (touchedAt = Date.now()), { capture: true, passive: true });
+
 export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingChart }) {
   const id = props.panel.id;
   const market = () => marketOf(props.panel);
@@ -226,6 +249,21 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   const chartKind = (): ChartKind => (props.training ? 'training' : tpoShown() ? 'tpo' : 'candles');
 
   const [legend, setLegend] = createSignal<Legend | null>(null);
+  // Left alone, the legend follows the live bar four times a second: at ten, four charts' legends
+  // kept a laptop's page busy on a wild day. Under the reader's hand it follows each frame.
+  let [legendAt, legendNext, legendTimer] = [0, null as Legend | null, undefined as ReturnType<typeof setTimeout> | undefined];
+  const showLegend = () => {
+    clearTimeout(legendTimer);
+    legendTimer = undefined;
+    legendAt = Date.now();
+    setLegend(legendNext);
+  };
+  const takeLegend = (value: Legend) => {
+    legendNext = value;
+    if (Date.now() - touchedAt < 1_000 || Date.now() - legendAt >= 250) showLegend();
+    else legendTimer ??= setTimeout(showLegend, 250);
+  };
+  onCleanup(() => clearTimeout(legendTimer));
   const [studies, setStudies] = createSignal<StudyMeta[]>([]);
   const [status, setStatus] = createSignal<ChartStatus>({ loading: true, error: null, bars: 0, source: null, live: 'off', relayed: false, exhausted: false });
   const [cursor, setCursor] = createSignal('crosshair');
@@ -240,7 +278,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   /** The drawing whose settings dialog is open. */
   const [editing, setEditing] = createSignal<number | null>(null);
   /** The chart's menu, the TPO profile it was opened on, if any, and the bar with no footprint it may fill. */
-  const [menu, setMenu] = createSignal<{ x: number; y: number; tpo?: TpoHover; fill?: number } | null>(null);
+  const [menu, setMenu] = createSignal<{ x: number; y: number; tpo?: TpoHover; fill?: number; axis?: boolean } | null>(null);
   /** The profile menu's prices, folded out. */
   const [tpoPrices, setTpoPrices] = createSignal(false);
   /** The alert a right-click landed on, and where its menu opens. */
@@ -287,7 +325,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   // The panel's canvases and engine slot outlive this mount: see holdChart.
   const chart = holdChart(id, {
     cursor: setCursor,
-    legend: setLegend,
+    legend: takeLegend,
     studies: setStudies,
     status: setStatus,
     event: (e) => onEvent(e),
@@ -300,6 +338,8 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
     bars: (value) => live?.setBars(value),
   });
   const sid = chart.id;
+  // Offered outside the chart too: the alert form's rule lines.
+  createEffect(() => publishStudies(id, studies()));
   const price = () => {
     const p = lastPrice(id);
     return p && p.market === market() ? p : null;
@@ -345,7 +385,8 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   /** The footprint comes from this browser's own recordings, not the server's. */
   const browserFootprint = () => !recorded().has(market()) && recorderSettings().on && recordable(market());
   /** Whether this market's footprint can be asked for at all. */
-  const footprintable = () => recorded().has(market()) || browserFootprint();
+  // Footprints are kept by the minute: a seconds bar has none of its own.
+  const footprintable = () => tfMs(timeframe()) >= 60_000 && (recorded().has(market()) || browserFootprint());
   // Every chart's market recorded here while it is open, so its footprint is there when asked for.
   createEffect(() => {
     const k = kit();
@@ -488,15 +529,15 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
       // Bars either side of the cursor, asked for ahead of it: a replay's next
       // bar is drawn at once, and none past the cursor ever reach the chart.
       const browser = browserFootprint();
-      const hours = fromHours(barMs);
+      const hours = k.fromHours(barMs);
       const days = flow ? 30 : Math.min(7, Math.max(1, Math.round((barMs * 400) / 86_400_000)));
-      const feed = replayFootprint(
+      const feed = k.replayFootprint(
         {
           back: browser ? Infinity : hours ? (flow ? 1_000 : 400) * barMs : days * 86_400_000,
           ahead: browser ? Infinity : hours ? 200 * barMs : 86_400_000,
           bars: browser
             ? () => k.recordedFootprint(market_, barMs, Date.now() - recorderSettings().days * 86_400_000, settings)
-            : (from, to) => fetchFootprint(market_, barMs, from, to, settings, Math.ceil((to - from) / 86_400_000) + 1),
+            : (from, to) => k.fetchFootprint(market_, barMs, from, to, settings, Math.ceil((to - from) / 86_400_000) + 1),
           tick: browser ? 0 : (recorded().get(market_) ?? 0),
           minutes: (from, to) => api.footprint(market_, from, to).then((a) => a.bars.map((b) => ({ at: b.at, levels: b.levels }))),
         },
@@ -504,7 +545,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
         settings,
         (bars, grid, fitted, any) => {
           fpBars = bars;
-          send({ t: 'footprint', id: sid, flat: flatten(bars), grid, fitted });
+          send({ t: 'footprint', id: sid, flat: k.flatten(bars), grid, fitted });
           setFpNone(!any);
           setFpLoading(false);
           setFpSince(bars.find((b) => b.levels.length > 0)?.time ?? null);
@@ -541,7 +582,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
           for (const bar of fp.bars) held.set(bar.time, bar);
           const bars = [...held.values()].sort((a, b) => a.time - b.time);
           fpBars = bars;
-          send({ t: 'footprint', id: sid, flat: flatten(bars), grid: fp.grid, fitted: fp.fitted });
+          send({ t: 'footprint', id: sid, flat: k.flatten(bars), grid: fp.grid, fitted: fp.fitted });
           setFpSince(bars.find((b) => b.levels.length > 0)?.time ?? null);
         } else send({ t: 'footprint', id: sid, flat: new Float64Array(), grid: 0, fitted: true });
         setFpLoading(false);
@@ -566,7 +607,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
     // Hours and days come from the history the server keeps: four hundred bars of
     // it. Shorter bars are minutes, which it keeps a month, and a week is plenty —
     // for a footprint; TPO profiles reach back further, as far as the month goes.
-    const hours = fromHours(barMs);
+    const hours = k.fromHours(barMs);
     const days = flow ? 30 : Math.min(7, Math.max(1, Math.round((barMs * 400) / 86_400_000)));
     const from = hours ? to - (flow ? 1_000 : 400) * barMs : to - days * 86_400_000;
     let dropped = false;
@@ -583,7 +624,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
     const book = !flow && tick > 0 ? new k.MinuteBook(tick, Date.now()) : null;
     let barMinutes: Minute[] = [];
     let lastServer = 0;
-    const seen = new SeenBars(barMs);
+    const seen = new k.SeenBars(barMs);
     const filled = flow ? null : k.filledOver(market_, barMs, settings, tick, () => draw());
     const draw = () => {
       if (dropped) return;
@@ -592,7 +633,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
         const barStart = Math.floor(Date.now() / barMs) * barMs;
         const since = [...book.minutes].filter(([at]) => at > lastServer && at >= barStart).map(([at, levels]) => k.toMinute(at, levels, tick));
         const minutes = [...barMinutes.filter((m) => m.at >= barStart), ...since];
-        const bar = minutes.length > 0 ? foldMinutes(minutes, tick, barMs, settings, Math.max(1, Math.round(grid / tick))).bars.find((b) => b.time === barStart) : undefined;
+        const bar = minutes.length > 0 ? k.foldMinutes(minutes, tick, barMs, settings, Math.max(1, Math.round(grid / tick))).bars.find((b) => b.time === barStart) : undefined;
         bars = seen.over(shown, bar, barStart);
       }
       if (filled) bars = filled.over(bars, grid);
@@ -601,7 +642,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
       // twice a second, days of them were copied for the one bar under way.
       let same = 0;
       if (grid === sentGrid && fitted === sentFitted) while (same < bars.length && same < sent.length && bars[same] === sent[same]) same += 1;
-      const flat = flatten(bars.slice(same));
+      const flat = k.flatten(bars.slice(same));
       send({ t: 'footprint', id: sid, flat, grid, fitted, keep: sentAt[same] ?? 0 }, [flat.buffer]);
       sentAt.length = same + 1;
       for (let i = same; i < bars.length; i++) sentAt[i + 1] = sentAt[i]! + 4 + 3 * bars[i]!.levels.length;
@@ -615,7 +656,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
     // The rows' grouping the last whole load fitted: a refresh folds its few bars onto the same grid.
     let by = 0;
     const load = (span: number, asked = Date.now()) =>
-      fetchFootprint(market_, barMs, span === days ? from : asked - span * 86_400_000, asked, settings, span).then(
+      k.fetchFootprint(market_, barMs, span === days ? from : asked - span * 86_400_000, asked, settings, span).then(
         (fp) => {
           if (dropped) return;
           if ('by' in fp && typeof fp.by === 'number') by = fp.by;
@@ -643,7 +684,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
       const since = Math.floor(asked / barMs) * barMs - barMs;
       const answer = await api.footprint(market_, since, asked).catch(() => null);
       if (!answer || dropped || by === 0) return;
-      const fresh = foldMinutes(answer.bars.map((b) => ({ at: b.at, levels: b.levels })), answer.tick > 0 ? answer.tick : grid / by, barMs, settings, by).bars;
+      const fresh = k.foldMinutes(answer.bars.map((b) => ({ at: b.at, levels: b.levels })), answer.tick > 0 ? answer.tick : grid / by, barMs, settings, by).bars;
       const kept = new Map(shown.map((b) => [b.time, b] as const));
       for (const bar of fresh) kept.set(bar.time, bar);
       shown = [...kept.values()].sort((a, b) => a.time - b.time);
@@ -746,7 +787,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   createEffect(() => {
     const draft = alertDraft();
     const list = alertState.alerts
-      .filter((a) => a.active && a.market === market())
+      .filter((a) => a.active && a.condition !== 'rule' && a.condition !== 'script' && a.market === market())
       .map((a) => ({ id: a.id, price: a.price, style: { ...(draft?.id === a.id ? draft.style : a.style) } }));
     send({ t: 'alerts', id: sid, list });
   });
@@ -755,6 +796,9 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   const [overClock, setOverClock] = createSignal<{ y: number; price: number } | null>(null);
   const [overAlert, setOverAlert] = createSignal<{ id: number; y: number } | null>(null);
   const axisX = () => legend()?.axisX ?? 0;
+  /** The plot's edges on the page: the price scale on its right, or on its left. */
+  const plotLeft = () => (props.panel.axisLeft && axisX() > 0 ? (box?.clientWidth ?? 0) - axisX() : 0);
+  const plotRight = () => plotLeft() + axisX();
   // Not over an alert's line: its own label is there, with its own delete.
   // A ratio is no market an alert can watch: no clock on its axis.
   const clock = () => (isRatio(market()) || replayPicking() ? null : (overClock() ?? (tool() === '' && !legend()?.alert && !overAlert() ? (legend()?.cursor ?? null) : null)));
@@ -795,6 +839,15 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   };
   const [pointerX, setPointerX] = createSignal(0);
+  const [fingered, setFingered] = createSignal(false);
+  /** A held finger, where it is: the engine reports its crosshair only once the finger lifts. */
+  const [holding, setHolding] = createSignal<{ x: number; y: number } | null>(null);
+  /** A finger's crosshair, for the heatmap's lens: under the held finger, else where the chart left it. */
+  const fingerCursor = () => {
+    if (!fingered()) return null;
+    const c = holding() ?? legend()?.cursor;
+    return c ? { x: holding()?.x ?? pointerX(), y: c.y } : null;
+  };
   const pointer = (kind: PointerKind, e: MouseEvent) => {
     const p = local(e);
     const touch = 'pointerType' in e && (e as PointerEvent).pointerType === 'touch';
@@ -997,6 +1050,8 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
       current = false;
     });
     const post = (products: readonly Product[] | null) => {
+      // What the page read for the last market's chart stops with it.
+      if (current) readLiquidations([]);
       // A ratio has no ticker of its own whose liquidations could be followed.
       if (current) send({ t: 'liquidationMarkets', id: sid, markets: isRatio(m) ? [] : liquidationVenues(m, products).flatMap((v) => (v.market ? [v.market] : [])) });
     };
@@ -1012,7 +1067,8 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   createEffect(() => send({ t: 'hidden', id: sid, value: `${props.panel.hidden},ema200` }));
   // The line chart rides with the styles: the engine draws the closes as a line where `price/line` has a width, in the theme's colour.
   createEffect(() => send({ t: 'studyStyles', id: sid, value: [serializeStyles(props.panel.studyStyles), lineOn() ? `price/line=${doc.theme.line ?? '#2962ff'},2` : '', candleStyles(doc.theme)].filter(Boolean).join(';') }));
-  createEffect(() => send({ t: 'log', id: sid, value: props.panel.log }));
+  // 1: logarithmic, 2: upside down, 4: on the left.
+  createEffect(() => send({ t: 'log', id: sid, value: +props.panel.log | (props.panel.invert ? 2 : 0) | (props.panel.axisLeft ? 4 : 0) }));
   createEffect(() => send({ t: 'tpo', id: sid, value: split() ?? '' }));
   createEffect(() => send({ t: 'tpoSettings', id: sid, value: serializeTpo(props.panel.tpoSettings) }));
   createEffect(() => send({ t: 'tpoEdits', id: sid, value: props.panel.tpoEdits ?? '' }));
@@ -1023,7 +1079,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   };
   const tpoSet = (key: string, value: string) => patchPanel(id, { tpoSettings: withTpoValue(props.panel.tpoSettings, key, value) });
   const tpoOn = (key: string) => tpoValue(props.panel.tpoSettings, key) === '1';
-  createEffect(() => send({ t: 'paneWeights', id: sid, value: props.panel.paneWeights }));
+  createEffect(() => send({ t: 'paneWeights', id: sid, value: paneWeightsSent() }));
   createEffect(() => {
     if (!lsOn()) return void setLsRange(null);
     const ch = new MessageChannel();
@@ -1542,7 +1598,8 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
         setTool('');
         break;
       case 'paneWeights':
-        patchPanel(id, { paneWeights: e.value });
+        // A separator dragged: what it shows now is the layout, folded panes and all.
+        patchPanel(id, { paneWeights: e.value, paneShut: undefined, paneMax: undefined });
         break;
       case 'footprintTable':
         patchPanel(id, { footprintStatsRow: e.value });
@@ -1555,8 +1612,26 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
         break;
       case 'needHistory':
         break;
+      case 'liquidationsDirect':
+        readLiquidations(e.markets);
+        break;
     }
   }
+  /** The exchanges the chart's worker leaves to the page: read here, each hit passed back. */
+  let liquidationOffs: (() => void)[] = [];
+  const readLiquidations = (markets: string[]) => {
+    for (const off of liquidationOffs) off();
+    const offs: (() => void)[] = (liquidationOffs = []);
+    if (markets.length === 0) return;
+    void import('../lib/liquidation-direct').then((d) => {
+      if (offs !== liquidationOffs) return;
+      for (const m of markets) {
+        const venue = m.slice(0, m.indexOf(':'));
+        offs.push(d.listen(m, (_, price, qty, long) => send({ t: 'liquidated', id: sid, usd: price * qty, long, venue }), () => {}));
+      }
+    });
+  };
+  onCleanup(() => readLiquidations([]));
 
   // ---------------------------------------------------------------- layers
 
@@ -1613,9 +1688,17 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   const paneTops = createMemo(() => new Map((legend()?.panes ?? []).map((p) => [p.group, Math.round(p.top)] as const)), new Map<string, number>(), {
     equals: (a, b) => a.size === b.size && [...a].every(([k, v]) => b.get(k) === v),
   });
-  const paneGroups = createMemo(() => [...paneTops().keys()], [], { equals: (a, b) => a.join() === b.join() });
+  /** Every pane down the chart, the price pane among them where the reader put it. */
+  const paneStack = createMemo(() => [...paneTops().keys()], [], { equals: (a, b) => a.join() === b.join() });
+  /** The panes besides the price pane, each with its own legend and buttons. */
+  const paneGroups = createMemo(() => paneStack().filter((g) => g !== 'price'), [], { equals: (a, b) => a.join() === b.join() });
+  const priceTop = () => paneTops().get('price') ?? 0;
+  /** Where the price pane ends: the next pane's top, or the time axis. */
+  const priceBottom = () => Math.min(...[...paneTops().values()].filter((t) => t > priceTop() + 1), (box?.clientHeight ?? 0) - 26);
+  /** A pane shown at all: with one maximized, the others have no height, nor legends or buttons. */
+  const paneShown = (group: string) => !props.panel.paneMax || props.panel.paneMax === group || !paneStack().includes(props.panel.paneMax);
   /** The studies listed under the symbol: the price pane's, and those whose pane is not drawn. A pane's own are listed at its top. */
-  const topStudies = () => studies().filter((s) => !paneTops().has(s.group));
+  const topStudies = () => studies().filter((s) => s.group === 'price' || !paneTops().has(s.group));
   const paneStudies = (group: string) => studies().filter((s) => s.group === group);
   /** RSI and Stoch RSI both shown: only then do they share a pane, or part. */
   const kindShown = (kind: string) => studies().some((s) => !s.hidden && s.id.split(':')[0] === kind);
@@ -1629,21 +1712,57 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   };
   const removePane = (group: string) => batch(() => paneStudies(group).forEach((s) => removeStudy(s.id)));
 
+  /** Each pane's share of the height as saved, in order down the chart: the engine's own defaults where none is. */
+  const savedWeights = () => {
+    const saved = new Map(splitList(props.panel.paneWeights).map((p) => p.split(':') as [string, string]));
+    return (paneStack().length ? paneStack() : ['price']).map((g) => [g, Number(saved.get(g)) || (g === 'price' ? 3 : 1)] as const);
+  };
+  const shut = () => splitList(props.panel.paneShut ?? '');
+  /** What the engine is sent: every pane in order, a folded one as small as a pane goes, a maximized one alone. */
+  const paneWeightsSent = () => {
+    const max = props.panel.paneMax;
+    if (!max && !props.panel.paneShut) return props.panel.paneWeights;
+    return savedWeights()
+      .map(([g, w]) => `${g}:${max ? (g === max ? 50 : 0) : shut().includes(g) ? 0.1 : w}`)
+      .join(',');
+  };
+  /** A pane up or down past the next, the price pane's too. */
+  const movePane = (group: string, step: number) => {
+    const order = [...paneStack()];
+    const at = order.indexOf(group);
+    const to = at + step;
+    if (at < 0 || to < 0 || to >= order.length) return;
+    [order[at], order[to]] = [order[to]!, order[at]!];
+    const weight = new Map(savedWeights());
+    patchPanel(id, { paneWeights: order.map((g) => `${g}:${weight.get(g) ?? 1}`).join(',') });
+  };
+  const toggleShut = (group: string) => {
+    const now = shut();
+    const next = now.includes(group) ? now.filter((g) => g !== group) : [...now, group];
+    patchPanel(id, { paneShut: next.join(',') || undefined, paneMax: undefined });
+  };
+  const toggleMax = (group: string) => patchPanel(id, { paneMax: props.panel.paneMax === group ? undefined : group, paneShut: undefined });
+
   /** What the legend holds under its arrow: every row, the lower panes' too, as one handle folds them all. */
   const folded = () => layers().length + studies().length;
+
+  /** Whether the legend writes this part (Settings → General → Chart legend). */
+  const shows = (part: string) => doc.theme[part] !== '0';
+  /** A name with its settings after it, or the name alone: `Stochastics 80 20 …` is `Stochastics`. */
+  const named = (label: string) => (shows(LEGEND.inputs) ? label : label.replace(/(\s+[-+]?[\d.,/]+%?)+$/, '').replace(/ [\d/]+ ribbon$/, ' ribbon') || label);
 
   /** A study's row in a legend: its name, its figures, and its buttons. */
   const studyRow = (s: StudyMeta) => (
     <LayerRow
-      label={tl(s.label)}
+      label={named(tl(s.label))}
       off={s.hidden}
       onToggle={() => toggleLayer(s.id)}
       // The strategy tester's rows: taken off by the tester, set in it.
       onRemove={() => (s.id === 'bt' ? patchTester({ open: false, alerts: false }) : s.id === 'bt-trades' ? patchTester({ draw: false }) : removeStudy(s.id))}
       onSettings={() => (s.id.startsWith('bt') ? patchTester({ open: true, tab: 'strategy' }) : editStudy(s.id))}
       // VWAP levels are read off their labels: two dozen figures would fill the row.
-      values={s.hidden || s.id.startsWith('vwaplevels') ? [] : s.lines.filter((line) => !plotStyle(props.panel.studyStyles, s.id, line.id.slice(s.id.length + 1)).off).map((line) => ({ color: line.color, text: () => legend()?.values[line.id] ?? '—' }))}
-      stats={s.hidden || plotStyle(props.panel.studyStyles, s.id, 'stats').off ? [] : s.stats}
+      values={s.hidden || !shows(LEGEND.values) || s.id.startsWith('vwaplevels') ? [] : s.lines.filter((line) => !plotStyle(props.panel.studyStyles, s.id, line.id.slice(s.id.length + 1)).off).map((line) => ({ color: line.color, text: () => legend()?.values[line.id] ?? '—' }))}
+      stats={s.hidden || !shows(LEGEND.values) || plotStyle(props.panel.studyStyles, s.id, 'stats').off ? [] : s.stats}
     />
   );
 
@@ -2008,6 +2127,8 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
             replayPress = local(e);
             box.setPointerCapture(e.pointerId);
             fingerLast = e.pointerType === 'touch';
+            setFingered(fingerLast);
+            setHolding(null);
             dropHold();
             keepCrosshair = false;
             if (e.pointerType === 'touch') {
@@ -2019,6 +2140,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
                   holdTimer = undefined;
                   send({ t: 'pointer', id: sid, kind: 'hold', x: at.x, y: at.y, button: 0, touch: true });
                   keepCrosshair = true;
+                  setHolding(at);
                   navigator.vibrate?.(8);
                 }, HOLD_MS);
               }
@@ -2037,12 +2159,14 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
           }}
           onPointerMove={(e) => {
             setPointerX(local(e).x);
+            if (e.pointerType !== 'touch') setFingered(false);
             if (e.pointerType === 'touch') {
               if (!fingers.has(e.pointerId)) return;
               fingers.set(e.pointerId, local(e));
               // Moved before the hold came due: a pan, not a hold.
               const p = local(e);
               if (holdFrom && Math.hypot(p.x - holdFrom.x, p.y - holdFrom.y) > HOLD_SLOP) dropHold();
+              if (keepCrosshair && fingers.size === 1) setHolding(p);
               const now = between();
               if (now && pinch) {
                 if (pinch.spread > 0 && now.spread > 0) {
@@ -2063,6 +2187,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
           onPointerUp={(e) => {
             if (box.hasPointerCapture(e.pointerId)) box.releasePointerCapture(e.pointerId);
             dropHold();
+            setHolding(null);
             if (e.pointerType === 'touch' && lift(e)) return;
             if (e.button !== 2) pointer('up', e);
             const p = local(e);
@@ -2070,10 +2195,11 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
             const pick = pricePick();
             const at = legend()?.cursor?.price;
             if (pick && e.button === 0 && at && at > 0 && replayPress && Math.hypot(p.x - replayPress.x, p.y - replayPress.y) <= REPLAY_CLICK_SLOP) pick.set(at);
-            if (replayPicking() && e.button === 0 && replayPress && Math.hypot(p.x - replayPress.x, p.y - replayPress.y) <= REPLAY_CLICK_SLOP && p.x < axisX()) replayFrom(p.x);
+            if (replayPicking() && e.button === 0 && replayPress && Math.hypot(p.x - replayPress.x, p.y - replayPress.y) <= REPLAY_CLICK_SLOP && p.x >= plotLeft() && p.x < plotRight()) replayFrom(p.x);
           }}
           onPointerCancel={(e) => {
             dropHold();
+            setHolding(null);
             keepCrosshair = false;
             if (e.pointerType !== 'touch' || !lift(e)) pointer('leave', e);
           }}
@@ -2101,6 +2227,11 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
               setAlertMenu({ id: over.alert.id, x: Math.max(0, Math.min(p.x, box.clientWidth - 200)), y: Math.max(0, Math.min(p.y, box.clientHeight - 80)) });
               return;
             }
+            // On the price scale: the scale's own menu.
+            if (axisX() > 0 && (p.x < plotLeft() || p.x >= plotRight())) {
+              setMenu({ x: Math.max(0, Math.min(p.x, box.clientWidth - 220)), y: Math.max(0, Math.min(p.y, box.clientHeight - 170)), axis: true });
+              return;
+            }
             // On a TPO profile: MMT's menu for that profile, over the chart's own.
             const profile = tpoShown() ? (legend()?.tpo ?? undefined) : undefined;
             const fill = fillable();
@@ -2122,7 +2253,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
           <Show when={replayPicking() && legend()?.barX}>
             {(x) => (
               <>
-                <div class="replay-after" style={{ left: `${x()}px`, width: `${Math.max(0, axisX() - x())}px` }} />
+                <div class="replay-after" style={{ left: `${x()}px`, width: `${Math.max(0, plotRight() - x())}px` }} />
                 <div class="replay-line" style={{ left: `${x()}px` }} />
               </>
             )}
@@ -2212,7 +2343,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
             {(c) => (
               <button
                 class="alert-add"
-                style={{ left: `${axisX() - 22}px`, top: `${c().y - 9}px` }}
+                style={{ left: `${props.panel.axisLeft ? plotLeft() + 4 : axisX() - 22}px`, top: `${c().y - 9}px` }}
                 data-tip={tlf('Add alert at {0}', formatPrice(c().price, digitsFor(market(), c().price)))}
                 onPointerEnter={() => setOverClock(c())}
                 onPointerLeave={() => setOverClock(null)}
@@ -2228,7 +2359,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
             )}
           </Show>
           <Show when={heatOn()}>
-            <Heatmap sid={sid} panel={props.panel} gl={chart.gl} box={box} menu={heatMenu()} onMenu={setHeatMenu} />
+            <Heatmap sid={sid} panel={props.panel} gl={chart.gl} box={box} menu={heatMenu()} onMenu={setHeatMenu} finger={fingerCursor()} />
           </Show>
           <Show when={whalesOn() || whaleScriptOn()}>
             <WhaleChart sid={sid} panel={props.panel} replayAt={replayAt()} hovered={legend()?.whale ?? null} box={box} menu={whaleMenu()} onMenu={setWhaleMenu} marks={whalesOn()} script={whaleScriptOn()} />
@@ -2245,26 +2376,14 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
               </div>
             )}
           </Show>
-          <Show when={hoveredFlow()}>
-            {(h) => (
-              <div class="flow-label" classList={{ bull: h().mark.deltaUsd > 0, bear: h().mark.deltaUsd < 0 }} style={{ left: `${h().x + 12}px`, top: `${h().y - 30}px` }}>
-                <span class="dim">{tl('Flow')}</span>
-                <b>
-                  {h().mark.deltaUsd > 0 ? '+' : '-'}${formatTurnover(Math.abs(h().mark.deltaUsd))}
-                </b>
-                <span class="dim">{h().mark.deltaUsd > 0 ? tl('net bought in a minute') : tl('net sold in a minute')}</span>
-                <span>{formatClock(h().mark.at)}</span>
-                <span class="dim">{formatPrice(h().mark.price, digitsFor(market(), h().mark.price))}</span>
-              </div>
-            )}
-          </Show>
+          <Show when={hoveredFlow()}>{(h) => <FlowLens mark={h().mark} x={h().x} y={h().y} box={box} market={market()} />}</Show>
           <Show when={!props.training && hoveredEntry()}>
             {(h) => (
               <LiveEntry
                 shape={(liveShapes()[market()] ?? [])[-2_000_000 - h().id]}
                 market={market()}
                 y={h().y}
-                axisRight={(box?.clientWidth ?? 0) - axisX()}
+                axisRight={(box?.clientWidth ?? 0) - plotRight()}
                 onEnter={() => setOverEntry(h())}
                 onLeave={() => dragging() || setOverEntry(null)}
                 onDrag={(e, side) => startExitDrag(e, side, h())}
@@ -2273,7 +2392,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
           </Show>
           <Show when={exitDrag()}>
             {(d) => (
-              <div class="live-ghost" classList={{ tp: d().side === 'tp', sl: d().side === 'sl' }} style={{ top: `${d().y}px`, width: `${axisX()}px` }}>
+              <div class="live-ghost" classList={{ tp: d().side === 'tp', sl: d().side === 'sl' }} style={{ top: `${d().y}px`, left: `${plotLeft()}px`, width: `${axisX()}px` }}>
                 <span>{d().text}</span>
               </div>
             )}
@@ -2283,7 +2402,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
               <div
                 class="alert-label"
                 // In the line's own colour, whole: a faint line's label must still read.
-                style={{ right: `${(box?.clientWidth ?? 0) - axisX() + 22}px`, top: `${h().y - 11}px`, '--al': h().alert.style?.color?.slice(0, 7) }}
+                style={{ right: `${(box?.clientWidth ?? 0) - plotRight() + 22}px`, top: `${h().y - 11}px`, '--al': h().alert.style?.color?.slice(0, 7) }}
                 onPointerEnter={() => setOverAlert({ id: h().alert.id, y: h().y })}
                 onPointerLeave={() => setOverAlert(null)}
                 onPointerDown={(e) => e.stopPropagation()}
@@ -2313,12 +2432,18 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
               </div>
             )}
           </Show>
-          <div class="legend">
+          {/* Faint, behind the bars' meaning: the market, its exchange and timeframe, and the reader's own line (Settings → General). */}
+          <Show when={doc.theme[WATERMARK.on] === '1' && axisX() > 0 && paneShown('price')}>
+            <Watermark market={market()} timeframe={timeframe()} left={plotLeft()} width={axisX()} top={priceTop()} height={priceBottom() - priceTop()} />
+          </Show>
+          <div class="legend" style={{ left: plotLeft() ? `${plotLeft() + 6}px` : undefined, top: priceTop() ? `${priceTop() + 4}px` : undefined, display: paneShown('price') ? undefined : 'none' }}>
             <div class="line">
               <span class="title">{symbolOf(market())}</span>
               <span class="dim where">
-                {tfLabel(timeframe())}
-                {split() ? ` · TPO ${tl(TPO_SPLITS.find((t) => t.value === split())?.label)}` : ''} · {venueLabel(market())}
+                <Show when={shows(LEGEND.bar)}>
+                  {tfLabel(timeframe())}
+                  {split() ? ` · TPO ${tl(TPO_SPLITS.find((t) => t.value === split())?.label)}` : ''} · {venueLabel(market())}
+                </Show>
                 <Show when={fpNote()}>
                   {(note) => (
                     <span class="dim" classList={{ warn: note().warn }} data-tip={note().tip}>
@@ -2327,7 +2452,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
                   )}
                 </Show>
               </span>
-              <Show when={legend()}>
+              <Show when={shows(LEGEND.bar) && legend()}>
                 {(l) => (
                   <>
                     {/* Each figure apart from its letter, coloured as its bar, as TradingView reads them: run together, O3.2316H… was hard to read. */}
@@ -2350,7 +2475,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
               </Show>
             </div>
             <Show when={!props.panel.legendShut}>
-              <For each={layers()}>{(layer) => <LayerRow label={layerLabel(layer.id, layer.label)} off={hidden().has(layer.id)} onToggle={() => toggleLayer(layer.id)} onRemove={() => removeLayer(layer.id)} onSettings={() => editStudy(layer.id)} />}</For>
+              <For each={layers()}>{(layer) => <LayerRow label={named(layerLabel(layer.id, layer.label))} off={hidden().has(layer.id)} onToggle={() => toggleLayer(layer.id)} onRemove={() => removeLayer(layer.id)} onSettings={() => editStudy(layer.id)} />}</For>
             </Show>
             <For each={props.panel.legendShut ? [] : topStudies()}>{(s) => studyRow(s)}</For>
             {/* The list's own handle, under it: folded, the count is all that
@@ -2371,17 +2496,16 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
               </button>
             </Show>
           </div>
-          {/* A pane's own studies at its own top, as TradingView lists them; the one handle above folds them with the rest.
-              Its buttons at its top right, by the price axis. */}
-          <For each={paneGroups()}>
+          {/* A pane's own studies at its own top; the one handle above folds them with the rest.
+              Its buttons at its top right, by the price axis, fold with them. */}
+          <For each={paneGroups().filter(paneShown)}>
             {(group) => (
               <>
                 <Show when={!props.panel.legendShut}>
-                  <div class="legend pane-legend" style={{ top: `${(paneTops().get(group) ?? 0) + 3}px` }}>
+                  <div class="legend pane-legend" style={{ top: `${(paneTops().get(group) ?? 0) + 3}px`, left: plotLeft() ? `${plotLeft() + 6}px` : undefined }}>
                     <For each={paneStudies(group)}>{(s) => studyRow(s)}</For>
                   </div>
-                </Show>
-                <div class="pane-tools" style={{ top: `${(paneTops().get(group) ?? 0) + 3}px`, left: `${axisX() - 4}px` }} onPointerDown={(e) => e.stopPropagation()}>
+                <div class="pane-tools" style={{ top: `${(paneTops().get(group) ?? 0) + 3}px`, left: `${plotRight() - 4}px` }} onPointerDown={(e) => e.stopPropagation()}>
                   <Show when={paneMove(group)}>
                     {(m) => (
                       <button data-tip={m().tip} aria-label={m().tip} onClick={() => m().move()}>
@@ -2389,10 +2513,27 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
                       </button>
                     )}
                   </Show>
+                  <Show when={paneStack().indexOf(group) > 0}>
+                    <button data-tip="Move pane up" aria-label={tl('Move pane up')} onClick={() => movePane(group, -1)}>
+                      <Icon name="up" size={15} />
+                    </button>
+                  </Show>
+                  <Show when={paneStack().indexOf(group) < paneStack().length - 1}>
+                    <button data-tip="Move pane down" aria-label={tl('Move pane down')} onClick={() => movePane(group, 1)}>
+                      <Icon name="down" size={15} />
+                    </button>
+                  </Show>
                   <button data-tip="Remove this pane's indicators" aria-label={tl('Remove this pane\'s indicators')} onClick={() => removePane(group)}>
                     <Icon name="trash" size={15} />
                   </button>
+                  <button classList={{ on: shut().includes(group) }} data-tip={shut().includes(group) ? 'Open pane' : 'Collapse pane'} aria-label={tl(shut().includes(group) ? 'Open pane' : 'Collapse pane')} onClick={() => toggleShut(group)}>
+                    <Icon name="minimize" size={15} />
+                  </button>
+                  <button classList={{ on: props.panel.paneMax === group }} data-tip={props.panel.paneMax === group ? 'Restore panes' : 'Maximize pane'} aria-label={tl(props.panel.paneMax === group ? 'Restore panes' : 'Maximize pane')} onClick={() => toggleMax(group)}>
+                    <Icon name="maximize" size={15} />
+                  </button>
                 </div>
+                </Show>
               </>
             )}
           </For>
@@ -2423,6 +2564,16 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
           <Show when={menu()}>
             {(m) => (
               <div class="menu" style={{ left: `${m().x}px`, top: `${m().y}px` }} onPointerDown={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()}>
+                <Show when={m().axis}>
+                  <ScaleMenu
+                    panel={props.panel}
+                    auto={autoScale()}
+                    autoScale={() => send({ t: 'autoScale', id: sid })}
+                    pick={(patch) => patchPanel(id, patch)}
+                    close={() => setMenu(null)}
+                  />
+                </Show>
+                <Show when={!m().axis}>
                 <Show when={m().tpo}>
                   {(h) => (
                     <>
@@ -2491,7 +2642,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
                     setMenu(null);
                   }}
                 >
-                  {tl('Reset chart view')}<span class="dim">{tl('auto-scale')}</span>
+                  {tl('Reset chart view')}<span class="dim">Alt+R</span>
                 </button>
                 <Show when={!autoScale()}>
                   <button
@@ -2529,6 +2680,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
                 >
                   {tl('Draw a level')}<span class="dim">{tl('tool')}</span>
                 </button>
+                </Show>
               </div>
             )}
           </Show>
@@ -2643,7 +2795,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
         </Show>
         <span class="spacer" />
         <Show when={status().error}>{(err) => <span class="warn" data-tip={err()}>▲ {err()} · </span>}</Show>
-        <span class="dim num bars-info" data-tip={status().source === 'archive' ? 'Stored history, with the exchange filling the newest bars' : status().source === 'ratio' ? 'One market priced in the other: each bar of the first divided by the same bar of the second' : 'Candles from the exchange; this market is not archived here'}>
+        <span class="dim num bars-info" data-tip={status().source === 'archive' ? 'Stored history, with the exchange filling the newest bars' : status().source === 'ratio' ? 'One market priced in the other: each bar of the first divided by the same bar of the second' : status().source === 'trades' ? 'Seconds: a month kept by the server for BTC and ETH, elsewhere built from live trades' : 'Candles from the exchange; this market is not archived here'}>
           {status().loading ? 'loading… · ' : ''}
           {status().bars.toLocaleString('en-US')} {tl('bars')}{status().source ? ` · ${status().source}` : ''} · {zoneLabel()}
         </span>

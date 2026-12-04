@@ -194,3 +194,12 @@ Deno.test('blofin: OKX-shaped trades and a book of changes, each naming the one 
   assertEquals(subscribeFrames('blofin-perp', 'book', 'BTC-USDT').frames, [{ op: 'subscribe', args: [{ channel: 'books', instId: 'BTC-USDT' }] }]);
   assertEquals(wholeBook('blofin-perp'), false);
 });
+
+// Frames as Bitunix sent them on 2026-12-02.
+Deno.test('bitunix: trades at the frame time, the best fifteen whole', () => {
+  assertEquals(readFrame('bitunix-perp', { ch: 'trade', symbol: 'BTCUSDT', ts: 1796219858159, data: [{ t: '2026-12-02T13:57:37Z', p: '59855', v: '0.0073', s: 'sell' }] }), [['trade|BTCUSDT', { kind: 'print', time: 1796219858159, price: 59855, qty: 0.0073, buy: false }]]);
+  assertEquals(readFrame('bitunix-perp', { ch: 'depth_book15', symbol: 'BTCUSDT', ts: 1796219889790, data: { b: [['59851.7', '3.6475']], a: [['59851.8', '1.2']] } }), [['depth_book15|BTCUSDT', { kind: 'book', reset: true, bids: [[59851.7, 3.6475]], asks: [[59851.8, 1.2]] }]]);
+  assertEquals(readFrame('bitunix-perp', { op: 'ping', ts: 1796220063015, pong: 1796220063, ping: 1 }), []);
+  assertEquals(subscribeFrames('bitunix-perp', 'book', 'BTCUSDT').frames, [{ op: 'subscribe', args: [{ symbol: 'BTCUSDT', ch: 'depth_book15' }] }]);
+  assertEquals(wholeBook('bitunix-perp'), true);
+});

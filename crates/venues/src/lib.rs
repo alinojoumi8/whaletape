@@ -12,6 +12,7 @@ pub mod blofin;
 pub mod bitfinex;
 pub mod bitget;
 pub mod bitstamp;
+pub mod bitunix;
 pub mod bybit;
 pub mod catalog;
 pub mod coinbase;

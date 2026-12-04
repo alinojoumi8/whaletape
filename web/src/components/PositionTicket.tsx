@@ -16,7 +16,7 @@ import { cents, coinsFor, figures, figuresOf, fits, fullEntry, lossPerCoin, marg
 import { book, FILL_LABEL, journalApi, localInput, money, pnl, rMultiple, rText, stamp, STATUS_LABEL, type LegKind, type Trade, type TradePatch } from '../journal/model';
 import { Readout } from '../journal/Readout';
 import { StrategyPicker } from '../journal/strategies';
-import { NumField } from './NumField';
+import { NumField } from './controls';
 import { tl, tlf } from '../lib/i18n';
 
 const LEG_GROUPS: { kind: LegKind; title: string; tip: string }[] = [

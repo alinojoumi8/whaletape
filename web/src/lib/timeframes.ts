@@ -11,13 +11,13 @@ export interface TimeframeDef {
   live: boolean;
 }
 
-const UNIT_NAME: Record<string, string> = { m: 'minute', h: 'hour', d: 'day', w: 'week', M: 'month' };
+const UNIT_NAME: Record<string, string> = { s: 'second', m: 'minute', h: 'hour', d: 'day', w: 'week', M: 'month' };
 const ONE: Record<string, string[]> = { '1d': ['D', 'Daily'], '1w': ['W', 'Weekly'], '1M': ['M', 'Monthly'] };
 
-/** A count up to 999,999 and a unit; whole hours are spelt in hours and days in days (`ChartTimeframe::parse`). */
+/** A count up to 999,999 and a unit; whole minutes are spelt in minutes, hours in hours and days in days (`ChartTimeframe::parse`). */
 export const isTimeframe = (v: unknown): v is string => {
-  const m = typeof v === 'string' && /^([1-9]\d{0,5})([mhdwM])$/.exec(v);
-  return !!m && +m[1]! % ({ m: 60, h: 24 }[m[2]!] ?? Infinity) > 0;
+  const m = typeof v === 'string' && /^([1-9]\d{0,5})([smhdwM])$/.exec(v);
+  return !!m && +m[1]! % ({ s: 60, m: 60, h: 24 }[m[2]!] ?? Infinity) > 0;
 };
 
 /** `7m` `3h` stay as they are; days and weeks take capitals: 2D, 3W. */
@@ -28,17 +28,17 @@ export function tfName(tf: string): string {
   return ONE[tf]?.[1] ?? `${n} ${UNIT_NAME[tf.slice(-1)]}${n > 1 ? 's' : ''}`;
 }
 
-export const TIMEFRAMES: readonly TimeframeDef[] = '1m 5m 15m 30m 1h 2h 4h 6h 12h 1d 2d 3d 1w 2w 1M 3M 6M 12M'
+export const TIMEFRAMES: readonly TimeframeDef[] = '1s 5s 15s 30s 1m 5m 15m 30m 1h 2h 4h 6h 12h 1d 2d 3d 1w 2w 1M 3M 6M 12M'
   .split(' ')
   .map((value) => ({ value, label: tfLabel(value), name: tfName(value), live: !/^([2-9]|1\d)[dwM]$/.test(value) }));
 
 /** The chart bar's buttons until the reader stars their own (`WorkspaceDoc.timeframes`). */
 export const FAVORITE_TIMEFRAMES = ['1m', '5m', '15m', '1h', '4h', '1d', '1w'];
 
-/** Minutes, hours, days, weeks, months: the menu's column. */
-export const tfGroup = (tf: string): number => 'mhdwM'.indexOf(tf.slice(-1));
+/** Seconds, minutes, hours, days, weeks, months: the menu's column. */
+export const tfGroup = (tf: string): number => 'smhdwM'.indexOf(tf.slice(-1));
 
-const APPROX_MS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000, M: 2_592_000_000 };
+const APPROX_MS: Record<string, number> = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000, M: 2_592_000_000 };
 
 /** Roughly how long one bar is; a month counts as thirty days. */
 export const tfMs = (tf: string): number => (Number.parseInt(tf, 10) || 1) * (APPROX_MS[tf.slice(-1)] ?? 60_000);

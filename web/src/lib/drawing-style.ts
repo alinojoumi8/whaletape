@@ -56,9 +56,11 @@ export function factoryStyle(kind: string): Style {
     case 'barspattern':
       return { color: '#2962ff', width: 1 };
     case 'avwap':
-      return { color: '#ff9800', width: 1.5 };
+      return { color: '#ff9800', width: 1.5, fillOn: true, fill: '#4caf500f' };
     case 'vprofile':
-      return { color: '#2962ff', width: 1, fillOn: true, fill: '#2962ff55' };
+      return { color: '#2962ff' };
+    case 'avprofile':
+      return { color: '#2962ff', placement: 'right' };
     case 'gannbox':
       return { color: '#2962ff', width: 1, fillOn: true, fill: '#2962ff14' };
     case 'signpost':
@@ -109,7 +111,12 @@ export function templates(): Record<string, Style> {
 /** What a drawing looks like, as against what it does: these carry from one
  *  drawing to the next of its kind, and make a saved style. Extending a line,
  *  its arrows, a position's size and the like stay with the drawing. */
-export const LOOK_KEYS = ['color', 'width', 'dash', 'fill', 'fillOn', 'textColor', 'textSize', 'textBg', 'levels', 'levelLabels', 'profitFill', 'stopFill', 'profitLine', 'stopLine'];
+export const LOOK_KEYS = [
+  'color', 'width', 'dash', 'fill', 'fillOn', 'textColor', 'textSize', 'textBg', 'levels', 'levelLabels', 'profitFill', 'stopFill', 'profitLine', 'stopLine',
+  // An anchored VWAP's and a volume profile's settings: the next one is drawn as the last was set.
+  'source', 'bandMode', 'bands', 'rowsBy', 'rows', 'volume', 'valueArea', 'profileOn', 'values', 'valuesColor', 'profileWidth', 'placement',
+  'upColor', 'downColor', 'vaUpColor', 'vaDownColor', 'poc', 'vah', 'val', 'devPoc', 'devVa', 'boxColor', 'scaleLabels',
+];
 
 export const lookOf = (style: Style): Style => Object.fromEntries(LOOK_KEYS.filter((k) => style[k] !== undefined).map((k) => [k, style[k]!]));
 

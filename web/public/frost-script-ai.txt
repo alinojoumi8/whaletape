@@ -159,7 +159,15 @@ highestbars(x, n) lowestbars(x, n) (0 or less, as Pine)
 highest(n) lowest(n) highestbars(n) lowestbars(n)  read high and low, as Pine's
 pivothigh(left, right) pivotlow(left, right)  or with a value first
 crossover(a, b) crossunder(a, b) cross(a, b)  barssince(c)  valuewhen(c, x)
-changed(x)  cum(x)
+changed(x)  cum(x)  cum(x, c) (since the bar c was last true)
+delta() (the bar's market buys less market sells, in coins; delta() * close is
+its net taker flow in dollars)  cvd() cvd(c) (their sum, from 0 again where c)
+
+OTHER MARKETS (a text names one; na where it has no bar; 32 at most)
+
+open high low close volume delta cvd ("bybit-perp"): the chart's coin there;
+("okx-spot:ETH") that coin; ("coinbase-spot:BTCUSD") that market. Pine's
+request.security of another symbol on the chart's timeframe becomes this.
 
 MATHS (anywhere)
 

@@ -22,6 +22,9 @@ Deno.test('greater and less fire on any price past the level', () => {
 Deno.test('named as TradingView names it', () => {
   assertEquals(alertTitle({ market: 'bybit-perp:ETHFIUSDT', condition: 'crossing', price: 0.6223 }, 4), 'ETHFIUSDT.P Crossing 0.6223');
   assertEquals(alertTitle({ market: 'binance-spot:BTCUSDT', condition: 'greater', price: 75547.8 }, 1), 'BTCUSDT Greater Than 75,547.8');
+  const rule = { condition: 'rule' as const, price: 0, timeframe: '4h', title: 'RSI 14 Crossing Down 30' };
+  assertEquals(alertTitle({ ...rule, market: 'binance-perp:BTCUSDT' }), 'BTCUSDT.P 4h · RSI 14 Crossing Down 30');
+  assertEquals(alertTitle({ ...rule, market: 'binance-perp:BTCUSDT', markets: ['binance-perp:BTCUSDT', 'bybit-perp:SOLUSDT'] }), '2 markets 4h · RSI 14 Crossing Down 30', 'a watchlist alert');
 });
 
 Deno.test('a level set above the price rises to it, one below falls to it', () => {

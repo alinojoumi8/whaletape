@@ -1,24 +1,24 @@
 /**
  * The order book heatmap's recording, kept in this browser's own database
- * (IndexedDB) so a reload or a chart opened again picks up where it left off:
- * a minute of columns a record, keyed by market and its first column, and
- * nothing older than the heatmap shows. Where the browser keeps no database —
- * a private window may not — nothing is kept and nothing breaks.
+ * (IndexedDB) for as many days as Settings, General says footprints are kept,
+ * so a reload or a chart opened again picks up where it left off — for any
+ * coin, the server's recorded ones or not. An hour of 3 s columns a record,
+ * keyed by market and hour, packed as the server packs its own (crates/codec
+ * heat) and deflated: a megabyte or two a coin a day. Where the browser keeps
+ * no database — a private window may not — nothing is kept and nothing breaks.
  */
 
-/** Columns a record: a minute of them. */
-export const CHUNK = 20;
+/** 3 s columns an hour: a record's. */
+export const HOUR_COLUMNS = 1_200;
 
-export interface Chunk {
+export interface HourRecord {
   market: string;
-  /** Its first column, of all time: `floor(time / SAMPLE_MS)`, a multiple of CHUNK. */
-  k: number;
+  /** Its hour, of all time: `floor(column / HOUR_COLUMNS)`. */
+  h: number;
   /** The rows' height in price the columns were sampled at. */
   step: number;
-  base: Int32Array;
-  mid: Float64Array;
-  has: Uint8Array;
-  data: Float32Array;
+  /** The columns, packed and deflated. */
+  data: Uint8Array;
 }
 
 let opened: Promise<IDBDatabase | null> | null = null;
@@ -26,8 +26,13 @@ let opened: Promise<IDBDatabase | null> | null = null;
 function open(): Promise<IDBDatabase | null> {
   opened ??= new Promise((resolve) => {
     if (typeof indexedDB === 'undefined') return resolve(null);
-    const req = indexedDB.open('tradoor-heatmap', 1);
-    req.onupgradeneeded = () => req.result.createObjectStore('chunks', { keyPath: ['market', 'k'] }).createIndex('k', 'k');
+    // Version 2: hours packed. The minutes of version 1, raw and three hours at most, are let go.
+    const req = indexedDB.open('tradoor-heatmap', 2);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (db.objectStoreNames.contains('chunks')) db.deleteObjectStore('chunks');
+      db.createObjectStore('hours', { keyPath: ['market', 'h'] }).createIndex('h', 'h');
+    };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => resolve(null);
     req.onblocked = () => resolve(null);
@@ -37,32 +42,31 @@ function open(): Promise<IDBDatabase | null> {
 
 const done = <T>(req: IDBRequest<T>): Promise<T> => new Promise((resolve, reject) => ((req.onsuccess = () => resolve(req.result)), (req.onerror = () => reject(req.error))));
 
-/** A market's records from column `from` on, oldest first. */
-export async function loadChunks(market: string, from: number): Promise<Chunk[]> {
+/** A market's hours from hour `from` on, oldest first. */
+export async function loadHours(market: string, from: number): Promise<HourRecord[]> {
   const db = await open();
   if (!db) return [];
   try {
-    return (await done(db.transaction('chunks').objectStore('chunks').getAll(IDBKeyRange.bound([market, from - CHUNK], [market, Number.MAX_SAFE_INTEGER])))) as Chunk[];
+    return (await done(db.transaction('hours').objectStore('hours').getAll(IDBKeyRange.bound([market, from], [market, Number.MAX_SAFE_INTEGER])))) as HourRecord[];
   } catch {
     return [];
   }
 }
 
-export async function saveChunk(chunk: Chunk): Promise<void> {
+export async function saveHour(record: HourRecord): Promise<void> {
   const db = await open();
   try {
-    await done(db!.transaction('chunks', 'readwrite').objectStore('chunks').put(chunk));
+    await done(db!.transaction('hours', 'readwrite').objectStore('hours').put(record));
   } catch {
     // Full, or no database: the heatmap still shows what this page recorded.
   }
 }
 
-/** Every market's records before column `before`, gone. */
+/** Every market's hours before hour `before`, gone. */
 export async function prune(before: number): Promise<void> {
   const db = await open();
   try {
-    const store = db!.transaction('chunks', 'readwrite').objectStore('chunks');
-    const req = store.index('k').openCursor(IDBKeyRange.upperBound(before - CHUNK));
+    const req = db!.transaction('hours', 'readwrite').objectStore('hours').index('h').openCursor(IDBKeyRange.upperBound(before, true));
     await new Promise<void>((resolve, reject) => {
       req.onsuccess = () => {
         const cursor = req.result;
@@ -74,5 +78,19 @@ export async function prune(before: number): Promise<void> {
     });
   } catch {
     // Nothing kept, nothing to prune.
+  }
+}
+
+/** Bytes deflated or inflated, as the browser does it. */
+export const deflate = async (bytes: Uint8Array): Promise<Uint8Array> => new Uint8Array(await new Response(new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new CompressionStream('deflate-raw'))).arrayBuffer());
+export const inflate = async (bytes: Uint8Array): Promise<Uint8Array> => new Uint8Array(await new Response(new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+
+/** Every hour kept, gone: Settings' Delete all. */
+export async function forgetHeat(): Promise<void> {
+  const db = await open();
+  try {
+    await done(db!.transaction('hours', 'readwrite').objectStore('hours').clear());
+  } catch {
+    // Nothing kept.
   }
 }

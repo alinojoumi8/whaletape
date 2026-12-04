@@ -40,15 +40,7 @@ export interface Settings {
   unit: 'coins' | 'usd';
 }
 
-/** The markets this server records, asked for once. */
-let recorded: Promise<Map<string, number>> | null = null;
-export function recordedMarkets(): Promise<Map<string, number>> {
-  recorded ??= api
-    .footprintMarkets()
-    .then((r) => new Map(r.markets.map((m) => [m.market, m.tick])))
-    .catch(() => new Map<string, number>());
-  return recorded;
-}
+export { recordedMarkets } from './fp-settings';
 
 /** Bars of an hour or more that divide a day are added up by the server from
  *  the hours it keeps for good — months of them, where minutes go after one. */

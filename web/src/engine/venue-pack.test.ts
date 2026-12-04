@@ -5,7 +5,7 @@
  * parser should not wait on a busy market to be checked.
  */
 import { assert, assertEquals } from 'jsr:@std/assert@1';
-import { PROTOCOLS, rows } from './venue-pack.ts';
+import { bitunixOpen, PROTOCOLS, rows } from './venue-pack.ts';
 import { restInterval } from './intervals.ts';
 import type { StreamMsg } from './streams.ts';
 import { parseMarket, type MarketRef } from '../lib/markets.ts';
@@ -373,4 +373,24 @@ Deno.test('BloFin: OKX-shaped candles in coins, asked by its own names, paged as
   const answer = answering({ code: '0', msg: 'success', data: [['1795712400000', '60499.9', '60626.7', '60413.4', '60447.7', '36649', '36.6495', '2218516.73539', '0'], ['1795708800000', '60622.8', '60850.9', '60323.5', '60508.2', '140528', '140.5282', '8511516.77208', '1']] });
   assertEquals(await rows(ref('blofin-perp:BTCUSDT'), 'BTC-USDT', '1h', { end: 1795712400000 }, 1440, answer.getJson, 3_600_000), [[1795708800000, 60622.8, 60850.9, 60323.5, 60508.2, 140.5282], [1795712400000, 60499.9, 60626.7, 60413.4, 60447.7, 36.6495]]);
   assertEquals(answer.asked[0], 'https://openapi.blofin.com/api/v1/market/candles?instId=BTC-USDT&bar=1H&limit=1440&after=1795712400001');
+});
+
+// Frames and answers as Bitunix sent them on 2026-12-02.
+Deno.test('Bitunix: a forming bar placed by the frame time, candles newest first through the relay', async () => {
+  const bars = read('bitunix-perp', [
+    { op: 'connect', ts: 1796219857979, data: { result: true } },
+    { ch: 'market_kline_1min', symbol: 'BTCUSDT', ts: 1796220154795, data: { o: '59820.8', c: '59798.1', h: '59836.9', l: '59798', b: '2.277', q: '136219.57718' } },
+    { ch: 'market_kline_60min', symbol: 'BTCUSDT', ts: 1796220154795, data: {} },
+  ]);
+  assertEquals(bars, [['market_kline_1min|BTCUSDT', { kind: 'kline', openTime: 1796220120000, open: 59820.8, high: 59836.9, low: 59798, close: 59798.1, volume: 2.277, lastTradeId: 0, closed: false }]]);
+  const p = PROTOCOLS['bitunix-perp']!();
+  assertEquals(p.topic({ kind: 'kline', symbol: 'BTCUSDT', interval: '1d' } as never, 'bitunix-perp'), 'market_kline_1day|BTCUSDT');
+  assertEquals(p.frames('subscribe', ['market_kline_1week|BTCUSDT']), [{ op: 'subscribe', args: [{ symbol: 'BTCUSDT', ch: 'market_kline_1week' }] }]);
+  assertEquals(bitunixOpen('1w', Date.UTC(2026, 11, 2, 14)), Date.UTC(2026, 10, 30), 'a week starts on Monday');
+  assertEquals(bitunixOpen('1M', Date.UTC(2026, 11, 2, 14)), Date.UTC(2026, 11, 1));
+  assertEquals(bitunixOpen('4h', Date.UTC(2026, 11, 2, 14, 3)), Date.UTC(2026, 11, 2, 12));
+  assertEquals(restInterval('bitunix-perp', '2h'), '1h', 'its 2h stream sends hourly bars, so 2h is folded');
+  const answer = answering({ code: 0, data: [{ open: '59823.2', high: '59825.6', low: '59789.3', close: '59822.3', quoteVol: '357965.23587', baseVol: '5.9859', time: '1796219700000' }, { open: '59846.1', high: '59846.1', low: '59812', close: '59823.2', quoteVol: '417706.5117', baseVol: '6.9822', time: '1796219640000' }], msg: 'Success' });
+  assertEquals(await rows(ref('bitunix-perp:BTCUSDT'), 'BTCUSDT', '1m', { end: 1796219700000 }, 200, answer.getJson, 60_000), [[1796219640000, 59846.1, 59846.1, 59812, 59823.2, 6.9822], [1796219700000, 59823.2, 59825.6, 59789.3, 59822.3, 5.9859]]);
+  assertEquals(answer.asked[0], 'https://fapi.bitunix.com/api/v1/futures/market/kline?symbol=BTCUSDT&interval=1m&limit=200&endTime=1796219700000');
 });

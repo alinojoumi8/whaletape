@@ -1,6 +1,6 @@
 /// <reference lib="deno.ns" />
 import { assertEquals } from 'jsr:@std/assert@1';
-import { colormap, HEAT_DEFAULTS, heatStep, lutWords, readHeat, ROWS, sample, short, writeHeat } from './heatmap.ts';
+import { colormap, HEAT_DEFAULTS, heatStep, isLight, lutWords, MID, ramp, readHeat, ROWS, sample, short, sideStops, writeHeat } from './heatmap.ts';
 
 Deno.test('rows are a round step near 0.04% of the price, never finer than a tick', () => {
   assertEquals(heatStep(60_000), 25);
@@ -16,6 +16,20 @@ Deno.test('a sample sums both sides into rows around the price', () => {
   assertEquals(c.sizes[2_399 - c.base], 3);
   assertEquals(c.sizes[2_400 - c.base], 4);
   assertEquals([...c.sizes].reduce((a, b) => a + b, 0), 7);
+  // The price's row, 60,000 to 60,025, holds asks alone here; 59,990 is the row under it.
+  assertEquals([MID, c.bid], [2_400 - c.base, 0]);
+  // Bid and ask both in the price's row: how much of it is bids.
+  const both = sample([{ bids: [[60_000, 2], [59_990, 1]], asks: [[60_010, 3]] }], 25, 60_005);
+  assertEquals([both.sizes[MID], both.bid], [5, 2]);
+});
+
+Deno.test("a side's ramp runs dark to its colour to near white", () => {
+  const stops = sideStops('#20c060');
+  assertEquals(stops[3], 0x20c060);
+  assertEquals(stops[0]! < 0x101010 * 4, true);
+  const r = ramp(stops);
+  assertEquals(r.length, 256);
+  assertEquals(r[255]!.slice(0, 3).every((c) => c > 190), true);
 });
 
 Deno.test('aggregated books sum into the same rows, only where every book reaches', () => {
@@ -32,15 +46,23 @@ Deno.test('aggregated books sum into the same rows, only where every book reache
 });
 
 Deno.test('settings read back what was written, and ignore what they do not know', () => {
-  const s = { ...HEAT_DEFAULTS, colormap: 'ice', min: 120_000, max: 4e6, gamma: 0.6, resolution: 'sd' as const, lensGrid: 5 as const, quote: false, extend: 'bars' as const, extendBars: 25, askColor: '#00ff88', bidColor: 'rgba(255,0,0,0.8)', exchanges: 'bybit-perp,okx-spot' };
+  const s = { ...HEAT_DEFAULTS, sides: 'apart' as const, colormap: 'ice', min: 120_000, max: 4e6, gamma: 0.6, resolution: 'sd' as const, lensGrid: 5 as const, quote: false, extend: 'bars' as const, extendBars: 25, askColor: '#00ff88', bidColor: 'rgba(255,0,0,0.8)', exchanges: 'bybit-perp,okx-spot' };
   assertEquals(readHeat(writeHeat(s)), s);
-  const odd = readHeat('colormap=nope;show=x;bogus=1;gamma=99;min=-5;lensGrid=4;usd=0;askColor=url(x);exchanges=bybit-perp,../x,okx-spot');
+  const odd = readHeat('colormap=nope;sides=both;show=x;bogus=1;gamma=99;min=-5;lensGrid=4;usd=0;askColor=url(x);exchanges=bybit-perp,../x,okx-spot');
+  assertEquals(odd.sides, 'together');
   assertEquals([odd.colormap, odd.show, odd.gamma, odd.min, odd.lensGrid, odd.quote, odd.askColor, odd.exchanges], ['ember', 'both', 1, 0, 3, false, '', 'bybit-perp,okx-spot']);
 });
 
 Deno.test('every exchange can be chosen at once', () => {
   const all = Array.from({ length: 30 }, (_, i) => `x${String.fromCharCode(97 + (i % 26))}${i >= 26 ? 'z' : ''}-${i % 2 ? 'spot' : 'perp'}`);
   assertEquals(readHeat(writeHeat({ ...HEAT_DEFAULTS, exchanges: [...all, all[0]].join(',') })).exchanges.split(',').length, 30);
+});
+
+Deno.test('a light chart takes colours whose faint end all but vanishes', () => {
+  const [dark, light] = [colormap('ember'), colormap('ember', true)];
+  assertEquals(light[0]![3]! < dark[0]![3]!, true);
+  assertEquals(light[255]![3], 255);
+  assertEquals([isLight('#ffffff'), isLight('#f0f3fa'), isLight('#0f0f0f'), isLight('#131722'), isLight('nope')], [true, true, false, false, false]);
 });
 
 Deno.test('a colormap runs dark and faint to bright and solid', () => {

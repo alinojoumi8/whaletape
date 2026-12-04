@@ -12,9 +12,17 @@ x-app: &app
       condition: service_healthy
   environment:
     DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    # glibc keeps a malloc pool per busy thread, up to 16 on two cores; two is plenty.
+    MALLOC_ARENA_MAX: "2"
     # Settings named here reach the program; the rest of .env only fills in this
     # file. Empty is the same as unset: no bot, and Settings says so.
     TRADOOR_TELEGRAM_TOKEN: ${TRADOOR_TELEGRAM_TOKEN:-}
+    # A Discord bot for alerts in direct messages: all four, or Settings says it
+    # is not set up (see env.example).
+    TRADOOR_DISCORD_TOKEN: ${TRADOOR_DISCORD_TOKEN:-}
+    TRADOOR_DISCORD_CLIENT_ID: ${TRADOOR_DISCORD_CLIENT_ID:-}
+    TRADOOR_DISCORD_CLIENT_SECRET: ${TRADOOR_DISCORD_CLIENT_SECRET:-}
+    TRADOOR_DISCORD_GUILD_ID: ${TRADOOR_DISCORD_GUILD_ID:-}
     TRADOOR_SITE_URL: ${TRADOOR_SITE_URL:-}
     # The key to the owner's status page, /online.html: 32 characters or more.
     TRADOOR_ADMIN_KEY: ${TRADOOR_ADMIN_KEY:-}

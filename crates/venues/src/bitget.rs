@@ -5,7 +5,10 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use tradoor_core::Interval;
+
 use crate::catalog::{num, product, tradfi_class, unique, Product};
+use crate::kline::OwnedKline;
 use crate::{shape, Kind, Venue, VenueError};
 
 pub const REST: &str = "https://api.bitget.com";
@@ -63,6 +66,54 @@ pub fn parse_products(venue: Venue, instruments: &str, tickers: Option<&str>) ->
     Ok(unique(list))
 }
 
+/// Bars one candle request returns at most.
+pub const MAX_CANDLES: u32 = 200;
+
+/// Bitget's name for a bar length, which spot and futures spell apart; it has no 2h.
+pub fn granularity(venue: Venue, interval: Interval) -> Option<&'static str> {
+    let perp = venue.kind() == Kind::Perp;
+    Some(match interval {
+        Interval::M1 => if perp { "1m" } else { "1min" },
+        Interval::M5 => if perp { "5m" } else { "5min" },
+        Interval::M15 => if perp { "15m" } else { "15min" },
+        Interval::M30 => if perp { "30m" } else { "30min" },
+        Interval::H1 => if perp { "1H" } else { "1h" },
+        Interval::H4 => if perp { "4H" } else { "4h" },
+        Interval::H6 => "6Hutc",
+        Interval::H12 => "12Hutc",
+        Interval::D1 => "1Dutc",
+        Interval::W1 => "1Wutc",
+        Interval::Mo1 => "1Mutc",
+        Interval::H2 | Interval::S1 => return None,
+    })
+}
+
+/// `limit` bars of `symbol` before `end`, or the latest. The latest come from
+/// the live table: the history one has a bar a few seconds after it closes.
+pub fn klines_url(venue: Venue, symbol: &str, interval: Interval, end: Option<i64>, limit: u32) -> Option<String> {
+    let table = if end.is_some() { "history-candles" } else { "candles" };
+    let path = if venue.kind() == Kind::Perp { format!("mix/market/{table}?productType=usdt-futures&") } else { format!("spot/market/{table}?") };
+    let mut url = format!("{REST}/api/v2/{path}symbol={symbol}&granularity={}&limit={}", granularity(venue, interval)?, limit.min(MAX_CANDLES));
+    if let Some(end) = end {
+        url += &format!("&endTime={end}");
+    }
+    Some(url)
+}
+
+/// Rows `[ts, o, h, l, c, baseVolume, quoteVolume, …]`, returned oldest first.
+pub fn parse_klines(body: &str) -> Result<Vec<OwnedKline>, VenueError> {
+    let mut out = data(body)?
+        .iter()
+        .map(|row| {
+            let a = row.as_array().filter(|a| a.len() >= 7).ok_or_else(|| shape("bitget candle row"))?;
+            let s = |i: usize| a[i].as_str().map(str::to_string).ok_or_else(|| shape(format!("bitget candle field {i}")));
+            Ok(OwnedKline { open_time: s(0)?.parse().map_err(|_| shape("bitget candle time"))?, open: s(1)?, high: s(2)?, low: s(3)?, close: s(4)?, volume: s(5)?, quote_volume: s(6).ok(), taker_buy_volume: None, trades: None })
+        })
+        .collect::<Result<Vec<_>, VenueError>>()?;
+    out.sort_by_key(|k| k.open_time);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,4 +147,16 @@ mod tests {
         assert_eq!(of("RSPYUSDT").last_price, Some(773.17));
         assert!(of("BTCUSDT").quote_volume_24h.is_some());
     }
+    #[test]
+    fn candles_read_with_spot_and_futures_names_apart() {
+        let body = r#"{"code":"00000","msg":"success","requestTime":1796369773372,"data":[["1796368500000","51041.7","51468.3","51041.7","51374.2","815.1631","41772376.21725"],["1796367600000","51460.3","51460.3","50975.1","51041.7","2397.3053","122684795.64011"]]}"#;
+        let k = parse_klines(body).unwrap();
+        assert_eq!(k.iter().map(|k| k.open_time).collect::<Vec<_>>(), [1796367600000, 1796368500000]);
+        assert_eq!((k[0].volume.as_str(), k[0].quote_volume.as_deref()), ("2397.3053", Some("122684795.64011")));
+        assert!(matches!(parse_klines(r#"{"code":"40034","msg":"Parameter does not exist","data":null}"#), Err(VenueError::Api { code: 40034, .. })));
+        assert_eq!([granularity(Venue::BitgetSpot, Interval::M15), granularity(Venue::BitgetPerp, Interval::H1), granularity(Venue::BitgetPerp, Interval::H2)], [Some("15min"), Some("1H"), None]);
+        assert_eq!(klines_url(Venue::BitgetPerp, "BTCUSDT", Interval::H4, Some(5), 900).unwrap(), "https://api.bitget.com/api/v2/mix/market/history-candles?productType=usdt-futures&symbol=BTCUSDT&granularity=4H&limit=200&endTime=5");
+        assert_eq!(klines_url(Venue::BitgetSpot, "BTCUSDT", Interval::H1, None, 3).unwrap(), "https://api.bitget.com/api/v2/spot/market/candles?symbol=BTCUSDT&granularity=1h&limit=3");
+    }
+
 }

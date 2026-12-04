@@ -9,11 +9,14 @@
 //! only way they agree with each other.
 
 use crate::candle::Candle;
-use crate::time::{civil, utc, DAY, FIRST_MONDAY_OFFSET, HOUR, MINUTE, WEEK};
+use crate::time::{civil, utc, DAY, FIRST_MONDAY_OFFSET, HOUR, MINUTE, SECOND, WEEK};
 
 /// An interval an exchange publishes klines at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Interval {
+    /// No exchange keeps these for long: a chart's seconds are built from its
+    /// trades as they stream (Binance spot alone serves them back).
+    S1,
     M1,
     M5,
     M15,
@@ -29,14 +32,17 @@ pub enum Interval {
 }
 
 impl Interval {
-    pub const ALL: [Interval; 12] = [
+    /// A stored partition names its interval by its place here: new ones go last.
+    pub const ALL: [Interval; 13] = [
         Self::M1, Self::M5, Self::M15, Self::M30, Self::H1, Self::H2,
         Self::H4, Self::H6, Self::H12, Self::D1, Self::W1, Self::Mo1,
+        Self::S1,
     ];
 
     /// Binance's spelling, which is also ours.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::S1 => "1s",
             Self::M1 => "1m",
             Self::M5 => "5m",
             Self::M15 => "15m",
@@ -61,6 +67,7 @@ impl Interval {
     /// Bybit takes minutes as a number and the rest as a letter.
     pub fn bybit(self) -> &'static str {
         match self {
+            Self::S1 => "1s",
             Self::M1 => "1",
             Self::M5 => "5",
             Self::M15 => "15",
@@ -79,6 +86,7 @@ impl Interval {
     /// Length in milliseconds, or `None` for the month, which has no fixed one.
     pub fn ms(self) -> Option<i64> {
         Some(match self {
+            Self::S1 => SECOND,
             Self::M1 => MINUTE,
             Self::M5 => 5 * MINUTE,
             Self::M15 => 15 * MINUTE,
@@ -146,6 +154,10 @@ const fn tf(interval: Interval, group: u32) -> ChartTimeframe {
 // `Mo1`: `M1` is the minute, and the names stayed when this was an enum.
 #[allow(non_upper_case_globals)]
 impl ChartTimeframe {
+    pub const S1: Self = tf(Interval::S1, 1);
+    pub const S5: Self = tf(Interval::S1, 5);
+    pub const S15: Self = tf(Interval::S1, 15);
+    pub const S30: Self = tf(Interval::S1, 30);
     pub const M1: Self = tf(Interval::M1, 1);
     pub const M5: Self = tf(Interval::M5, 1);
     pub const M15: Self = tf(Interval::M15, 1);
@@ -166,7 +178,8 @@ impl ChartTimeframe {
     pub const Mo12: Self = tf(Interval::Mo1, 12);
 
     /// The built-in ones, shortest first.
-    pub const ALL: [ChartTimeframe; 18] = [
+    pub const ALL: [ChartTimeframe; 22] = [
+        Self::S1, Self::S5, Self::S15, Self::S30,
         Self::M1, Self::M5, Self::M15, Self::M30,
         Self::H1, Self::H2, Self::H4, Self::H6, Self::H12,
         Self::D1, Self::D2, Self::D3,
@@ -174,9 +187,9 @@ impl ChartTimeframe {
         Self::Mo1, Self::Mo3, Self::Mo6, Self::Mo12,
     ];
 
-    /// A count, 1 to 999,999, and a unit: `m`, `h`, `d`, `w` or `M`. A whole
-    /// number of hours is spelt in hours and of days in days, so each length
-    /// has one spelling. Each is folded from the longest exchange interval that
+    /// A count, 1 to 999,999, and a unit: `s`, `m`, `h`, `d`, `w` or `M`. A
+    /// whole number of minutes is spelt in minutes, of hours in hours and of
+    /// days in days, so each length has one spelling. Each is folded from the longest exchange interval that
     /// divides it, so `45m` reads 15-minute bars, `8h` 4-hour ones. A bar of a
     /// day or more counts from the epoch, weeks from a Monday, months from the
     /// year 0. `web/src/lib/timeframes.ts` checks the same rules.
@@ -188,6 +201,7 @@ impl ChartTimeframe {
         let n = digits.iter().fold(0, |n, d| n * 10 + u32::from(d - b'0'));
         use Interval::*;
         let (family, unit_ms): (&[Interval], i64) = match unit {
+            b's' if n % 60 != 0 => (&[S1], SECOND),
             b'm' if n % 60 != 0 => (&[M30, M15, M5, M1], MINUTE),
             b'h' if n % 24 != 0 => (&[H12, H6, H4, H2, H1], HOUR),
             b'd' => (&[D1], DAY),
@@ -200,7 +214,7 @@ impl ChartTimeframe {
         Some(tf(interval, interval.ms().map_or(n, |ms| (len / ms) as u32)))
     }
 
-    /// The spelling `parse` reads: `7m`, `3h`, `1d`, `2w`, `3M`.
+    /// The spelling `parse` reads: `15s`, `7m`, `3h`, `1d`, `2w`, `3M`.
     pub fn name(self) -> String {
         let (count, unit) = match self.interval {
             Interval::D1 => (self.group, 'd'),
@@ -208,7 +222,13 @@ impl ChartTimeframe {
             Interval::Mo1 => (self.group, 'M'),
             fixed => {
                 let len = fixed.ms().expect("fixed interval") * i64::from(self.group);
-                if len % HOUR == 0 { ((len / HOUR) as u32, 'h') } else { ((len / MINUTE) as u32, 'm') }
+                if len % HOUR == 0 {
+                    ((len / HOUR) as u32, 'h')
+                } else if len % MINUTE == 0 {
+                    ((len / MINUTE) as u32, 'm')
+                } else {
+                    ((len / SECOND) as u32, 's')
+                }
             }
         };
         let mut out = vec![unit];
@@ -241,6 +261,7 @@ impl ChartTimeframe {
     /// Monday boundary as the exchange's own weekly kline.
     pub fn history_base(self) -> Interval {
         match self.interval {
+            Interval::S1 => Interval::S1,
             Interval::M1 | Interval::M5 | Interval::M15 | Interval::M30 => Interval::M1,
             Interval::H1 | Interval::H2 | Interval::H4 | Interval::H6 | Interval::H12 => Interval::H1,
             _ => Interval::D1,
@@ -476,6 +497,33 @@ mod tests {
         for s in ["", "m", "M", "0m", "07m", "60m", "120m", "1440m", "24h", "48h", "1000000M", "7x", "7 m", "-7m", "1.5h", "7é"] {
             assert_eq!(ChartTimeframe::parse(s), None, "{s}");
         }
+    }
+
+    #[test]
+    fn seconds_fold_from_one_second_bars_and_a_minute_is_spelt_in_minutes() {
+        let src = |s: &str| ChartTimeframe::parse(s).map(|tf| (tf.source().interval, tf.source().group));
+        assert_eq!(src("1s"), Some((Interval::S1, 1)));
+        assert_eq!(src("2s"), Some((Interval::S1, 2)));
+        assert_eq!(src("45s"), Some((Interval::S1, 45)));
+        assert_eq!(src("90s"), Some((Interval::S1, 90)));
+        for s in ["60s", "120s", "3600s", "0s", "05s"] {
+            assert_eq!(ChartTimeframe::parse(s), None, "{s}");
+        }
+        for s in ["1s", "2s", "10s", "30s", "45s", "90s"] {
+            assert_eq!(ChartTimeframe::parse(s).map(ChartTimeframe::name).as_deref(), Some(s));
+        }
+        assert_eq!(ChartTimeframe::S30.history_base(), Interval::S1);
+        assert_eq!(ChartTimeframe::S30.live_interval(), Interval::S1);
+        assert!(ChartTimeframe::S30 < ChartTimeframe::M1);
+        assert_eq!(ChartTimeframe::S5.align(t("2026-09-12T13:59:58Z") + 500), t("2026-09-12T13:59:55Z"));
+        assert_eq!(ChartTimeframe::S5.end(t("2026-09-12T13:59:55Z")), t("2026-09-12T14:00:00Z"));
+    }
+
+    #[test]
+    fn stored_interval_codes_stay_where_they_were() {
+        assert_eq!(Interval::ALL[0], Interval::M1);
+        assert_eq!(Interval::ALL[11], Interval::Mo1);
+        assert_eq!(Interval::parse("1s"), Some(Interval::S1));
     }
 
     #[test]

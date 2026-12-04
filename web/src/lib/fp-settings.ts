@@ -4,6 +4,7 @@
  * (lib/fp-kit), kept apart from it so the main script carries no more.
  */
 import { createSignal } from 'solid-js';
+import { api } from './api';
 import { isRatio, parseMarket } from './markets';
 
 const SETTINGS_KEY = 'tradoor.footprint';
@@ -45,3 +46,13 @@ export const recordable = (market: string): boolean => {
   const venue = parseMarket(market)?.venue;
   return !!venue && venue !== 'index' && !isRatio(market);
 };
+
+/** The markets this server records, asked for once. */
+let recorded: Promise<Map<string, number>> | null = null;
+export function recordedMarkets(): Promise<Map<string, number>> {
+  recorded ??= api
+    .footprintMarkets()
+    .then((r) => new Map(r.markets.map((m) => [m.market, m.tick])))
+    .catch(() => new Map<string, number>());
+  return recorded;
+}

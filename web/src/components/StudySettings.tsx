@@ -19,7 +19,7 @@ import { doc, patchPanel, update } from '../workspace/store';
 import { formulaDefinition, formulaLabels, formulaOf, isFormulaKind, isOurs, setEditing } from '../lib/formulas';
 import { SOURCES, UNWRITTEN } from '../lib/formula-sources';
 import { ColorField } from './ColorField';
-import { NumField } from './NumField';
+import { NumField, Tabs } from './controls';
 import { tl, tlf } from '../lib/i18n';
 
 const WIDTHS = [1, 1.5, 2, 3, 4];
@@ -397,21 +397,15 @@ export function StudySettings(props: { panel: ChartPanelState; target: string; m
             ✕
           </button>
         </header>
-        <nav class="dtabs">
-          <Show when={hasInputs()}>
-            <button classList={{ on: showing() === 'inputs' }} onClick={() => setTab('inputs')}>
-              {tl('Inputs')}
-            </button>
-          </Show>
-          <button classList={{ on: showing() === 'style' }} onClick={() => setTab('style')}>
-            {tl('Style')}
-          </button>
-          <Show when={source() || unwritten()}>
-            <button classList={{ on: showing() === 'source' }} onClick={() => setTab('source')}>
-              {tl('Source')}
-            </button>
-          </Show>
-        </nav>
+        <Tabs
+          items={[
+            ...(hasInputs() ? [{ id: 'inputs' as const, label: tl('Inputs') }] : []),
+            { id: 'style' as const, label: tl('Style') },
+            ...(source() || unwritten() ? [{ id: 'source' as const, label: tl('Source') }] : []),
+          ]}
+          value={showing()}
+          onChange={setTab}
+        />
         <div class="dbody">
           <Show when={showing() === 'source' && !source()}>
             <p class="dnote">{tl('This one is not written in Frost Script.')} {unwritten()}</p>
