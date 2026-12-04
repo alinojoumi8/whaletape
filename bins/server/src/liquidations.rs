@@ -733,6 +733,10 @@ impl Answer {
         Self { at: Instant::now(), plain: plain.into(), gzip: gzip.into(), brotli: brotli.into() }
     }
 
+    pub(crate) fn plain_bytes(&self) -> &[u8] {
+        &self.plain
+    }
+
     /// The best the asker takes: brotli, gzip, or as it is.
     pub(crate) fn send(self, headers: &axum::http::HeaderMap) -> axum::response::Response {
         use axum::http::header;

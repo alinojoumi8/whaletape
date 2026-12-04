@@ -1381,10 +1381,13 @@ class Slot {
     const from = Math.round(at(i) + (l0 - i) * (at(i + 1) - at(i)));
     if (!(to > from)) return;
     const ax = axisX ?? (e.legend() as { axisX: number }).axisX;
-    const key = `${from}|${to}|${ax}`;
+    const p0 = e.price_at(0);
+    const p500 = e.price_at(500);
+    const p1000 = e.price_at(1000);
+    const key = `${from}|${to}|${ax}|${p0}|${p500}|${p1000}`;
     if (force || key !== this.viewKey) {
       this.viewKey = key;
-      this.view.postMessage({ from, to, axisX: ax });
+      this.view.postMessage({ from, to, axisX: ax, p0, p500, p1000 });
     }
   }
 

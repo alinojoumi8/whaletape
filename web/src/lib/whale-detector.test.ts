@@ -1,10 +1,27 @@
 /// <reference lib="deno.ns" />
 import { assert, assertEquals } from 'jsr:@std/assert@1';
-import { appendHlPositionLevels, BookWhaleTracker, clusterForChart, isNearDuplicate, megaRippleUsd, packWhaleFlow, SweepAggregator, type BookLike } from './whale-detector.ts';
+import {
+  appendHlPositionLevels,
+  appendWhaleVwapLevels,
+  BookWhaleTracker,
+  buildChartLevels,
+  clusterForChart,
+  hlOrderTag,
+  isHlLevelConsumed,
+  isNearDuplicate,
+  layoutChartLevels,
+  megaRippleUsd,
+  packWhaleFlow,
+  priceToY,
+  SweepAggregator,
+  type BookLike,
+} from './whale-detector.ts';
 import { clearWhales, flushWhales, persistWhales, readWhales } from './whale-store.ts';
 import {
   ALL_WHALE_KINDS,
   hasExchangeLogo,
+  KIND_CODE,
+  KIND_SHORT,
   packWhaleFlags,
   readChartWhales,
   readWhalePanel,
@@ -12,6 +29,8 @@ import {
   whaleVenueLabel,
   writeChartWhales,
   writeWhalePanel,
+  type FlowContextSnapshot,
+  type HlWhaleOrder,
   type HlWhalePosition,
   type WhaleEvent,
 } from './whale-types.ts';
@@ -490,4 +509,257 @@ Deno.test('clusterForChart preserves past-candle marks inside visibleRange even 
   assertEquals(bucketed.items.length, 1, 'balanced SQL-bucketed candle is never dropped');
   assertEquals((bucketed.flat[4]! >> 4) & 0xff, 255, 'multi-venue bucket packs no single-exchange icon');
   assertEquals((bucketed.flat[4]! >>> 28) & 1, 0, 'SQL-bucketed agg row never fires live ripple');
+});
+
+Deno.test('Step 1: slicer kind packs cleanly without double-counting Frost flow, and HL open orders + live consumption work', () => {
+  assertEquals(KIND_CODE.slicer, 3);
+  assertEquals(KIND_SHORT.slicer, 'TWAP');
+
+  const m0 = 1_700_000_040_000;
+  const slicerEv: WhaleEvent = {
+    id: 'twap:coinbase-spot:BTCUSDT:b:exact:1:2',
+    at: m0 + 5_000,
+    coin: 'BTC',
+    market: 'coinbase-spot:BTCUSDT',
+    venue: 'coinbase-spot',
+    marketKind: 'spot',
+    kind: 'slicer',
+    side: 'buy',
+    price: 95_000,
+    usd: 850_000,
+    qty: 8.95,
+    prints: 72,
+    label: 'TWAP buy (exact) · ~$11.8K every 5s · $141K/min · 94% dir (6m, $850K total)',
+  };
+  const clustered = clusterForChart([slicerEv], {
+    market: 'coinbase-spot:BTCUSDT',
+    coin: 'BTC',
+    scope: 'coin',
+    minUsd: 100_000,
+    hiddenKinds: new Set(),
+    barMs: 15 * 60_000,
+    replayAt: null,
+  });
+  assertEquals(clustered.items.length, 1);
+  assertEquals(clustered.flat[4]! & 0x7, 3);
+
+  // Slicer summary events must NOT double-count into 1m Frost whale_buy/whale_sell columns.
+  const flow = packWhaleFlow([slicerEv], {
+    market: 'coinbase-spot:BTCUSDT',
+    coin: 'BTC',
+    scope: 'coin',
+    minUsd: 100_000,
+    replayAt: null,
+  });
+  assertEquals(flow.length, 0);
+
+  // Hyperliquid open orders (TP / SL / LIMIT), single-whale concentration `◆`, and live excursion consumption.
+  assertEquals(hlOrderTag({ orderType: 'Take Profit Market', isTrigger: true, reduceOnly: true }), 'TP');
+  assertEquals(hlOrderTag({ orderType: 'Stop Market', isTrigger: true, reduceOnly: true }), 'SL');
+  assertEquals(hlOrderTag({ reduceOnly: true }), 'REDUCE');
+  assertEquals(hlOrderTag({}), 'LIMIT');
+  assert(isHlLevelConsumed(90_000, true, { lo: 90_040, hi: 95_000 }), 'within 5bp below-mark margin counts as consumed');
+  assert(!isHlLevelConsumed(90_000, true, { lo: 91_000, hi: 95_000 }));
+
+  const positions: HlWhalePosition[] = [
+    {
+      wallet: '0x1111111111111111111111111111111111111111',
+      label: 'AlphaWhale',
+      coin: 'BTC',
+      side: 'long',
+      sizeCoins: 20,
+      notionalUsd: 1_900_000,
+      entryPx: 95_000,
+      liquidationPx: 91_000,
+      leverage: 10,
+      unrealizedPnl: 120_000,
+      accountValue: 5_000_000,
+    },
+    {
+      wallet: '0x2222222222222222222222222222222222222222',
+      label: 'SmallWhale',
+      coin: 'BTC',
+      side: 'long',
+      sizeCoins: 5,
+      notionalUsd: 475_000,
+      entryPx: 94_800,
+      liquidationPx: 91_050, // within 15bp of AlphaWhale's 91_000 liq -> AlphaWhale holds 80% of cluster
+      leverage: 10,
+      unrealizedPnl: 15_000,
+      accountValue: 1_000_000,
+    },
+  ];
+  const orders: HlWhaleOrder[] = [
+    {
+      wallet: '0x1111111111111111111111111111111111111111',
+      label: 'AlphaWhale',
+      coin: 'BTC',
+      side: 'sell',
+      price: 98_500,
+      usd: 1_200_000,
+      reduceOnly: true,
+      isTrigger: true,
+      orderType: 'Take Profit Market',
+    },
+    {
+      wallet: '0x1111111111111111111111111111111111111111',
+      label: 'AlphaWhale',
+      coin: 'BTC',
+      side: 'buy',
+      price: 93_500,
+      usd: 600_000,
+    },
+  ];
+
+  // Unconsumed: both entry, liq (with ◆ 80% cluster tag), and both resting orders (TP + LIMIT) are plotted.
+  const full = appendHlPositionLevels({ items: [], flat: new Float64Array(0) }, positions, {
+    coin: 'BTC',
+    minUsd: 100_000,
+    anchorPrice: 95_500,
+    orders,
+    excursion: { lo: 94_500, hi: 96_000 },
+  });
+  const ids = full.items.map((x) => x.event.id);
+  assert(ids.some((id) => id.startsWith('hl-order:tp:')), `expected HL TP order in ${ids}`);
+  assert(ids.some((id) => id.startsWith('hl-order:limit:')), `expected HL LIMIT order in ${ids}`);
+  const alphaLiq = full.items.find((x) => x.event.id === 'hl-liq:0x1111111111111111111111111111111111111111:BTC');
+  assert(alphaLiq?.event.label?.includes('◆ 80% of cluster'), `expected concentration flag, got ${alphaLiq?.event.label}`);
+
+  // Once price drops to 90_900, both long liqs (91_000/91_050) and the 93_500 buy limit are consumed and removed!
+  const swept = appendHlPositionLevels({ items: [], flat: new Float64Array(0) }, positions, {
+    coin: 'BTC',
+    minUsd: 100_000,
+    anchorPrice: 95_500,
+    orders,
+    excursion: { lo: 90_900, hi: 96_000 },
+  });
+  const sweptIds = swept.items.map((x) => x.event.id);
+  assert(!sweptIds.some((id) => id.startsWith('hl-liq:')), 'swept long liquidations must disappear');
+  assert(!sweptIds.some((id) => id.startsWith('hl-order:limit:')), 'swept buy limit order must disappear');
+  assert(sweptIds.some((id) => id.startsWith('hl-order:tp:')), 'unreached 98,500 TP must remain');
+});
+
+Deno.test('Step 2: appendWhaleVwapLevels plots session Buy/Sell VWAP bands and vwap toggle persists cleanly', () => {
+  const emptyTier = { buyUsd: 0, sellUsd: 0, netUsd: 0, totalUsd: 0, orders: 0, baselineSamples: 0 };
+  const flow: FlowContextSnapshot = {
+    coin: 'BTC',
+    windowMin: 15,
+    whaleCutoffUsd: 100_000,
+    midCutoffUsd: 25_000,
+    price: 95_000,
+    recordedMinutes: 30,
+    totalUsd: 50_000_000,
+    whaleSharePct: 38.5,
+    dominantWhaleShare: true,
+    avgBuyUsd: 42_000,
+    avgSellUsd: 18_000,
+    sizeSkewLog2: 1.22,
+    whaleVwapWindow: { buyVwap: 94_800, sellVwap: 95_200, buyDistPct: 0.21, sellDistPct: 0.21, buyUsd: 5_000_000, sellUsd: 4_000_000, buyCoins: 52.7, sellCoins: 42.0, seededFromDb: false },
+    whaleVwapSession: { buyVwap: 94_000, sellVwap: 94_500, buyDistPct: 1.06, sellDistPct: -0.53, buyUsd: 42_000_000, sellUsd: 35_000_000, buyCoins: 446.8, sellCoins: 370.4, seededFromDb: true },
+    tiers: { retailSpot: emptyTier, retailPerp: emptyTier, midSpot: emptyTier, midPerp: emptyTier, whaleSpot: emptyTier, whalePerp: emptyTier },
+  };
+  const out = appendWhaleVwapLevels({ items: [], flat: new Float64Array(0) }, flow, { coin: 'BTC', anchorPrice: 95_000 });
+  assertEquals(out.items.length, 2);
+  assertEquals(out.items[0]!.event.id, 'wh-vwap:buy:BTC');
+  assert(out.items[0]!.event.label!.includes('+1.06% in profit'));
+  assertEquals(out.items[1]!.event.id, 'wh-vwap:sell:BTC');
+  assert(out.items[1]!.event.label!.includes('-0.53% underwater'));
+
+  const cfg = readChartWhales('min=100000;vwap=0');
+  assertEquals(cfg.vwap, false);
+  assert(writeChartWhales(cfg).includes('vwap=0'));
+  assertEquals(readChartWhales(undefined).vwap, true);
+});
+
+Deno.test('Chart level overlay: labeled VWAP/walls/HL lines, de-collision, excludeWalls, and HL opt-in default', () => {
+  // HL lines default OFF so turning Whales on starts clean, and round-trip cleanly when opted in.
+  assertEquals(readChartWhales(undefined).hlLevels, false);
+  const hlOn = readChartWhales('hl=1');
+  assertEquals(hlOn.hlLevels, true);
+  assertEquals(writeChartWhales(hlOn), 'hl=1');
+  assertEquals(readChartWhales('hl=0').hlLevels, false);
+
+  // Linear + log priceToY mapping
+  assertEquals(Math.round(priceToY(55_000, 60_000, 55_000, 50_000)!), 500);
+  const logMid = Math.sqrt(100_000 * 10_000);
+  assert(Math.abs(priceToY(logMid, 100_000, logMid, 10_000)! - 500) < 0.01);
+
+  // excludeWalls keeps WASM free of unlabeled wall lines while keeping executed prints
+  const wallEv: WhaleEvent = {
+    id: 'w1',
+    at: 1_700_000_000_000,
+    coin: 'BTC',
+    market: 'binance-perp:BTCUSDT',
+    venue: 'binance-perp',
+    marketKind: 'perp',
+    kind: 'wall',
+    side: 'buy',
+    price: 50_200,
+    usd: 4_200_000,
+    qty: 83.6,
+  };
+  const printEv: WhaleEvent = {
+    id: 'p1',
+    at: 1_700_000_001_000,
+    coin: 'BTC',
+    market: 'binance-perp:BTCUSDT',
+    venue: 'binance-perp',
+    marketKind: 'perp',
+    kind: 'print',
+    side: 'buy',
+    price: 50_500,
+    usd: 300_000,
+    qty: 5.9,
+  };
+  const wasmOnly = clusterForChart([wallEv, printEv], {
+    market: 'binance-perp:BTCUSDT',
+    coin: 'BTC',
+    scope: 'coin',
+    minUsd: 100_000,
+    hiddenKinds: new Set(),
+    barMs: 60_000,
+    replayAt: null,
+    excludeWalls: true,
+  });
+  assertEquals(wasmOnly.items.length, 1);
+  assertEquals(wasmOnly.items[0]!.event.kind, 'print');
+
+  const emptyTier = { buyUsd: 0, sellUsd: 0, netUsd: 0, totalUsd: 0, orders: 0, baselineSamples: 0 };
+  const flow: FlowContextSnapshot = {
+    coin: 'BTC',
+    windowMin: 15,
+    whaleCutoffUsd: 100_000,
+    midCutoffUsd: 25_000,
+    price: 50_500,
+    recordedMinutes: 30,
+    totalUsd: 50_000_000,
+    whaleSharePct: 38.5,
+    dominantWhaleShare: true,
+    avgBuyUsd: 42_000,
+    avgSellUsd: 18_000,
+    sizeSkewLog2: 1.22,
+    whaleVwapWindow: { buyVwap: 50_600, sellVwap: 50_620, buyDistPct: -0.2, sellDistPct: 0.24, buyUsd: 5_000_000, sellUsd: 4_000_000, buyCoins: 98, sellCoins: 79, seededFromDb: false },
+    whaleVwapSession: { buyVwap: 50_600, sellVwap: 50_610, buyDistPct: -0.2, sellDistPct: 0.22, buyUsd: 42_000_000, sellUsd: 35_000_000, buyCoins: 830, sellCoins: 691, seededFromDb: true },
+    tiers: { retailSpot: emptyTier, retailPerp: emptyTier, midSpot: emptyTier, midPerp: emptyTier, whaleSpot: emptyTier, whalePerp: emptyTier },
+  };
+  const levels = buildChartLevels({
+    coin: 'BTC',
+    market: 'binance-perp:BTCUSDT',
+    scope: 'coin',
+    minUsd: 100_000,
+    anchorPrice: 50_500,
+    priceDigits: 2,
+    replayAt: null,
+    events: [wallEv],
+    showWalls: true,
+    flow,
+    showVwap: true,
+    showHlLevels: false,
+  });
+  assertEquals(levels.map((l) => l.tag), ['W BUY VWAP', 'W SELL VWAP', 'BID WALL']);
+
+  // layoutChartLevels de-collides closely spaced Buy/Sell VWAP pills by >= 18px
+  const placed = layoutChartLevels(levels, (p) => priceToY(p, 52_000, 50_000, 48_000), 0, 500, 18);
+  assertEquals(placed.length, 3);
+  assert(placed[1]!.pillY - placed[0]!.pillY >= 18, `expected >= 18px gap, got ${placed[1]!.pillY - placed[0]!.pillY}`);
 });

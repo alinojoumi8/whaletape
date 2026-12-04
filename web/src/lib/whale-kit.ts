@@ -21,7 +21,16 @@ import { readAggTrades } from './fp-minutes';
 import { formatPrice, formatTurnover } from './format';
 import { BookWhaleTracker, CAPTURE_MIN_USD, isNearDuplicate, SweepAggregator } from './whale-detector';
 import { onRemoteWhales, persistWhales, readWhales } from './whale-store';
-import { WHALE_KINDS, whaleVenueLabel, type HlWhaleSnapshot, type WhaleEvent, type WhaleKind } from './whale-types';
+import {
+  WHALE_KINDS,
+  whaleVenueLabel,
+  type HlWhaleSnapshot,
+  type WhaleBriefSnapshot,
+  type WhaleContextSnapshot,
+  type WhaleEvent,
+  type WhaleKind,
+  type WhaleSignalsSnapshot,
+} from './whale-types';
 
 const MAX_IN_MEMORY = 6_000;
 const MAX_HISTORY_MEMORY = 8_000;
@@ -642,7 +651,7 @@ async function backfillRecentBinanceWhales(
           ? `symbol=${encodeURIComponent(symbol)}&fromId=${nextFromId}&limit=1000`
           : `symbol=${encodeURIComponent(symbol)}&endTime=${Math.floor(cursorEnd)}&limit=1000`;
       const directUrl = `${host}?${qs}`;
-      const urls = [directUrl, `/api/relay?url=${encodeURIComponent(directUrl)}`];
+      const urls = [directUrl, `/api/relay/rest?url=${encodeURIComponent(directUrl)}`];
       for (const reqUrl of urls) {
         try {
           const res = await fetch(reqUrl, { signal: AbortSignal.timeout(6_000) });
@@ -816,4 +825,26 @@ export function saveWhaleWatch(coin: string, thresholdUsd: number, notify: boole
 export function fetchWhalePositions(coin?: string): Promise<HlWhaleSnapshot> {
   const qs = coin ? `?coin=${encodeURIComponent(coin)}` : '';
   return apiJson<HlWhaleSnapshot>(`/api/whales/positions${qs}`);
+}
+
+export function fetchWhaleSignals(coin?: string): Promise<WhaleSignalsSnapshot> {
+  const qs = coin ? `?coin=${encodeURIComponent(coin)}` : '';
+  return apiJson<WhaleSignalsSnapshot>(`/api/whales/signals${qs}`);
+}
+
+export function fetchWhaleContext(coin: string, windowMin = 15): Promise<WhaleContextSnapshot> {
+  const params = new URLSearchParams({ coin, windowMin: String(windowMin) });
+  return apiJson<WhaleContextSnapshot>(`/api/whales/context?${params.toString()}`);
+}
+
+export function fetchWhaleBrief(coin: string, windowMin = 15): Promise<WhaleBriefSnapshot> {
+  const params = new URLSearchParams({ coin, windowMin: String(windowMin) });
+  return apiJson<WhaleBriefSnapshot>(`/api/whales/brief?${params.toString()}`);
+}
+
+export async function fetchWhaleBriefMarkdown(coin: string, windowMin = 15): Promise<string> {
+  const params = new URLSearchParams({ coin, windowMin: String(windowMin), format: 'markdown' });
+  const res = await fetch(`/api/whales/brief?${params.toString()}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.text();
 }

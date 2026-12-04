@@ -345,6 +345,9 @@ struct WhaleOrder {
     side: &'static str,
     price: f64,
     usd: f64,
+    reduce_only: bool,
+    is_trigger: bool,
+    order_type: Option<String>,
 }
 
 fn parse_frontend_open_orders(v: &Value, min_usd: f64) -> Vec<WhaleOrder> {
@@ -365,14 +368,29 @@ fn parse_frontend_open_orders(v: &Value, min_usd: f64) -> Vec<WhaleOrder> {
             Some("A") => "sell",
             _ => continue,
         };
-        let (Some(price), Some(sz)) = (parse_pos_f64(&o["limitPx"]), parse_pos_f64(&o["sz"])) else {
+        let is_trigger = o["isTrigger"].as_bool().unwrap_or(false);
+        let reduce_only = o["reduceOnly"].as_bool().unwrap_or(false);
+        let trigger_px = if is_trigger { parse_pos_f64(&o["triggerPx"]) } else { None };
+        let Some(price) = trigger_px.or_else(|| parse_pos_f64(&o["limitPx"])) else {
+            continue;
+        };
+        let Some(sz) = parse_pos_f64(&o["sz"]).or_else(|| parse_pos_f64(&o["origSz"])) else {
             continue;
         };
         let usd = price * sz;
         if !(usd.is_finite() && usd >= min_usd) {
             continue;
         }
-        out.push(WhaleOrder { coin, side, price, usd });
+        let order_type = sanitize_display_name(o["orderType"].as_str());
+        out.push(WhaleOrder {
+            coin,
+            side,
+            price,
+            usd,
+            reduce_only,
+            is_trigger,
+            order_type,
+        });
     }
     out.sort_by(|a, b| b.usd.total_cmp(&a.usd).then_with(|| a.coin.cmp(&b.coin)));
     out.truncate(MAX_ORDERS_PER_WALLET);
@@ -849,6 +867,12 @@ impl TrackerState {
             side: &'static str,
             price: f64,
             usd: f64,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            reduce_only: bool,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            is_trigger: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            order_type: Option<&'a str>,
         }
 
         let mut positions: Vec<PosRow<'_>> = Vec::new();
@@ -889,6 +913,9 @@ impl TrackerState {
                         side: o.side,
                         price: o.price,
                         usd: o.usd,
+                        reduce_only: o.reduce_only,
+                        is_trigger: o.is_trigger,
+                        order_type: o.order_type.as_deref(),
                     });
                 }
             }
@@ -1535,7 +1562,7 @@ mod tests {
         let raw: Value = serde_json::from_str(
             r#"[
                 {"coin":"ETH","side":"B","limitPx":"1600.0","sz":"300.0"},
-                {"coin":"BTC","side":"A","limitPx":"85000.0","sz":"10.0"},
+                {"coin":"BTC","side":"A","limitPx":"85000.0","sz":"10.0","reduceOnly":true,"isTrigger":true,"triggerPx":"86500.0","orderType":"Take Profit Market"},
                 {"coin":"SOL","side":"B","limitPx":"150.0","sz":"500.0"},
                 {"coin":"@107","side":"B","limitPx":"500.0","sz":"1000.0"},
                 {"coin":"PURR/USDC","side":"A","limitPx":"1.0","sz":"500000.0"}
@@ -1545,13 +1572,17 @@ mod tests {
 
         let orders = parse_frontend_open_orders(&raw, MIN_ORDER_USD);
         assert_eq!(orders.len(), 2);
-        // Sorted by USD desc: BTC $850K first, then ETH $480K.
+        // Sorted by USD desc: BTC $865K trigger TP first, then ETH $480K limit.
         assert_eq!(orders[0].coin, "BTC");
         assert_eq!(orders[0].side, "sell");
-        assert!((orders[0].usd - 850_000.0).abs() < 1e-6);
+        assert!((orders[0].price - 86_500.0).abs() < 1e-6);
+        assert!((orders[0].usd - 865_000.0).abs() < 1e-6);
+        assert!(orders[0].reduce_only && orders[0].is_trigger);
+        assert_eq!(orders[0].order_type.as_deref(), Some("Take Profit Market"));
         assert_eq!(orders[1].coin, "ETH");
         assert_eq!(orders[1].side, "buy");
         assert!((orders[1].usd - 480_000.0).abs() < 1e-6);
+        assert!(!orders[1].reduce_only && !orders[1].is_trigger);
     }
 
     #[test]
@@ -1764,6 +1795,7 @@ mod tests {
             lighter_id: None,
             taker_wallet: Some(taker.clone()),
             maker_wallet: Some(maker.clone()),
+            order_key: None,
         });
         assert_eq!(svc.state.lock().unwrap().wallets.len(), 1, "only HLP seeded");
 
@@ -1780,6 +1812,7 @@ mod tests {
             lighter_id: None,
             taker_wallet: Some(taker.clone()),
             maker_wallet: Some(maker.clone()),
+            order_key: None,
         });
         assert_eq!(svc.state.lock().unwrap().wallets.len(), 1);
 
@@ -1796,6 +1829,7 @@ mod tests {
             lighter_id: None,
             taker_wallet: Some(taker.clone()),
             maker_wallet: Some(maker.clone()),
+            order_key: None,
         });
         let st = svc.state.lock().unwrap();
         assert_eq!(st.wallets.len(), 3);

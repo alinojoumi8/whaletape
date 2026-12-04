@@ -50,6 +50,8 @@ pub struct NormalizedTrade {
     pub taker_wallet: Option<String>,
     /// Passive (maker) wallet address when provided by the venue (e.g. Hyperliquid).
     pub maker_wallet: Option<String>,
+    /// Venue-specific aggressor order/tx/seq key for exact multi-fill reconstruction.
+    pub order_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -471,6 +473,7 @@ async fn session_venue(
                             lighter_id: Some(t.id),
                             taker_wallet: None,
                             maker_wallet: None,
+                            order_key: None,
                         });
                     }
                     continue;
@@ -504,6 +507,7 @@ async fn session_venue(
                         lighter_id: None,
                         taker_wallet: p.taker.map(|s| s.to_ascii_lowercase()),
                         maker_wallet: p.maker.map(|s| s.to_ascii_lowercase()),
+                        order_key: p.order_key.map(trades::OrderKey::into_owned_string),
                     });
                 }
             }

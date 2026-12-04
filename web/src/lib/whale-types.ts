@@ -5,13 +5,13 @@
  */
 import { MARK_ORDER, markIndex } from './mark-order';
 
-export type WhaleKind = 'print' | 'sweep' | 'wall' | 'absorption' | 'spoof' | 'liquidation' | 'onchain_flow';
+export type WhaleKind = 'print' | 'sweep' | 'wall' | 'absorption' | 'spoof' | 'liquidation' | 'onchain_flow' | 'slicer';
 export type WhaleSide = 'buy' | 'sell';
 export type WhaleScope = 'market' | 'coin' | 'watchlist';
 
-export const WHALE_KINDS: readonly WhaleKind[] = ['print', 'sweep', 'wall', 'absorption', 'spoof', 'liquidation', 'onchain_flow'];
+export const WHALE_KINDS: readonly WhaleKind[] = ['print', 'sweep', 'wall', 'absorption', 'spoof', 'liquidation', 'onchain_flow', 'slicer'];
 
-export const TRACK1_KINDS: readonly WhaleKind[] = ['print', 'sweep', 'wall', 'absorption', 'spoof', 'liquidation'];
+export const TRACK1_KINDS: readonly WhaleKind[] = ['print', 'sweep', 'wall', 'absorption', 'spoof', 'liquidation', 'slicer'];
 
 export const ALL_WHALE_KINDS: readonly WhaleKind[] = WHALE_KINDS;
 
@@ -98,6 +98,223 @@ export interface HlWhaleOrder {
   side: 'buy' | 'sell';
   price: number;
   usd: number;
+  reduceOnly?: boolean;
+  isTrigger?: boolean;
+  orderType?: string;
+}
+
+export interface ActiveSlicerSignal {
+  coin: string;
+  market: string;
+  venue: string;
+  marketKind: 'spot' | 'perp';
+  side: WhaleSide;
+  profile: 'exact' | 'wide';
+  clipUsd: number;
+  everyS: number;
+  rateUsdMin: number;
+  directionality: number;
+  durationMin: number;
+  totalUsd: number;
+  vwap: number;
+  startedAt: number;
+  lastAt: number;
+  clips: number;
+}
+
+export interface CoincidenceSignal {
+  at: number;
+  coin: string;
+  side: WhaleSide;
+  venues: string[];
+  spanMs: number;
+  price: number;
+  usd: number;
+  fills: number;
+}
+
+export interface IcebergSignal {
+  at: number;
+  coin: string;
+  market: string;
+  venue: string;
+  side: WhaleSide;
+  price: number;
+  absorbedUsd: number;
+  fills: number;
+  durationMs: number;
+  sigma: number;
+}
+
+export interface ActiveWallSignal {
+  coin: string;
+  market: string;
+  side: WhaleSide;
+  price: number;
+  usd: number;
+  peakUsd: number;
+  filledUsd: number;
+  dwellS: number;
+  movedBins: number;
+  status: 'standing' | 'moved_up' | 'moved_down';
+}
+
+export interface WhaleSignalsSnapshot {
+  now: number;
+  coin: string | null;
+  slicers: ActiveSlicerSignal[];
+  coincidences: CoincidenceSignal[];
+  icebergs: IcebergSignal[];
+  walls: ActiveWallSignal[];
+}
+
+export interface TierFlowSnapshot {
+  buyUsd: number;
+  sellUsd: number;
+  netUsd: number;
+  totalUsd: number;
+  orders: number;
+  nonZeroZ?: number;
+  baselineSamples: number;
+}
+
+export interface WhaleVwapSnapshot {
+  buyVwap?: number;
+  sellVwap?: number;
+  buyDistPct?: number;
+  sellDistPct?: number;
+  buyUsd: number;
+  sellUsd: number;
+  buyCoins: number;
+  sellCoins: number;
+  seededFromDb: boolean;
+}
+
+export interface FlowTiersSnapshot {
+  retailSpot: TierFlowSnapshot;
+  retailPerp: TierFlowSnapshot;
+  midSpot: TierFlowSnapshot;
+  midPerp: TierFlowSnapshot;
+  whaleSpot: TierFlowSnapshot;
+  whalePerp: TierFlowSnapshot;
+}
+
+export interface FlowContextSnapshot {
+  coin: string;
+  windowMin: number;
+  whaleCutoffUsd: number;
+  midCutoffUsd: number;
+  price?: number;
+  recordedMinutes: number;
+  totalUsd: number;
+  whaleSharePct: number;
+  dominantWhaleShare: boolean;
+  avgBuyUsd: number;
+  avgSellUsd: number;
+  sizeSkewLog2?: number;
+  whaleVwapWindow: WhaleVwapSnapshot;
+  whaleVwapSession: WhaleVwapSnapshot;
+  tiers: FlowTiersSnapshot;
+}
+
+export interface NlNsSnapshot {
+  windowMin: number;
+  newLongsUsd: number;
+  newShortsUsd: number;
+  longsClosedUsd: number;
+  shortsClosedUsd: number;
+  netOiChangeUsd: number;
+  netOiChangePct?: number;
+  totalOiUsd: number;
+  takerAttributedPct: number;
+  venuesCovered: number;
+  minutesCovered: number;
+  regime: 'long_buildup' | 'short_buildup' | 'short_covering' | 'long_unwinding' | 'mixed' | 'no_data';
+}
+
+export interface DepthBandSnapshot {
+  bandBp: number;
+  bidUsd: number;
+  askUsd: number;
+  imbalance: number;
+  coverage: 'reaches_bounds' | 'falls_short';
+  bidReachBp: number;
+  askReachBp: number;
+  imbalancePctRank?: number;
+  bidPctRank?: number;
+  askPctRank?: number;
+}
+
+export interface LtLevelSnapshot {
+  halfLifeBp: number;
+  bidUsd: number;
+  askUsd: number;
+  skew: number;
+}
+
+export interface DepthContextSnapshot {
+  coin: string;
+  market: string;
+  updatedAt: number;
+  mid: number;
+  spreadBps: number;
+  bands: DepthBandSnapshot[];
+  lt: LtLevelSnapshot[];
+  historySamples: number;
+  historySpanHours: number;
+}
+
+export interface WhaleContextSnapshot {
+  now: number;
+  coin: string;
+  windowMin: number;
+  flow: FlowContextSnapshot | null;
+  nlns: NlNsSnapshot | null;
+  depth: DepthContextSnapshot | null;
+}
+
+export interface WhaleKeyLevel {
+  price: number;
+  side: WhaleSide;
+  kind: 'whale_buy_vwap' | 'whale_sell_vwap' | 'l2_wall' | 'iceberg_absorption' | 'hl_liquidation' | 'hl_open_order';
+  usd: number;
+  distancePct?: number;
+  label: string;
+}
+
+export interface WhaleConfluence {
+  bias: 'bullish' | 'bearish' | 'conflicted' | 'neutral';
+  score: number;
+  anomalyCount: number;
+  llmRecommended: boolean;
+  bullishFactors: string[];
+  bearishFactors: string[];
+  keyLevels: WhaleKeyLevel[];
+}
+
+export interface WhaleBriefSnapshot extends WhaleContextSnapshot {
+  price?: number | null;
+  confluence: WhaleConfluence;
+  slicers: ActiveSlicerSignal[];
+  onchain1h?: {
+    coinCexInflowUsd: number;
+    coinCexOutflowUsd: number;
+    stablecoinCexInflowUsd: number;
+    stablecoinCexOutflowUsd: number;
+    netBullishUsd: number;
+    events: number;
+  };
+  liquidations1h?: {
+    longLiqUsd: number;
+    shortLiqUsd: number;
+    events: number;
+  };
+  longShort?: {
+    ratio?: number;
+    longRatio?: number;
+    shortRatio?: number;
+    venues?: number;
+  } | null;
 }
 
 export interface HlWhaleSnapshot {
@@ -121,6 +338,8 @@ export const KIND_CODE: Record<WhaleKind, number> = {
   spoof: 4,
   liquidation: 5,
   onchain_flow: 6,
+  // Reuse compact ringed-diamond band in WebGL2 so zero WASM bytes are added.
+  slicer: 3,
 };
 
 export const KIND_SHORT: Record<WhaleKind, string> = {
@@ -131,6 +350,7 @@ export const KIND_SHORT: Record<WhaleKind, string> = {
   spoof: 'SPOOF',
   liquidation: 'LIQ',
   onchain_flow: 'CHAIN',
+  slicer: 'TWAP',
 };
 
 export const KIND_LABEL: Record<WhaleKind, string> = {
@@ -141,6 +361,7 @@ export const KIND_LABEL: Record<WhaleKind, string> = {
   spoof: 'Spoofs / Pulls',
   liquidation: 'Liquidations',
   onchain_flow: 'On-Chain',
+  slicer: 'TWAP / Slicers',
 };
 
 export interface WhaleEvent {
@@ -182,19 +403,22 @@ export interface ChartWhaleSettings {
   walls: boolean;
   /** Whether to overlay tracked Hyperliquid whale entry & liquidation price levels. */
   hlLevels: boolean;
+  /** Whether to overlay UTC session Whale Buy/Sell VWAP levels. */
+  vwap: boolean;
   /** Whether live mega-whales paint 60fps shockwave ripples on the chart overlay. */
   ripples: boolean;
 }
 
-export const DEFAULT_CHART_WHALES: Readonly<{ minUsd: number; scope: 'market' | 'coin'; walls: boolean; hlLevels: boolean; ripples: boolean }> = {
+export const DEFAULT_CHART_WHALES: Readonly<{ minUsd: number; scope: 'market' | 'coin'; walls: boolean; hlLevels: boolean; vwap: boolean; ripples: boolean }> = {
   minUsd: 100_000,
   scope: 'coin',
   walls: true,
-  hlLevels: true,
+  hlLevels: false,
+  vwap: true,
   ripples: true,
 };
 
-/** Parse compact `min=100000;scope=coin;hide=spoof,wall;walls=1;hl=1;rip=1` stored on `ChartPanelState.whalesSettings`. */
+/** Parse compact `min=100000;scope=coin;hide=spoof,wall;walls=1;hl=1;vwap=1;rip=1` stored on `ChartPanelState.whalesSettings`. */
 export function readChartWhales(raw: string | undefined): ChartWhaleSettings {
   const out: ChartWhaleSettings = {
     minUsd: DEFAULT_CHART_WHALES.minUsd,
@@ -202,6 +426,7 @@ export function readChartWhales(raw: string | undefined): ChartWhaleSettings {
     hiddenKinds: new Set(),
     walls: DEFAULT_CHART_WHALES.walls,
     hlLevels: DEFAULT_CHART_WHALES.hlLevels,
+    vwap: DEFAULT_CHART_WHALES.vwap,
     ripples: DEFAULT_CHART_WHALES.ripples,
   };
   if (!raw) return out;
@@ -218,7 +443,9 @@ export function readChartWhales(raw: string | undefined): ChartWhaleSettings {
     } else if (k === 'walls') {
       out.walls = v !== '0';
     } else if (k === 'hl') {
-      out.hlLevels = v !== '0';
+      out.hlLevels = v === '1' || v === 'true';
+    } else if (k === 'vwap') {
+      out.vwap = v !== '0';
     } else if (k === 'rip') {
       out.ripples = v !== '0';
     } else if (k === 'hide' && v) {
@@ -234,9 +461,10 @@ export function writeChartWhales(s: ChartWhaleSettings): string {
   const parts: string[] = [];
   if (s.minUsd !== DEFAULT_CHART_WHALES.minUsd) parts.push(`min=${s.minUsd}`);
   if (s.scope !== DEFAULT_CHART_WHALES.scope) parts.push(`scope=${s.scope}`);
-  if (!s.walls) parts.push('walls=0');
-  if (!s.hlLevels) parts.push('hl=0');
-  if (!s.ripples) parts.push('rip=0');
+  if (s.walls !== DEFAULT_CHART_WHALES.walls) parts.push(`walls=${s.walls ? 1 : 0}`);
+  if (s.hlLevels !== DEFAULT_CHART_WHALES.hlLevels) parts.push(`hl=${s.hlLevels ? 1 : 0}`);
+  if (s.vwap !== DEFAULT_CHART_WHALES.vwap) parts.push(`vwap=${s.vwap ? 1 : 0}`);
+  if (s.ripples !== DEFAULT_CHART_WHALES.ripples) parts.push(`rip=${s.ripples ? 1 : 0}`);
   if (s.hiddenKinds.size > 0) parts.push(`hide=${[...s.hiddenKinds].sort().join(',')}`);
   return parts.join(';');
 }

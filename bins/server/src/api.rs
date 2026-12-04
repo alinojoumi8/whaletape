@@ -13,7 +13,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tradoor_store::DataDir;
 
-use crate::{account, alerts, catalog::Catalog, discord, drawings, econ, favourites, flow, footprint, footprint_history, heatmap, indices, journal, limits, liquidations, long_short, notify, open_interest, push, relay, seconds, session, signals, telegram, training, whale_hyperliquid, whales, workspaces};
+use crate::{account, alerts, catalog::Catalog, discord, drawings, econ, favourites, flow, footprint, footprint_history, heatmap, indices, journal, limits, liquidations, long_short, notify, open_interest, push, relay, seconds, session, signals, telegram, training, whale_brief, whale_hyperliquid, whales, workspaces};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -209,7 +209,12 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/liquidations/{ticker}/live", get(liquidations::live))
         .route("/whales", get(whales::list))
         .route("/whales/live", get(whales::live))
+        .route("/whales/signals", get(whales::signals))
+        .route("/whales/context", get(whales::context))
+        .route("/whales/brief", get(whale_brief::brief))
+        .route("/whales/scan", get(whale_brief::scan))
         .route("/whales/positions", get(whale_positions))
+        .route("/mcp", get(whale_brief::mcp_info).post(whale_brief::mcp_rpc))
         .route("/whales/watch", get(whales::get_watches))
         .route("/whales/watch/{coin}", axum::routing::put(whales::set_watch))
         .route("/long-short", get(long_short_ratio))

@@ -17,8 +17,12 @@ import { Icon } from '../lib/icons';
 import { isMarket, parseMarket, symbolOf, venueLabel } from '../lib/markets';
 import { tfMs } from '../lib/timeframes';
 import { formatClock } from '../lib/timezone';
+import { hlOrderTag } from '../lib/whale-detector';
 import {
+  fetchWhaleBrief,
+  fetchWhaleBriefMarkdown,
   fetchWhalePositions,
+  fetchWhaleSignals,
   fetchWhaleWatches,
   holdWhaleBook,
   holdWhaleCoin,
@@ -41,8 +45,12 @@ import {
   whaleVenueLabel,
   whaleVenueName,
   writeWhalePanel,
+  type ActiveSlicerSignal,
+  type HlWhaleOrder,
   type HlWhalePosition,
   type HlWhaleSnapshot,
+  type TierFlowSnapshot,
+  type WhaleBriefSnapshot,
   type WhaleEvent,
   type WhaleKind,
   type WhalePanelConfig,
@@ -55,7 +63,17 @@ import '../components/whales.css';
 const MIN_PRESETS = [25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 5_000_000] as const;
 const ALERT_PRESETS = [0, 250_000, 500_000, 1_000_000, 5_000_000] as const;
 const TG_PRESETS = [0, 100_000, 250_000, 500_000, 1_000_000, 5_000_000] as const;
+const CTX_WINDOWS = [15, 60, 240] as const;
 const MAX_ROWS = 200;
+
+const REGIME_LABELS: Record<string, string> = {
+  long_buildup: 'Long Buildup',
+  short_buildup: 'Short Buildup',
+  short_covering: 'Short Covering',
+  long_unwinding: 'Long Unwinding',
+  mixed: 'Mixed OI',
+  no_data: 'No OI Data',
+};
 
 function sizeTier(usd: number, minUsd: number): 0 | 1 | 2 | 3 {
   const base = Math.max(minUsd, 50_000);
@@ -111,7 +129,14 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
   const [paused, setPaused] = createSignal(false);
   const [frozen, setFrozen] = createSignal<WhaleEvent[]>([]);
   const [hlSnap, setHlSnap] = createSignal<HlWhaleSnapshot | null>(null);
-  const [hlView, setHlView] = createSignal(false);
+  const [drawerView, setDrawerView] = createSignal<'feed' | 'hl' | 'ctx'>('feed');
+  const [barMode, setBarMode] = createSignal<'vol' | 'avg'>('vol');
+  const [ctxWin, setCtxWin] = createSignal<15 | 60 | 240>(15);
+  const [ctxSnap, setCtxSnap] = createSignal<WhaleBriefSnapshot | null>(null);
+  const [copyState, setCopyState] = createSignal<'' | 'brief' | 'mcp'>('');
+  const [activeSlicers, setActiveSlicers] = createSignal<ActiveSlicerSignal[]>([]);
+  const hlView = () => drawerView() === 'hl';
+  const ctxView = () => drawerView() === 'ctx';
   const [tgState, setTgState] = createSignal<{
     configured: boolean;
     linked: boolean;
@@ -233,7 +258,70 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
     });
   });
 
+  // Poll active server-detected TWAP slicers every 30s.
+  createEffect(() => {
+    const queryCoin = cfg().scope === 'watchlist' ? undefined : coin();
+    let alive = true;
+    const load = () => {
+      void fetchWhaleSignals(queryCoin)
+        .then((res) => {
+          if (alive && Array.isArray(res?.slicers)) setActiveSlicers(res.slicers);
+        })
+        .catch(() => {});
+    };
+    load();
+    const timer = setInterval(load, 30_000);
+    onCleanup(() => {
+      alive = false;
+      clearInterval(timer);
+    });
+  });
+
+  // Poll Step-2/3 full LLM-ready brief (confluence, Whale VWAP, tiered CVD, NL/NS OI, ±X% depth, L/S, on-chain) while CTX drawer is open.
+  createEffect(() => {
+    if (!ctxView()) return;
+    const c = coin();
+    const w = ctxWin();
+    let alive = true;
+    const load = () => {
+      void fetchWhaleBrief(c, w)
+        .then((res) => {
+          if (alive && res?.coin === c) setCtxSnap(res);
+        })
+        .catch(() => {});
+    };
+    load();
+    const timer = setInterval(load, 15_000);
+    onCleanup(() => {
+      alive = false;
+      clearInterval(timer);
+    });
+  });
+
+  const copyAiBrief = async () => {
+    try {
+      const md = await fetchWhaleBriefMarkdown(coin(), ctxWin());
+      await navigator.clipboard.writeText(md);
+      setCopyState('brief');
+      setTimeout(() => setCopyState(''), 2_000);
+    } catch {
+      // clipboard or network unavailable
+    }
+  };
+
+  const copyMcpUrl = async () => {
+    try {
+      const url = `${window.location.origin}/api/mcp`;
+      await navigator.clipboard.writeText(url);
+      setCopyState('mcp');
+      setTimeout(() => setCopyState(''), 2_000);
+    } catch {
+      // clipboard unavailable
+    }
+  };
+
   const hlPositions = createMemo((): HlWhalePosition[] => hlSnap()?.positions ?? []);
+  const hlOrders = createMemo((): HlWhaleOrder[] => hlSnap()?.orders ?? []);
 
   const hiddenKinds = () => cfg().hiddenKinds;
   const hiddenVenues = () => cfg().hiddenVenues;
@@ -279,12 +367,30 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
   const stats = createMemo(() => {
     let buy = 0;
     let sell = 0;
+    let buyN = 0;
+    let sellN = 0;
     for (const ev of liveFiltered()) {
-      if (ev.side === 'buy') buy += ev.usd;
-      else sell += ev.usd;
+      if (ev.side === 'buy') {
+        buy += ev.usd;
+        buyN += 1;
+      } else {
+        sell += ev.usd;
+        sellN += 1;
+      }
     }
     const total = buy + sell;
-    return { buy, sell, delta: buy - sell, buyPct: total > 0 ? (buy / total) * 100 : 50 };
+    const avgBuy = buyN > 0 ? buy / buyN : 0;
+    const avgSell = sellN > 0 ? sell / sellN : 0;
+    const avgTotal = avgBuy + avgSell;
+    return {
+      buy,
+      sell,
+      avgBuy,
+      avgSell,
+      delta: buy - sell,
+      buyPct: total > 0 ? (buy / total) * 100 : 50,
+      avgBuyPct: avgTotal > 0 ? (avgBuy / avgTotal) * 100 : 50,
+    };
   });
 
   const liveVenueCount = createMemo(() => venues().filter((v) => whaleVenueStatus[v.market] === 'live').length);
@@ -311,9 +417,7 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
   const jumpToEvent = (ev: WhaleEvent) => {
     const chart = linkedChart();
     if (!chart) return;
-    // Enable chart whale overlay if not already visible so the user immediately sees the mark.
-    if (!chart.whales) patchPanel(chart.id, { whales: true });
-    // If the chart is on a different coin and the event's market is a real chartable market, switch to it.
+    // Navigate the linked chart to the event's market/time without overriding a user who turned Whales OFF.
     const chartCoin = whaleCoinOf(marketOf(chart));
     if (isMarket(ev.market) && chartCoin !== ev.coin) {
       setPanelMarket(chart.id, ev.market);
@@ -327,7 +431,6 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
   const jumpToHlPosition = (pos: HlWhalePosition) => {
     const chart = linkedChart();
     if (!chart) return;
-    if (!chart.whales) patchPanel(chart.id, { whales: true });
     const hlMarket = `hyperliquid-perp:${pos.coin}USD`;
     const chartCoin = whaleCoinOf(marketOf(chart));
     if (chartCoin !== pos.coin && isMarket(hlMarket)) {
@@ -417,32 +520,83 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
       </div>
 
       <div class="wh-bar">
-        <span class="wh-bs bull num">B${formatTurnover(stats().buy)}</span>
-        <span class="wh-split" data-tip="Buy vs Sell whale volume in feed">
-          <i class="buy" style={{ width: `${stats().buyPct}%` }} />
-          <i class="sell" style={{ width: `${100 - stats().buyPct}%` }} />
+        <span class="wh-bs bull num">
+          {barMode() === 'avg' ? 'μB$' : 'B$'}
+          {formatTurnover(barMode() === 'avg' ? stats().avgBuy : stats().buy)}
         </span>
-        <span class="wh-bs bear num">S${formatTurnover(stats().sell)}</span>
+        <span
+          class="wh-split clickable"
+          data-tip={
+            barMode() === 'avg'
+              ? 'Average Buy vs Sell print size (click to switch to Total Volume)'
+              : 'Buy vs Sell whale volume in feed (click to switch to Avg Print Size)'
+          }
+          onClick={() => setBarMode((m) => (m === 'vol' ? 'avg' : 'vol'))}
+        >
+          <i class="buy" style={{ width: `${barMode() === 'avg' ? stats().avgBuyPct : stats().buyPct}%` }} />
+          <i class="sell" style={{ width: `${100 - (barMode() === 'avg' ? stats().avgBuyPct : stats().buyPct)}%` }} />
+        </span>
+        <span class="wh-bs bear num">
+          {barMode() === 'avg' ? 'μS$' : 'S$'}
+          {formatTurnover(barMode() === 'avg' ? stats().avgSell : stats().sell)}
+        </span>
         <span
           class="wh-vstat dim num"
-          data-tip={whaleServerLive() ? 'Connected print venues · Server 48h history & SSE active' : 'Connected print venues'}
+          data-tip={whaleServerLive() ? 'Connected print venues · Server 7d history & SSE active' : 'Connected print venues'}
         >
           {liveVenueCount()}/{venues().length || 1}
           <Show when={whaleServerLive()}>
-            <span class="wh-48h">·48h</span>
+            <span class="wh-48h">·7d</span>
           </Show>
         </span>
-        <Show when={hlPositions().length > 0}>
+        <button
+          class="wh-hl-tab"
+          classList={{ on: ctxView() }}
+          data-tip="Toggle Whale VWAP, Retail/Whale Spot-vs-Perp CVD, NL/NS OI attribution & ±X% Depth"
+          onClick={() => setDrawerView((v) => (v === 'ctx' ? 'feed' : 'ctx'))}
+        >
+          CTX
+        </button>
+        <Show when={hlPositions().length > 0 || hlOrders().length > 0}>
           <button
             class="wh-hl-tab"
             classList={{ on: hlView() }}
-            data-tip="Toggle tracked Hyperliquid whale open positions & liquidation levels"
-            onClick={() => setHlView((v) => !v)}
+            data-tip="Toggle tracked Hyperliquid whale open positions, liquidations & resting open orders"
+            onClick={() => setDrawerView((v) => (v === 'hl' ? 'feed' : 'hl'))}
           >
-            HL <span class="num">{hlPositions().length}</span>
+            HL <span class="num">{hlPositions().length + hlOrders().length}</span>
           </button>
         </Show>
       </div>
+
+      <Show when={drawerView() === 'feed' && activeSlicers().length > 0}>
+        <div class="wh-slicer-strip">
+          <For each={activeSlicers().slice(0, 2)}>
+            {(s) => {
+              const bull = s.side === 'buy';
+              return (
+                <div
+                  class="wh-slicer-row"
+                  classList={{ bull, bear: !bull }}
+                  data-tip={`Active ${s.profile} TWAP on ${whaleVenueLabel(s.venue)} · ${s.clips} clips · VWAP ${formatPrice(s.vwap)} · Total $${formatTurnover(s.totalUsd)}`}
+                >
+                  <span class="wh-badge k-slicer" classList={{ bull, bear: !bull }}>
+                    TWAP
+                  </span>
+                  <span class="wh-slicer-venue">{whaleVenueName(s.venue)}</span>
+                  <span class="num">
+                    ~${formatTurnover(s.clipUsd)}/{s.everyS}s
+                  </span>
+                  <span class="num wh-slicer-rate" classList={{ bull, bear: !bull }}>
+                    ${formatTurnover(s.rateUsdMin)}/m
+                  </span>
+                  <span class="dim num">{Math.round(s.durationMin)}m</span>
+                </div>
+              );
+            }}
+          </For>
+        </div>
+      </Show>
 
       <Show when={filtersOpen()}>
         <div class="wh-pop" onPointerDown={(e) => e.stopPropagation()}>
@@ -541,8 +695,11 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
       <div class="wh-body">
         <div class="scroll" onMouseEnter={pauseFeed} onMouseLeave={resumeFeed}>
           <Show
-            when={hlView()}
+            when={ctxView()}
             fallback={
+              <Show
+                when={hlView()}
+                fallback={
               <Show
                 when={rows().length > 0}
                 fallback={
@@ -644,7 +801,7 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
                     </Show>
                   </span>
                 </div>
-                <button class="wh-hl-tab" onClick={() => setHlView(false)}>
+                <button class="wh-hl-tab" onClick={() => setDrawerView('feed')}>
                   {tl('Feed')}
                 </button>
               </div>
@@ -695,10 +852,372 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
                   </For>
                 </div>
               </Show>
+              <Show when={hlOrders().length > 0}>
+                <div class="wh-hl-sec-head wh-hl-drawer-sec">
+                  <span>Resting Open Orders (≥$250K)</span>
+                  <span class="num">{hlOrders().length}</span>
+                </div>
+                <div class="wh-hl-cards">
+                  <For each={hlOrders()}>
+                    {(o) => {
+                      const isBuy = o.side === 'buy';
+                      const d = priceDecimals(o.price);
+                      const name = hlDisplayName(o.label, o.wallet);
+                      return (
+                        <div
+                          class="wh-hl-card"
+                          classList={{ bull: isBuy, bear: !isBuy }}
+                          data-tip={`${name} (${o.wallet}) · ${o.orderType ?? 'Limit'} order · Click to show on chart`}
+                          onClick={() => {
+                            const chart = linkedChart();
+                            if (!chart) return;
+                            const hlMarket = `hyperliquid-perp:${o.coin}USD`;
+                            if (whaleCoinOf(marketOf(chart)) !== o.coin && isMarket(hlMarket)) {
+                              setPanelMarket(chart.id, hlMarket);
+                            }
+                          }}
+                        >
+                          <div class="wh-hl-top">
+                            <span class="wh-badge wh-hl-side" classList={{ bull: isBuy, bear: !isBuy }}>
+                              {hlOrderTag(o)}
+                            </span>
+                            <span class="wh-hl-coin">{o.coin}</span>
+                            <span class="wh-hl-name" title={o.wallet}>
+                              {name}
+                            </span>
+                            <span class="wh-hl-notional num">${formatTurnover(o.usd)}</span>
+                          </div>
+                          <div class="wh-hl-sub num">
+                            <span class="wh-hl-px">
+                              {isBuy ? 'Buy' : 'Sell'} @ {formatPrice(o.price, d)}
+                              <Show when={o.reduceOnly}> · Reduce</Show>
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    }}
+                  </For>
+                </div>
+              </Show>
+            </div>
+          </Show>
+            }
+          >
+            <div class="wh-hl-drawer">
+              <div class="wh-hl-head">
+                <div class="wh-hl-htitle">
+                  <strong>Market Context · {coin()}</strong>
+                  <span class="wh-hl-hmeta num">
+                    {ctxSnap()?.flow?.recordedMinutes ?? 0}m live flow
+                    <Show when={ctxSnap()?.nlns && ctxSnap()!.nlns!.venuesCovered > 0}>
+                      {' · '}
+                      {ctxSnap()!.nlns!.venuesCovered} OI venues
+                    </Show>
+                  </span>
+                </div>
+                <span class="wh-seg">
+                  <For each={CTX_WINDOWS}>
+                    {(w) => (
+                      <button classList={{ on: ctxWin() === w }} onClick={() => setCtxWin(w)}>
+                        {w < 60 ? `${w}m` : `${w / 60}h`}
+                      </button>
+                    )}
+                  </For>
+                </span>
+                <button class="wh-hl-tab" onClick={() => setDrawerView('feed')}>
+                  {tl('Feed')}
+                </button>
+              </div>
+              <Show when={ctxSnap()} fallback={<div class="empty">{tl('Loading market context…')}</div>}>
+                {(ctx) => {
+                  const flow = () => ctx().flow;
+                  const nlns = () => ctx().nlns;
+                  const depth = () => ctx().depth;
+                  const fmtSigned = (v: number) => `${v >= 0 ? '+' : '-'}$${formatTurnover(Math.abs(v))}`;
+                  const tierRows = (): readonly [string, TierFlowSnapshot][] => {
+                    const f = flow();
+                    if (!f) return [];
+                    return [
+                      ['Whale Spot', f.tiers.whaleSpot],
+                      ['Whale Perp', f.tiers.whalePerp],
+                      ['Mid Spot', f.tiers.midSpot],
+                      ['Mid Perp', f.tiers.midPerp],
+                      ['Retail Spot', f.tiers.retailSpot],
+                      ['Retail Perp', f.tiers.retailPerp],
+                    ];
+                  };
+                  return (
+                    <div class="wh-ctx-drawer">
+                      <Show when={ctx().confluence}>
+                        {(conf) => (
+                          <div class="wh-ctx-card">
+                            <div class="wh-ctx-title">
+                              <span>Confluence & AI Brief</span>
+                              <span
+                                class="wh-badge"
+                                classList={{
+                                  bull: conf().bias === 'bullish',
+                                  bear: conf().bias === 'bearish',
+                                  conflicted: conf().bias === 'conflicted',
+                                }}
+                              >
+                                {conf().bias.toUpperCase()} {conf().score >= 0 ? `+${conf().score}` : conf().score}
+                              </span>
+                            </div>
+                            <div class="wh-ctx-actions">
+                              <button
+                                class="wh-hl-tab"
+                                data-tip="Copy compact Markdown brief + prompt for any LLM"
+                                onClick={() => void copyAiBrief()}
+                              >
+                                {copyState() === 'brief' ? 'Copied Brief!' : 'Copy AI Brief'}
+                              </button>
+                              <button
+                                class="wh-hl-tab"
+                                data-tip="Copy read-only Streamable HTTP MCP server URL (/api/mcp) for Claude, Codex, Cursor or T3 Code"
+                                onClick={() => void copyMcpUrl()}
+                              >
+                                {copyState() === 'mcp' ? 'MCP URL Copied!' : 'Copy MCP URL'}
+                              </button>
+                              <Show when={conf().llmRecommended}>
+                                <span class="wh-ctx-z bull" style={{ 'margin-left': 'auto' }}>
+                                  {conf().anomalyCount} signals
+                                </span>
+                              </Show>
+                            </div>
+                            <Show when={conf().bullishFactors.length > 0 || conf().bearishFactors.length > 0}>
+                              <div class="wh-ctx-factors">
+                                <For each={conf().bullishFactors.slice(0, 3)}>
+                                  {(f) => <div class="bull">▲ {f}</div>}
+                                </For>
+                                <For each={conf().bearishFactors.slice(0, 3)}>
+                                  {(f) => <div class="bear">▼ {f}</div>}
+                                </For>
+                              </div>
+                            </Show>
+                            <Show when={ctx().longShort?.ratio || (ctx().liquidations1h?.events ?? 0) > 0}>
+                              <div class="wh-ctx-row dim num">
+                                <Show when={ctx().longShort?.ratio}>
+                                  <span>
+                                    L/S {ctx().longShort!.ratio!.toFixed(2)} ({ctx().longShort!.venues ?? 0}v)
+                                  </span>
+                                </Show>
+                                <Show when={(ctx().liquidations1h?.events ?? 0) > 0}>
+                                  <span>
+                                    1h Liqs: L${formatTurnover(ctx().liquidations1h!.longLiqUsd)} / S$
+                                    {formatTurnover(ctx().liquidations1h!.shortLiqUsd)}
+                                  </span>
+                                </Show>
+                              </div>
+                            </Show>
+                          </div>
+                        )}
+                      </Show>
+
+                      <Show when={flow()}>
+                        {(f) => (
+                          <>
+                            <div class="wh-ctx-card">
+                              <div class="wh-ctx-title">
+                                <span>Session Whale VWAP (≥${formatTurnover(f().whaleCutoffUsd)})</span>
+                                <span class="num">
+                                  {f().whaleSharePct.toFixed(1)}% share{f().dominantWhaleShare ? ' ●' : ''}
+                                </span>
+                              </div>
+                              <div class="wh-ctx-row num">
+                                <span class="bull">Buy VWAP</span>
+                                <span>
+                                  {f().whaleVwapSession.buyVwap ? formatPrice(f().whaleVwapSession.buyVwap!, tick()) : '—'}
+                                  <Show when={f().whaleVwapSession.buyDistPct !== undefined}>
+                                    <span
+                                      classList={{
+                                        bull: f().whaleVwapSession.buyDistPct! >= 0,
+                                        bear: f().whaleVwapSession.buyDistPct! < 0,
+                                      }}
+                                    >
+                                      {' '}
+                                      ({f().whaleVwapSession.buyDistPct! >= 0 ? '+' : ''}
+                                      {f().whaleVwapSession.buyDistPct!.toFixed(2)}%)
+                                    </span>
+                                  </Show>
+                                </span>
+                              </div>
+                              <div class="wh-ctx-row num">
+                                <span class="bear">Sell VWAP</span>
+                                <span>
+                                  {f().whaleVwapSession.sellVwap ? formatPrice(f().whaleVwapSession.sellVwap!, tick()) : '—'}
+                                  <Show when={f().whaleVwapSession.sellDistPct !== undefined}>
+                                    <span
+                                      classList={{
+                                        bull: f().whaleVwapSession.sellDistPct! >= 0,
+                                        bear: f().whaleVwapSession.sellDistPct! < 0,
+                                      }}
+                                    >
+                                      {' '}
+                                      ({f().whaleVwapSession.sellDistPct! >= 0 ? '+' : ''}
+                                      {f().whaleVwapSession.sellDistPct!.toFixed(2)}%)
+                                    </span>
+                                  </Show>
+                                </span>
+                              </div>
+                              <div class="wh-ctx-row dim num">
+                                <span>
+                                  Avg Order: B${formatTurnover(f().avgBuyUsd)} / S${formatTurnover(f().avgSellUsd)}
+                                </span>
+                                <Show when={f().sizeSkewLog2 !== undefined}>
+                                  <span classList={{ bull: f().sizeSkewLog2! >= 0, bear: f().sizeSkewLog2! < 0 }}>
+                                    skew {f().sizeSkewLog2! >= 0 ? '+' : ''}
+                                    {f().sizeSkewLog2!.toFixed(2)}
+                                  </span>
+                                </Show>
+                              </div>
+                            </div>
+
+                            <div class="wh-ctx-card">
+                              <div class="wh-ctx-title">
+                                <span>Tiered Flow ({ctxWin()}m Spot vs Perp)</span>
+                                <span class="num">${formatTurnover(f().totalUsd)}</span>
+                              </div>
+                              <div class="wh-ctx-grid">
+                                <For each={tierRows()}>
+                                  {([name, t]) => (
+                                    <div class="wh-ctx-row num">
+                                      <span class="dim">{name}</span>
+                                      <span classList={{ bull: t.netUsd >= 0, bear: t.netUsd < 0 }}>
+                                        {fmtSigned(t.netUsd)}
+                                        <Show when={t.nonZeroZ !== undefined}>
+                                          {' '}
+                                          <span class="wh-ctx-z" classList={{ bull: t.nonZeroZ! >= 0, bear: t.nonZeroZ! < 0 }}>
+                                            {t.nonZeroZ! >= 0 ? '+' : ''}
+                                            {t.nonZeroZ!.toFixed(1)}σ
+                                          </span>
+                                        </Show>
+                                      </span>
+                                    </div>
+                                  )}
+                                </For>
+                              </div>
+                            </div>
+                          </>
+                        )}
+                      </Show>
+
+                      <Show when={nlns()}>
+                        {(oi) => (
+                          <div class="wh-ctx-card">
+                            <div class="wh-ctx-title">
+                              <span>OI Attribution ({ctxWin()}m NL/NS)</span>
+                              <span
+                                class="wh-badge"
+                                classList={{
+                                  bull: oi().regime === 'long_buildup' || oi().regime === 'short_covering',
+                                  bear: oi().regime === 'short_buildup' || oi().regime === 'long_unwinding',
+                                }}
+                              >
+                                {REGIME_LABELS[oi().regime] ?? oi().regime}
+                              </span>
+                            </div>
+                            <div class="wh-ctx-grid num">
+                              <div class="wh-ctx-row">
+                                <span class="dim">New Longs</span>
+                                <span class="bull">+${formatTurnover(oi().newLongsUsd)}</span>
+                              </div>
+                              <div class="wh-ctx-row">
+                                <span class="dim">New Shorts</span>
+                                <span class="bear">+${formatTurnover(oi().newShortsUsd)}</span>
+                              </div>
+                              <div class="wh-ctx-row">
+                                <span class="dim">Shorts Closed</span>
+                                <span class="bull">-${formatTurnover(oi().shortsClosedUsd)}</span>
+                              </div>
+                              <div class="wh-ctx-row">
+                                <span class="dim">Longs Closed</span>
+                                <span class="bear">-${formatTurnover(oi().longsClosedUsd)}</span>
+                              </div>
+                            </div>
+                            <div class="wh-ctx-row dim num">
+                              <span>
+                                Net ΔOI {fmtSigned(oi().netOiChangeUsd)}
+                                <Show when={oi().netOiChangePct !== undefined}>
+                                  {' '}
+                                  ({oi().netOiChangePct! >= 0 ? '+' : ''}
+                                  {oi().netOiChangePct!.toFixed(2)}%)
+                                </Show>
+                              </span>
+                              <span>{oi().takerAttributedPct.toFixed(0)}% taker-backed</span>
+                            </div>
+                          </div>
+                        )}
+                      </Show>
+
+                      <Show when={depth()}>
+                        {(d) => (
+                          <div class="wh-ctx-card">
+                            <div class="wh-ctx-title">
+                              <span>Book Depth & LT (Spread {d().spreadBps.toFixed(2)}bp)</span>
+                              <span class="num">
+                                {d().historySamples} snaps ({Math.round(d().historySpanHours)}h)
+                              </span>
+                            </div>
+                            <For each={d().bands}>
+                              {(b) => {
+                                const pct = (b.imbalance * 100).toFixed(1);
+                                return (
+                                  <div class="wh-ctx-row num">
+                                    <span>
+                                      ±{(b.bandBp / 100).toFixed(1)}%
+                                      <Show when={b.coverage === 'falls_short'}>
+                                        <span
+                                          class="wh-ctx-warn"
+                                          data-tip={`Book only reaches -${b.bidReachBp.toFixed(0)}bp / +${b.askReachBp.toFixed(0)}bp`}
+                                        >
+                                          {' '}
+                                          !
+                                        </span>
+                                      </Show>
+                                    </span>
+                                    <span class="dim">
+                                      B${formatTurnover(b.bidUsd)} / A${formatTurnover(b.askUsd)}
+                                    </span>
+                                    <span classList={{ bull: b.imbalance >= 0, bear: b.imbalance < 0 }}>
+                                      {b.imbalance >= 0 ? '+' : ''}
+                                      {pct}%
+                                      <Show when={b.imbalancePctRank !== undefined}>
+                                        <span class="dim"> P{Math.round(b.imbalancePctRank!)}</span>
+                                      </Show>
+                                    </span>
+                                  </div>
+                                );
+                              }}
+                            </For>
+                            <div class="wh-ctx-row dim num">
+                              <span>LT skew</span>
+                              <span>
+                                <For each={d().lt}>
+                                  {(l, i) => (
+                                    <>
+                                      {i() > 0 ? ' · ' : ''}
+                                      {l.halfLifeBp}bp:{' '}
+                                      <span classList={{ bull: l.skew >= 0, bear: l.skew < 0 }}>
+                                        {l.skew >= 0 ? '+' : ''}
+                                        {(l.skew * 100).toFixed(0)}%
+                                      </span>
+                                    </>
+                                  )}
+                                </For>
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                      </Show>
+                    </div>
+                  );
+                }}
+              </Show>
             </div>
           </Show>
         </div>
-        <Show when={paused() && !hlView()}>
+        <Show when={paused() && drawerView() === 'feed'}>
           <div class="wh-paused">
             {tl('PAUSED')}
             {bufferedCount() > 0 ? ` +${bufferedCount()}` : ''}

@@ -13,11 +13,25 @@ import { useDismiss } from '../lib/dismiss';
 import { ExchangeLogo, exchangeOfVenue } from '../lib/exchanges';
 import { formatPrice, formatTurnover } from '../lib/format';
 import { tl } from '../lib/i18n';
+import { Icon } from '../lib/icons';
 import { tfMs } from '../lib/timeframes';
 import { formatClock } from '../lib/timezone';
-import { appendHlPositionLevels, clusterForChart, packWhaleFlow, type ChartWhaleItem } from '../lib/whale-detector';
 import {
+  buildChartLevels,
+  clusterForChart,
+  hlOrderTag,
+  isHlLevelConsumed,
+  layoutChartLevels,
+  packWhaleFlow,
+  priceToY,
+  type ChartWhaleItem,
+  type PlacedChartLevel,
+} from '../lib/whale-detector';
+import { Switch } from './controls';
+import {
+  fetchWhaleContext,
   fetchWhalePositions,
+  fetchWhaleSignals,
   holdWhaleBook,
   holdWhaleCoin,
   loadWhaleRange,
@@ -38,9 +52,12 @@ import {
   shortWallet,
   whaleVenueLabel,
   writeChartWhales,
+  type ActiveSlicerSignal,
   type ChartWhaleSettings,
+  type HlWhaleOrder,
   type HlWhalePosition,
   type HlWhaleSnapshot,
+  type WhaleContextSnapshot,
   type WhaleKind,
 } from '../lib/whale-types';
 import type { ChartPanelState } from '../workspace/model';
@@ -61,8 +78,10 @@ export interface WhaleChartProps {
   panel: ChartPanelState;
   replayAt: number | null;
   hovered: { index: number; x: number; y: number } | null;
-  /** Visible chart time range `[from, to]` (ms) from worker `viewPort` for past-candle history loading & clustering. */
-  range?: { from: number; to: number; axisX?: number } | null;
+  /** Visible chart time range `[from, to]` (ms) and price-scale anchors from worker `viewPort`. */
+  range?: { from: number; to: number; axisX?: number; p0?: number; p500?: number; p1000?: number } | null;
+  /** Price pane pixel bounds inside `box` for clipping labeled horizontal level lines. */
+  plot?: { left: number; right: number; top: number; bottom: number; axisLeft: boolean };
   box: HTMLDivElement;
   menu: boolean;
   onMenu(open: boolean): void;
@@ -82,9 +101,21 @@ export default function WhaleChart(props: WhaleChartProps) {
   );
   const [hlSnap, setHlSnap] = createSignal<HlWhaleSnapshot | null>(null);
   const [hlOpen, setHlOpen] = createSignal(false);
+  const [activeSlicers, setActiveSlicers] = createSignal<ActiveSlicerSignal[]>([]);
+  const [ctxSnap, setCtxSnap] = createSignal<WhaleContextSnapshot | null>(null);
+  const [consumedVer, setConsumedVer] = createSignal(0);
+  const [hoveredLevel, setHoveredLevel] = createSignal<{ level: PlacedChartLevel; x: number; y: number } | null>(null);
+  let exLo = Infinity;
+  let exHi = 0;
+  let consumedCount = 0;
   const settings = createMemo(() => readChartWhales(props.panel.whalesSettings));
   useDismiss(() => props.menu, () => props.onMenu(false));
   useDismiss(hlOpen, () => setHlOpen(false));
+  const menuAnchor = () => {
+    const b = props.box.closest('.chartcol')?.querySelector('.whales-btn')?.getBoundingClientRect();
+    const r = props.box.getBoundingClientRect();
+    return b && b.width > 0 ? { left: b.left, top: b.bottom + 4 } : { left: r.left + 12, top: r.top + 36 };
+  };
 
   // React to OS reduced-motion preference changes live without reload.
   createEffect(() => {
@@ -133,12 +164,63 @@ export default function WhaleChart(props: WhaleChartProps) {
     const load = () => {
       void fetchWhalePositions(c)
         .then((snap) => {
-          if (alive && snap && Array.isArray(snap.positions)) setHlSnap(snap);
+          if (alive && snap && Array.isArray(snap.positions)) {
+            exLo = Infinity;
+            exHi = 0;
+            consumedCount = 0;
+            setHlSnap(snap);
+          }
         })
         .catch(() => {});
     };
     load();
     const poll = setInterval(load, 45_000);
+    onCleanup(() => {
+      alive = false;
+      clearInterval(poll);
+    });
+  });
+
+  // Poll active server-detected TWAP slicers every 30s while whale marks are visible.
+  createEffect(() => {
+    const c = coin();
+    if (!props.marks) {
+      setActiveSlicers([]);
+      return;
+    }
+    let alive = true;
+    const load = () => {
+      void fetchWhaleSignals(c)
+        .then((res) => {
+          if (alive && Array.isArray(res?.slicers)) setActiveSlicers(res.slicers);
+        })
+        .catch(() => {});
+    };
+    load();
+    const poll = setInterval(load, 30_000);
+    onCleanup(() => {
+      alive = false;
+      clearInterval(poll);
+    });
+  });
+
+  // Poll Step-2 Whale Buy/Sell VWAP & context snapshot every 20s while VWAP overlay is active.
+  createEffect(() => {
+    const c = coin();
+    if (!props.marks || !settings().vwap) {
+      setCtxSnap(null);
+      return;
+    }
+    let alive = true;
+    const load = () => {
+      void fetchWhaleContext(c, 15)
+        .then((res) => {
+          if (alive && res?.coin === c) setCtxSnap(res);
+        })
+        .catch(() => {});
+    };
+    load();
+    const poll = setInterval(load, 20_000);
     onCleanup(() => {
       alive = false;
       clearInterval(poll);
@@ -151,6 +233,39 @@ export default function WhaleChart(props: WhaleChartProps) {
     const c = coin();
     const min = Math.max(settings().minUsd, 50_000);
     return snap.positions.filter((p) => p.coin === c && p.notionalUsd >= min && p.entryPx > 0);
+  });
+
+  const coinHlOrders = createMemo((): HlWhaleOrder[] => {
+    const snap = hlSnap();
+    if (!snap || !Array.isArray(snap.orders)) return [];
+    const c = coin();
+    const min = Math.max(settings().minUsd, 50_000);
+    return snap.orders.filter((o) => o.coin === c && o.usd >= min && o.price > 0);
+  });
+
+  // Track live price excursion since the last HL snapshot without triggering 30 Hz re-clustering:
+  // only bump `consumedVer` when an active liquidation or open-order level is newly swept.
+  createEffect(() => {
+    const q = lastPrice(props.panel.id)?.price;
+    if (!q || !Number.isFinite(q) || q <= 0) return;
+    if (!props.marks || !settings().hlLevels || props.replayAt !== null) return;
+    const pos = untrack(coinHlPositions);
+    const ord = untrack(coinHlOrders);
+    if (pos.length === 0 && ord.length === 0) return;
+    if (q < exLo) exLo = q;
+    if (q > exHi) exHi = q;
+    const ex = { lo: exLo, hi: exHi };
+    let hit = 0;
+    for (const p of pos) {
+      if (p.liquidationPx && isHlLevelConsumed(p.liquidationPx, p.side === 'long', ex)) hit += 1;
+    }
+    for (const o of ord) {
+      if (isHlLevelConsumed(o.price, o.price < q, ex)) hit += 1;
+    }
+    if (hit !== consumedCount) {
+      consumedCount = hit;
+      setConsumedVer((v) => v + 1);
+    }
   });
 
   const barMs = () => tfMs(timeframe());
@@ -227,7 +342,7 @@ export default function WhaleChart(props: WhaleChartProps) {
     const s = settings();
     // Read last price untracked so 30 Hz quote ticks never trigger full re-clustering or starve worker pushes.
     const anchorPrice = untrack(() => lastPrice(props.panel.id)?.price);
-    const base = clusterForChart(allEvents(), {
+    return clusterForChart(allEvents(), {
       market: market(),
       coin: coin(),
       scope: s.scope,
@@ -240,11 +355,53 @@ export default function WhaleChart(props: WhaleChartProps) {
       ripples: s.ripples,
       reducedMotion: reducedMotion(),
       visibleRange: props.range ?? null,
+      // Horizontal price levels (L2 walls, Whale VWAP, HL levels) render via the labeled overlay layer below.
+      excludeWalls: true,
     });
-    if (!s.hlLevels || props.replayAt !== null) return base;
-    const pos = coinHlPositions();
-    if (pos.length === 0) return base;
-    return appendHlPositionLevels(base, pos, { coin: coin(), minUsd: s.minUsd, anchorPrice });
+  });
+
+  const plotBounds = () =>
+    props.plot ?? {
+      left: 0,
+      right: props.range?.axisX ?? props.box?.clientWidth ?? 0,
+      top: 0,
+      bottom: Math.max(0, (props.box?.clientHeight ?? 0) - 26),
+      axisLeft: false,
+    };
+
+  const chartLevels = createMemo(() => {
+    if (!props.marks) return [];
+    const s = settings();
+    const anchorPrice = untrack(() => lastPrice(props.panel.id)?.price);
+    const priceDigits = anchorPrice && anchorPrice > 0 ? digitsFor(market(), anchorPrice) : undefined;
+    consumedVer();
+    const excursion = Number.isFinite(exLo) && exHi > 0 ? { lo: exLo, hi: exHi } : null;
+    return buildChartLevels({
+      coin: coin(),
+      market: market(),
+      scope: s.scope,
+      minUsd: s.minUsd,
+      anchorPrice,
+      priceDigits,
+      replayAt: props.replayAt,
+      events: allEvents(),
+      showWalls: s.walls && !s.hiddenKinds.has('wall'),
+      flow: ctxSnap()?.flow,
+      showVwap: s.vwap,
+      positions: coinHlPositions(),
+      orders: coinHlOrders(),
+      showHlLevels: s.hlLevels,
+      excursion,
+    });
+  });
+
+  const placedLevels = createMemo((): PlacedChartLevel[] => {
+    const lvls = chartLevels();
+    if (lvls.length === 0) return [];
+    const r = props.range;
+    if (!r || r.p0 === undefined || r.p500 === undefined || r.p1000 === undefined) return [];
+    const pb = plotBounds();
+    return layoutChartLevels(lvls, (p) => priceToY(p, r.p0!, r.p500!, r.p1000!), pb.top, pb.bottom, 18);
   });
 
   const scriptFlow = createMemo((): Float64Array | undefined => {
@@ -298,6 +455,8 @@ export default function WhaleChart(props: WhaleChartProps) {
 
   const hoveredItem = createMemo(() => {
     if (!props.marks) return null;
+    const lvl = hoveredLevel();
+    if (lvl) return { item: { event: lvl.level.event, events: [lvl.level.event] }, x: lvl.x, y: lvl.y };
     const h = props.hovered;
     if (!h) return null;
     const item = packed().items[h.index];
@@ -311,6 +470,7 @@ export default function WhaleChart(props: WhaleChartProps) {
       scope: patch.scope ?? cur.scope,
       walls: patch.walls ?? cur.walls,
       hlLevels: patch.hlLevels ?? cur.hlLevels,
+      vwap: patch.vwap ?? cur.vwap,
       ripples: patch.ripples ?? cur.ripples,
       hiddenKinds: patch.hiddenKinds ?? cur.hiddenKinds,
     };
@@ -325,9 +485,92 @@ export default function WhaleChart(props: WhaleChartProps) {
   };
 
   const digits = (price: number) => digitsFor(market(), price);
+  const toggleWalls = (on: boolean) => {
+    const nextHidden = new Set(settings().hiddenKinds);
+    if (on) nextHidden.delete('wall');
+    updateSettings({ walls: on, hiddenKinds: nextHidden });
+  };
+  const markKinds = ALL_WHALE_KINDS.filter((k) => k !== 'wall');
 
   return (
     <>
+      <Show when={props.marks && placedLevels().length > 0 && plotBounds().right - plotBounds().left > 40 && plotBounds().bottom - plotBounds().top > 20}>
+        {(() => {
+          const pb = () => plotBounds();
+          const pw = () => Math.max(0, pb().right - pb().left);
+          const ph = () => Math.max(0, pb().bottom - pb().top);
+          return (
+            <div
+              class="wh-levels"
+              style={{
+                left: `${pb().left}px`,
+                top: `${pb().top}px`,
+                width: `${pw()}px`,
+                height: `${ph()}px`,
+              }}
+            >
+              <svg class="wh-levels-svg" width={pw()} height={ph()} viewBox={`0 0 ${pw()} ${ph()}`}>
+                <For each={placedLevels()}>
+                  {(lvl) => {
+                    const y = () => lvl.rawY - pb().top;
+                    const py = () => lvl.pillY - pb().top;
+                    const on = () => hoveredLevel()?.level.id === lvl.id;
+                    const cls = () => `wh-lvl-line cat-${lvl.category} ${lvl.side === 'buy' ? 'bull' : 'bear'}${on() ? ' on' : ''}`;
+                    return (
+                      <>
+                        <Show when={lvl.category === 'wall'}>
+                          <rect
+                            class={`wh-lvl-band ${lvl.side === 'buy' ? 'bull' : 'bear'}${on() ? ' on' : ''}`}
+                            x={0}
+                            y={y() - (on() ? 3 : 2)}
+                            width={pw()}
+                            height={on() ? 6 : 4}
+                          />
+                        </Show>
+                        <line class={cls()} x1={0} y1={y()} x2={pw()} y2={y()} />
+                        <Show when={Math.abs(py() - y()) > 1.5}>
+                          <line
+                            class={cls()}
+                            x1={pb().axisLeft ? 10 : Math.max(0, pw() - 10)}
+                            y1={y()}
+                            x2={pb().axisLeft ? 4 : Math.max(0, pw() - 4)}
+                            y2={py()}
+                          />
+                        </Show>
+                      </>
+                    );
+                  }}
+                </For>
+              </svg>
+              <For each={placedLevels()}>
+                {(lvl) => {
+                  const on = () => hoveredLevel()?.level.id === lvl.id;
+                  const topPx = () => `${lvl.pillY - pb().top}px`;
+                  return (
+                    <div
+                      class={`wh-lvl-pill cat-${lvl.category}`}
+                      classList={{ bull: lvl.side === 'buy', bear: lvl.side === 'sell', on: on(), left: pb().axisLeft }}
+                      style={{ top: topPx() }}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onPointerEnter={() => {
+                        const x = pb().axisLeft ? pb().left + 120 : Math.max(pb().left + 12, pb().right - 270);
+                        setHoveredLevel({ level: lvl, x, y: lvl.pillY });
+                      }}
+                      onPointerLeave={() => {
+                        if (hoveredLevel()?.level.id === lvl.id) setHoveredLevel(null);
+                      }}
+                    >
+                      <span class="wh-lvl-tag">{lvl.tag}</span>
+                      <span class="wh-lvl-val num">{lvl.detail}</span>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+          );
+        })()}
+      </Show>
+
       <Show when={!hlOpen() && !props.menu ? hoveredItem() : null}>
         {(h) => {
           const ev = () => h().item.event;
@@ -337,8 +580,14 @@ export default function WhaleChart(props: WhaleChartProps) {
           const top = () => `${Math.max(6, Math.min(h().y - 24, (props.box?.clientHeight ?? 300) - 180))}px`;
           const badgeText = () => {
             const id = ev().id;
+            if (id.startsWith('wh-vwap:buy:')) return 'W BUY VWAP';
+            if (id.startsWith('wh-vwap:sell:')) return 'W SELL VWAP';
             if (id.startsWith('hl-entry:')) return 'HL ENTRY';
             if (id.startsWith('hl-liq:')) return 'HL LIQ';
+            if (id.startsWith('hl-order:')) {
+              const kindTag = id.split(':')[1]?.toUpperCase() || 'LIMIT';
+              return `HL ${kindTag}`;
+            }
             return `${KIND_SHORT[ev().kind]}${list().length > 1 ? ` ×${list().length}` : (ev().prints ?? 1) > 1 ? ` ×${ev().prints}` : ''}`;
           };
           return (
@@ -381,7 +630,7 @@ export default function WhaleChart(props: WhaleChartProps) {
                   )}
                 </Show>
                 <span class="dim">{tl('Time')}</span>
-                <span class="v num">{ev().at <= 1 ? tl('Live HL') : formatClock(ev().at)}</span>
+                <span class="v num">{ev().at <= 1 ? (ev().id.startsWith('wh-vwap:') ? tl('UTC Session') : tl('Live HL')) : formatClock(ev().at)}</span>
               </div>
               <Show when={ev().label}>{(lbl) => <div class="wh-tip-note">{lbl()}</div>}</Show>
               <Show when={list().length > 1}>
@@ -407,17 +656,42 @@ export default function WhaleChart(props: WhaleChartProps) {
         }}
       </Show>
 
-      <Show when={props.marks && settings().hlLevels && props.replayAt === null && coinHlPositions().length > 0}>
+      <Show
+        when={
+          props.marks &&
+          props.replayAt === null &&
+          ((settings().hlLevels && (coinHlPositions().length > 0 || coinHlOrders().length > 0)) || activeSlicers().length > 0)
+        }
+      >
         <div class="wh-hl-anchor" onPointerDown={(e) => e.stopPropagation()}>
-          <button
-            class="wh-hl-chip"
-            classList={{ on: hlOpen() }}
-            data-tip="Tracked Hyperliquid whale entry & liquidation levels"
-            onClick={() => setHlOpen((v) => !v)}
-          >
-            <span>HL</span>
-            <span class="num">{coinHlPositions().length}</span>
-          </button>
+          <Show when={activeSlicers().length > 0}>
+            <span
+              class="wh-twap-chip"
+              classList={{ bull: activeSlicers()[0]!.side === 'buy', bear: activeSlicers()[0]!.side === 'sell' }}
+              data-tip={activeSlicers()
+                .map(
+                  (s) =>
+                    `TWAP ${s.side.toUpperCase()} (${whaleVenueLabel(s.venue)}) · ~$${formatTurnover(s.clipUsd)}/${s.everyS}s · $${formatTurnover(s.rateUsdMin)}/m · ${Math.round(s.directionality * 100)}% (${Math.round(s.durationMin)}m)`,
+                )
+                .join(' | ')}
+            >
+              <span>TWAP</span>
+              <span class="num">
+                {activeSlicers()[0]!.side === 'buy' ? '▲' : '▼'} ${formatTurnover(activeSlicers()[0]!.rateUsdMin)}/m
+              </span>
+            </span>
+          </Show>
+          <Show when={settings().hlLevels && (coinHlPositions().length > 0 || coinHlOrders().length > 0)}>
+            <button
+              class="wh-hl-chip"
+              classList={{ on: hlOpen() }}
+              data-tip="Tracked Hyperliquid whale positions, liquidations & resting open orders"
+              onClick={() => setHlOpen((v) => !v)}
+            >
+              <span>HL</span>
+              <span class="num">{coinHlPositions().length + coinHlOrders().length}</span>
+            </button>
+          </Show>
           <Show when={hlOpen()}>
             <div class="wh-hl-pop">
               <div class="wh-menu-row">
@@ -456,6 +730,38 @@ export default function WhaleChart(props: WhaleChartProps) {
                     );
                   }}
                 </For>
+                <Show when={coinHlOrders().length > 0}>
+                  <div class="wh-hl-sec-head">
+                    <span>Resting Orders</span>
+                    <span class="num">{coinHlOrders().length}</span>
+                  </div>
+                  <For each={coinHlOrders().slice(0, 6)}>
+                    {(o) => {
+                      const isBuy = o.side === 'buy';
+                      const name = hlDisplayName(o.label, o.wallet);
+                      return (
+                        <div class="wh-hl-item">
+                          <div class="wh-hl-top">
+                            <span class="wh-badge" classList={{ bull: isBuy, bear: !isBuy }}>
+                              {hlOrderTag(o)}
+                            </span>
+                            <span class="wh-wallet" title={o.wallet}>
+                              {name}
+                            </span>
+                            <span class="num" style={{ 'margin-left': 'auto', 'font-weight': '600' }}>
+                              ${formatTurnover(o.usd)}
+                            </span>
+                          </div>
+                          <div class="wh-hl-sub num">
+                            <span class="wh-hl-sec">
+                              {isBuy ? 'Buy' : 'Sell'} @ {formatPrice(o.price, digits(o.price))}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    }}
+                  </For>
+                </Show>
               </div>
             </div>
           </Show>
@@ -463,66 +769,83 @@ export default function WhaleChart(props: WhaleChartProps) {
       </Show>
 
       <Show when={props.menu}>
-        <div class="wh-menu" onPointerDown={(e) => e.stopPropagation()}>
-          <div class="wh-menu-row">
-            <strong>{tl('Whale Watcher')}</strong>
-            <button
-              class="tb"
-              onClick={() => {
-                props.onMenu(false);
-                patchPanel(props.panel.id, { whales: false });
-              }}
-            >
-              {tl('Hide')}
-            </button>
-          </div>
-          <div class="wh-menu-row">
-            <span class="dim">{tl('Min size')}</span>
-            <select value={settings().minUsd} onChange={(e) => updateSettings({ minUsd: Number(e.currentTarget.value) })}>
-              <For each={MIN_PRESETS}>{(v) => <option value={v}>≥ ${formatTurnover(v)}</option>}</For>
-            </select>
-          </div>
-          <div class="wh-menu-row">
-            <span class="dim">{tl('Scope')}</span>
-            <span class="wh-seg">
-              <button classList={{ on: settings().scope === 'coin' }} onClick={() => updateSettings({ scope: 'coin' })}>
-                {coin()} all
-              </button>
-              <button classList={{ on: settings().scope === 'market' }} onClick={() => updateSettings({ scope: 'market' })}>
-                {tl('Market')}
-              </button>
-            </span>
-          </div>
-          <div class="wh-kinds">
-            <For each={ALL_WHALE_KINDS}>
-              {(k) => (
-                <label class="wh-check">
-                  <input type="checkbox" checked={!settings().hiddenKinds.has(k)} onChange={() => toggleKind(k)} />
-                  <span>{tl(KIND_LABEL[k])}</span>
-                </label>
-              )}
-            </For>
-          </div>
-          <label class="wh-check">
-            <input type="checkbox" checked={settings().walls} onChange={(e) => updateSettings({ walls: e.currentTarget.checked })} />
-            <span>{tl('Track L2 book walls & spoofs')}</span>
-          </label>
-          <label class="wh-check">
-            <input type="checkbox" checked={settings().hlLevels} onChange={(e) => updateSettings({ hlLevels: e.currentTarget.checked })} />
-            <span>{tl('Hyperliquid whale entry & liq levels')}</span>
-          </label>
-          <label class="wh-check">
-            <input type="checkbox" checked={settings().ripples} onChange={(e) => updateSettings({ ripples: e.currentTarget.checked })} />
-            <span>{tl('Live mega-whale ripples')}</span>
-          </label>
-          <div class="dim" style={{ 'font-size': '.6rem' }}>
-            {packed().items.length} marks plotted ({coin()})
-            <Show when={whaleHistoryLoading()}> · {tl('loading history…')}</Show>
-            <Show when={!whaleHistoryLoading() && whaleHistoryOldest[coin()]}>
-              {(oldest) => <> · {tl('since')} {formatClock(oldest())}</>}
-            </Show>
-          </div>
-        </div>
+        {(() => {
+          const at = menuAnchor();
+          const left = typeof window !== 'undefined' ? Math.max(8, Math.min(at.left, window.innerWidth - 272)) : at.left;
+          return (
+            <div class="wh-menu" style={{ left: `${left}px`, top: `${at.top}px` }} onPointerDown={(e) => e.stopPropagation()}>
+              <div class="wh-menu-row wh-menu-head">
+                <strong>{tl('Whale Watcher')}</strong>
+                <span class="wh-menu-head-right">
+                  <span class="wh-menu-state">{props.marks ? tl('On') : tl('Off')}</span>
+                  <Switch
+                    on={props.marks}
+                    label={tl('Turn Whale Watcher off on this chart')}
+                    onChange={() => {
+                      props.onMenu(false);
+                      patchPanel(props.panel.id, { whales: false });
+                    }}
+                  />
+                  <button class="iconbtn" aria-label={tl('Close settings')} onClick={() => props.onMenu(false)}>
+                    <Icon name="close" size={12} />
+                  </button>
+                </span>
+              </div>
+              <div class="wh-menu-row">
+                <span class="dim">{tl('Min size')}</span>
+                <select value={settings().minUsd} onChange={(e) => updateSettings({ minUsd: Number(e.currentTarget.value) })}>
+                  <For each={MIN_PRESETS}>{(v) => <option value={v}>≥ ${formatTurnover(v)}</option>}</For>
+                </select>
+              </div>
+              <div class="wh-menu-row">
+                <span class="dim">{tl('Scope')}</span>
+                <span class="wh-seg">
+                  <button classList={{ on: settings().scope === 'coin' }} onClick={() => updateSettings({ scope: 'coin' })}>
+                    {coin()} all
+                  </button>
+                  <button classList={{ on: settings().scope === 'market' }} onClick={() => updateSettings({ scope: 'market' })}>
+                    {tl('Market')}
+                  </button>
+                </span>
+              </div>
+              <div class="wh-menu-sec">{tl('Executed marks')}</div>
+              <div class="wh-kinds">
+                <For each={markKinds}>
+                  {(k) => (
+                    <label class="wh-check">
+                      <input type="checkbox" checked={!settings().hiddenKinds.has(k)} onChange={() => toggleKind(k)} />
+                      <span>{tl(KIND_LABEL[k])}</span>
+                    </label>
+                  )}
+                </For>
+              </div>
+              <div class="wh-menu-sec">{tl('Price level lines')}</div>
+              <label class="wh-check">
+                <input type="checkbox" checked={settings().vwap} onChange={(e) => updateSettings({ vwap: e.currentTarget.checked })} />
+                <span>{tl('Session Whale Buy/Sell VWAP')}</span>
+              </label>
+              <label class="wh-check">
+                <input type="checkbox" checked={settings().walls && !settings().hiddenKinds.has('wall')} onChange={(e) => toggleWalls(e.currentTarget.checked)} />
+                <span>{tl('L2 book Bid/Ask walls')}</span>
+              </label>
+              <label class="wh-check">
+                <input type="checkbox" checked={settings().hlLevels} onChange={(e) => updateSettings({ hlLevels: e.currentTarget.checked })} />
+                <span>{tl('Hyperliquid entries, liqs & orders')}</span>
+              </label>
+              <label class="wh-check">
+                <input type="checkbox" checked={settings().ripples} onChange={(e) => updateSettings({ ripples: e.currentTarget.checked })} />
+                <span>{tl('Live mega-whale ripples')}</span>
+              </label>
+              <div class="dim" style={{ 'font-size': '.6rem' }}>
+                {packed().items.length} marks · {placedLevels().length} lines ({coin()})
+                <Show when={whaleHistoryLoading()}> · {tl('loading history…')}</Show>
+                <Show when={!whaleHistoryLoading() && whaleHistoryOldest[coin()]}>
+                  {(oldest) => <> · {tl('since')} {formatClock(oldest())}</>}
+                </Show>
+              </div>
+            </div>
+          );
+        })()}
       </Show>
     </>
   );

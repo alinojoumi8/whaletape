@@ -49,9 +49,12 @@ mod telegram;
 mod trade_hub;
 mod trades;
 mod training;
+mod whale_brief;
+mod whale_context;
 mod whale_dex;
 mod whale_hyperliquid;
 mod whale_onchain;
+mod whale_signals;
 mod whales;
 mod workspaces;
 

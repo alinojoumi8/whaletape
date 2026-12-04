@@ -10,6 +10,8 @@ import {
   isStablecoinFlowFor,
   packWhaleFlags,
   shortWallet,
+  type FlowContextSnapshot,
+  type HlWhaleOrder,
   type HlWhalePosition,
   type WhaleEvent,
   type WhaleKind,
@@ -467,6 +469,8 @@ export interface ClusterOptions {
   reducedMotion?: boolean;
   /** Optional visible chart time range `[from, to]` (ms) so past-candle marks are never sliced away. */
   visibleRange?: { from: number; to: number } | null;
+  /** Skip `wall` marks in WASM output when horizontal levels render via the labeled overlay layer. */
+  excludeWalls?: boolean;
 }
 
 /** Coin-aware USD floor for triggering a live mega-whale chart ripple. */
@@ -487,7 +491,7 @@ export function packWhaleFlow(
   const buckets = new Map<number, [number, number]>();
   for (const ev of all) {
     if (ev.at <= 1 || !Number.isFinite(ev.usd) || ev.usd < opts.minUsd) continue;
-    if (ev.kind === 'wall' || ev.kind === 'spoof' || ev.kind === 'onchain_flow') continue;
+    if (ev.kind === 'wall' || ev.kind === 'spoof' || ev.kind === 'onchain_flow' || ev.kind === 'slicer') continue;
     if (opts.scope === 'market') {
       if (ev.market !== opts.market) continue;
     } else if (ev.coin !== opts.coin) {
@@ -532,6 +536,7 @@ export function clusterForChart(all: readonly WhaleEvent[], opts: ClusterOptions
     }
     if (ev.usd < opts.minUsd && !ev.id.startsWith('agg:')) continue;
     if (opts.hiddenKinds.has(ev.kind)) continue;
+    if (opts.excludeWalls && ev.kind === 'wall') continue;
     if (opts.replayAt !== null && ev.at >= opts.replayAt) continue;
     filtered.push(ev);
   }
@@ -662,22 +667,88 @@ export function clusterForChart(all: readonly WhaleEvent[], opts: ClusterOptions
   return { items: capped, flat };
 }
 
+export interface HlPriceExcursion {
+  /** Lowest price traded since the HL snapshot was taken. */
+  lo: number;
+  /** Highest price traded since the HL snapshot was taken. */
+  hi: number;
+  /** Cross-venue tolerance in basis points (default 5 bp). */
+  marginBp?: number;
+}
+
+/** Short semantic tag for a Hyperliquid resting/trigger order. */
+export function hlOrderTag(o: Pick<HlWhaleOrder, 'orderType' | 'isTrigger' | 'reduceOnly'>): string {
+  const t = (o.orderType ?? '').toLowerCase();
+  if (t.includes('take profit')) return 'TP';
+  if (t.includes('stop')) return 'SL';
+  if (o.isTrigger) return 'TRIG';
+  if (o.reduceOnly) return 'REDUCE';
+  return 'LIMIT';
+}
+
+/** Whether a Hyperliquid liquidation or resting order has already been swept by price since the snapshot. */
+export function isHlLevelConsumed(levelPrice: number, belowMark: boolean, excursion?: HlPriceExcursion | null): boolean {
+  if (!excursion || !Number.isFinite(levelPrice) || levelPrice <= 0) return false;
+  const margin = ((excursion.marginBp ?? 5) / 10_000) * levelPrice;
+  if (belowMark) {
+    return Number.isFinite(excursion.lo) && excursion.lo > 0 && excursion.lo <= levelPrice + margin;
+  }
+  return Number.isFinite(excursion.hi) && excursion.hi > 0 && excursion.hi >= levelPrice - margin;
+}
+
 /**
- * Append tracked Hyperliquid whale entry & liquidation horizontal level bands onto an
- * existing `clusterForChart` result without touching core engine/WASM bundles.
+ * Append tracked Hyperliquid whale entry, liquidation, and resting open-order horizontal
+ * level bands onto an existing `clusterForChart` result without touching core WASM bundles.
+ * Automatically filters levels swept since the snapshot (`excursion`) and annotates
+ * single-whale concentrated liquidation clusters (`◆`).
  */
 export function appendHlPositionLevels(
   packed: { items: ChartWhaleItem[]; flat: Float64Array },
   positions: readonly HlWhalePosition[],
-  opts: { coin: string; minUsd: number; anchorPrice?: number; maxPositions?: number },
+  opts: {
+    coin: string;
+    minUsd: number;
+    anchorPrice?: number;
+    maxPositions?: number;
+    orders?: readonly HlWhaleOrder[];
+    maxOrders?: number;
+    excursion?: HlPriceExcursion | null;
+  },
 ): { items: ChartWhaleItem[]; flat: Float64Array } {
   const maxPos = opts.maxPositions ?? 4;
+  const maxOrd = opts.maxOrders ?? 4;
   const minFloor = Math.max(opts.minUsd, 50_000);
   const top = positions
     .filter((p) => p.coin === opts.coin && p.notionalUsd >= minFloor && p.entryPx > 0)
     .sort((a, b) => b.notionalUsd - a.notionalUsd)
     .slice(0, maxPos);
-  if (top.length === 0) return packed;
+
+  const rawOrders = (opts.orders ?? [])
+    .filter((o) => o.coin === opts.coin && o.usd >= minFloor && o.price > 0)
+    .sort((a, b) => b.usd - a.usd);
+
+  if (top.length === 0 && rawOrders.length === 0) return packed;
+
+  // Compute ±15 bp liquidation cluster concentration so single-whale clusters get a `◆` flag.
+  const allCoinLiqs = positions.filter(
+    (p) => p.coin === opts.coin && p.liquidationPx !== null && Number.isFinite(p.liquidationPx) && p.liquidationPx > 0,
+  );
+  const liqConcentration = (pos: HlWhalePosition): string => {
+    const px = pos.liquidationPx!;
+    let clusterTotal = 0;
+    let count = 0;
+    for (const other of allCoinLiqs) {
+      if (other.side === pos.side && Math.abs(other.liquidationPx! - px) / px <= 0.0015) {
+        clusterTotal += other.notionalUsd;
+        count += 1;
+      }
+    }
+    if (clusterTotal <= 0) return '';
+    const share = pos.notionalUsd / clusterTotal;
+    if (count > 1 && share >= 0.5) return ` · ◆ ${Math.round(share * 100)}% of cluster`;
+    if (count === 1 && pos.notionalUsd >= 1_000_000) return ' · ◆ Single whale';
+    return '';
+  };
 
   const extra: ChartWhaleItem[] = [];
   for (const pos of top) {
@@ -709,8 +780,10 @@ export function appendHlPositionLevels(
       pos.liquidationPx !== null &&
       Number.isFinite(pos.liquidationPx) &&
       pos.liquidationPx > 0 &&
-      Math.abs(pos.liquidationPx - refPx) / refPx <= 0.35
+      Math.abs(pos.liquidationPx - refPx) / refPx <= 0.35 &&
+      !isHlLevelConsumed(pos.liquidationPx, pos.side === 'long', opts.excursion)
     ) {
+      const conc = liqConcentration(pos);
       const liqEv: WhaleEvent = {
         id: `hl-liq:${pos.wallet}:${pos.coin}`,
         at: 1,
@@ -724,11 +797,49 @@ export function appendHlPositionLevels(
         usd: pos.notionalUsd,
         qty: Math.abs(pos.sizeCoins),
         wallet: pos.wallet,
-        label: `HL ${dir} Liq · ${who} · Entry ${formatPrice(pos.entryPx)}${levStr ? ` · ${levStr}` : ''}`,
+        label: `HL ${dir} Liq · ${who} · Entry ${formatPrice(pos.entryPx)}${levStr ? ` · ${levStr}` : ''}${conc}`,
       };
       extra.push({ event: liqEv, events: [liqEv] });
     }
   }
+
+  // Append top resting Hyperliquid whale open orders (limit / TP / SL) within ±25% of reference price.
+  const refPx = opts.anchorPrice && opts.anchorPrice > 0 ? opts.anchorPrice : top[0]?.entryPx ?? 0;
+  let addedOrders = 0;
+  const seenOrderKeys = new Set<string>();
+  for (const o of rawOrders) {
+    if (addedOrders >= maxOrd) break;
+    if (refPx > 0 && Math.abs(o.price - refPx) / refPx > 0.25) continue;
+    const belowMark = refPx > 0 ? o.price < refPx : o.side === 'buy';
+    if (isHlLevelConsumed(o.price, belowMark, opts.excursion)) continue;
+    const key = `${o.side}:${Math.round(o.price * 100)}`;
+    if (seenOrderKeys.has(key)) continue;
+    seenOrderKeys.add(key);
+    addedOrders += 1;
+
+    const short = shortWallet(o.wallet);
+    const who = o.label && o.label !== short && !o.label.startsWith('HL Whale ') ? o.label : short;
+    const tag = hlOrderTag(o);
+    const dir = o.side === 'buy' ? 'Buy' : 'Sell';
+    const ordEv: WhaleEvent = {
+      id: `hl-order:${tag.toLowerCase()}:${o.wallet}:${o.coin}:${Math.round(o.price * 100)}`,
+      at: 1,
+      coin: o.coin,
+      market: `hyperliquid-perp:${o.coin}USD`,
+      venue: 'hyperliquid-perp',
+      marketKind: 'perp',
+      kind: 'wall',
+      side: o.side,
+      price: o.price,
+      usd: o.usd,
+      qty: o.usd / o.price,
+      wallet: o.wallet,
+      label: `HL ${tag} ${dir} · ${who} · $${formatTurnover(o.usd)}`,
+    };
+    extra.push({ event: ordEv, events: [ordEv] });
+  }
+
+  if (extra.length === 0) return packed;
 
   const baseLen = packed.items.length;
   const items = [...packed.items, ...extra];
@@ -746,4 +857,424 @@ export function appendHlPositionLevels(
     flat[o + 5] = idx;
   }
   return { items, flat };
+}
+
+/**
+ * Append UTC session Whale Buy VWAP & Whale Sell VWAP horizontal level bands onto an
+ * existing packed mark set so traders see at a glance whether whales are in profit or underwater.
+ */
+export function appendWhaleVwapLevels(
+  packed: { items: ChartWhaleItem[]; flat: Float64Array },
+  flow: FlowContextSnapshot | null | undefined,
+  opts: { coin: string; anchorPrice?: number },
+): { items: ChartWhaleItem[]; flat: Float64Array } {
+  if (!flow || flow.coin !== opts.coin) return packed;
+  const sess = flow.whaleVwapSession;
+  const refPx = opts.anchorPrice && opts.anchorPrice > 0 ? opts.anchorPrice : flow.price ?? 0;
+  const extra: ChartWhaleItem[] = [];
+
+  if (
+    sess.buyVwap &&
+    Number.isFinite(sess.buyVwap) &&
+    sess.buyVwap > 0 &&
+    sess.buyUsd > 0 &&
+    (refPx <= 0 || Math.abs(sess.buyVwap - refPx) / refPx <= 0.3)
+  ) {
+    const dist =
+      sess.buyDistPct !== undefined
+        ? ` · ${sess.buyDistPct >= 0 ? '+' : ''}${sess.buyDistPct.toFixed(2)}% ${sess.buyDistPct >= 0 ? 'in profit' : 'underwater'}`
+        : '';
+    const ev: WhaleEvent = {
+      id: `wh-vwap:buy:${opts.coin}`,
+      at: 1,
+      coin: opts.coin,
+      market: `multi:${opts.coin}USDT`,
+      venue: 'multi',
+      marketKind: 'perp',
+      kind: 'wall',
+      side: 'buy',
+      price: sess.buyVwap,
+      usd: sess.buyUsd,
+      qty: sess.buyCoins,
+      label: `Session Whale Buy VWAP${dist} · $${formatTurnover(sess.buyUsd)} bought`,
+    };
+    extra.push({ event: ev, events: [ev] });
+  }
+
+  if (
+    sess.sellVwap &&
+    Number.isFinite(sess.sellVwap) &&
+    sess.sellVwap > 0 &&
+    sess.sellUsd > 0 &&
+    (refPx <= 0 || Math.abs(sess.sellVwap - refPx) / refPx <= 0.3)
+  ) {
+    const dist =
+      sess.sellDistPct !== undefined
+        ? ` · ${sess.sellDistPct >= 0 ? '+' : ''}${sess.sellDistPct.toFixed(2)}% ${sess.sellDistPct >= 0 ? 'in profit' : 'underwater'}`
+        : '';
+    const ev: WhaleEvent = {
+      id: `wh-vwap:sell:${opts.coin}`,
+      at: 1,
+      coin: opts.coin,
+      market: `multi:${opts.coin}USDT`,
+      venue: 'multi',
+      marketKind: 'perp',
+      kind: 'wall',
+      side: 'sell',
+      price: sess.sellVwap,
+      usd: sess.sellUsd,
+      qty: sess.sellCoins,
+      label: `Session Whale Sell VWAP${dist} · $${formatTurnover(sess.sellUsd)} sold`,
+    };
+    extra.push({ event: ev, events: [ev] });
+  }
+
+  if (extra.length === 0) return packed;
+  const baseLen = packed.items.length;
+  const items = [...packed.items, ...extra];
+  const flat = new Float64Array(items.length * 6);
+  flat.set(packed.flat);
+  for (let i = 0; i < extra.length; i++) {
+    const idx = baseLen + i;
+    const e = extra[i]!.event;
+    const o = idx * 6;
+    flat[o] = e.at;
+    flat[o + 1] = e.price;
+    flat[o + 2] = 0;
+    flat[o + 3] = e.usd;
+    flat[o + 4] = packWhaleFlags('wall', e.side, e.venue, 1);
+    flat[o + 5] = idx;
+  }
+  return { items, flat };
+}
+
+export type ChartLevelCategory = 'vwap' | 'wall' | 'hl_entry' | 'hl_liq' | 'hl_order';
+
+export interface ChartLevelLine {
+  id: string;
+  category: ChartLevelCategory;
+  side: WhaleSide;
+  price: number;
+  usd: number;
+  /** Unmistakable short tag shown on the chart pill (e.g. `W BUY VWAP`, `BID WALL`, `HL SHORT`, `HL LIQ ◆`, `HL TP`). */
+  tag: string;
+  /** Short secondary readout in the pill (exact price for VWAP, `$USD` notional for walls/HL levels). */
+  detail: string;
+  /** Underlying event powering the full hover tooltip. */
+  event: WhaleEvent;
+}
+
+export interface PlacedChartLevel extends ChartLevelLine {
+  /** Exact price-axis CSS Y coordinate for the horizontal line. */
+  rawY: number;
+  /** De-collided CSS Y coordinate for the right-edge label pill. */
+  pillY: number;
+}
+
+/** Map a price to CSS pixel Y inside the chart box from worker `price_at(0/500/1000)` (linear, log, and inverted). */
+export function priceToY(price: number, p0: number, p500: number, p1000: number): number | null {
+  if (!Number.isFinite(price) || !Number.isFinite(p0) || !Number.isFinite(p500) || !Number.isFinite(p1000)) return null;
+  const log = p0 > 0 && p1000 > 0 && Math.abs(p500 - (p0 + p1000) / 2) > Math.abs(p0 - p1000) * 1e-4;
+  if (log && price <= 0) return null;
+  const f = (p: number) => (log ? Math.log(p) : p);
+  const denom = f(p0) - f(p1000);
+  if (!Number.isFinite(denom) || Math.abs(denom) < 1e-12) return null;
+  const y = ((f(p0) - f(price)) / denom) * 1000;
+  return Number.isFinite(y) ? y : null;
+}
+
+/**
+ * Build the clearly categorized, bounded set of labeled horizontal chart level lines:
+ *  - UTC session Whale Buy / Sell VWAP (`W BUY VWAP` / `W SELL VWAP`)
+ *  - Top L2 orderbook resting Bid / Ask walls (`BID WALL` / `ASK WALL`, capped per side)
+ *  - Optional Hyperliquid whale entries, liquidations & resting orders (`HL LONG/SHORT`, `HL LIQ`, `HL LIMIT/TP/SL`)
+ */
+export function buildChartLevels(opts: {
+  coin: string;
+  market: string;
+  scope: 'market' | 'coin';
+  minUsd: number;
+  anchorPrice?: number;
+  priceDigits?: number;
+  replayAt: number | null;
+  /** Events stream used to extract latest L2 resting walls. */
+  events: readonly WhaleEvent[];
+  showWalls: boolean;
+  maxWallsPerSide?: number;
+  flow?: FlowContextSnapshot | null;
+  showVwap: boolean;
+  positions?: readonly HlWhalePosition[];
+  orders?: readonly HlWhaleOrder[];
+  showHlLevels: boolean;
+  excursion?: HlPriceExcursion | null;
+  maxHlPositions?: number;
+  maxHlOrders?: number;
+}): ChartLevelLine[] {
+  const out: ChartLevelLine[] = [];
+  const refPx = opts.anchorPrice && opts.anchorPrice > 0 ? opts.anchorPrice : opts.flow?.price ?? 0;
+
+  // 1. Session Whale Buy / Sell VWAP
+  if (opts.showVwap && opts.replayAt === null && opts.flow && opts.flow.coin === opts.coin) {
+    const sess = opts.flow.whaleVwapSession;
+    const pushVwap = (side: WhaleSide, vw: number | undefined, usd: number, coins: number, distPct: number | undefined) => {
+      if (!vw || !Number.isFinite(vw) || vw <= 0 || usd <= 0) return;
+      if (refPx > 0 && Math.abs(vw - refPx) / refPx > 0.3) return;
+      const dist =
+        distPct !== undefined ? ` · ${distPct >= 0 ? '+' : ''}${distPct.toFixed(2)}% ${distPct >= 0 ? 'in profit' : 'underwater'}` : '';
+      const ev: WhaleEvent = {
+        id: `wh-vwap:${side}:${opts.coin}`,
+        at: 1,
+        coin: opts.coin,
+        market: `multi:${opts.coin}USDT`,
+        venue: 'multi',
+        marketKind: 'perp',
+        kind: 'wall',
+        side,
+        price: vw,
+        usd,
+        qty: coins,
+        label: `Session Whale ${side === 'buy' ? 'Buy' : 'Sell'} VWAP${dist} · $${formatTurnover(usd)} ${side === 'buy' ? 'bought' : 'sold'}`,
+      };
+      out.push({
+        id: ev.id,
+        category: 'vwap',
+        side,
+        price: vw,
+        usd,
+        tag: side === 'buy' ? 'W BUY VWAP' : 'W SELL VWAP',
+        detail: formatPrice(vw, opts.priceDigits),
+        event: ev,
+      });
+    };
+    pushVwap('buy', sess.buyVwap, sess.buyUsd, sess.buyCoins, sess.buyDistPct);
+    pushVwap('sell', sess.sellVwap, sess.sellUsd, sess.sellCoins, sess.sellDistPct);
+  }
+
+  // 2. Top L2 Orderbook Bid / Ask Walls (strictly recent, deduplicated, capped per side)
+  if (opts.showWalls) {
+    const maxPerSide = opts.maxWallsPerSide ?? 2;
+    const latest = new Map<string, WhaleEvent>();
+    for (const ev of opts.events) {
+      if (ev.kind !== 'wall') continue;
+      if (ev.id.startsWith('hl-') || ev.id.startsWith('wh-vwap:')) continue;
+      if (opts.scope === 'market') {
+        if (ev.market !== opts.market) continue;
+      } else if (ev.coin !== opts.coin) {
+        continue;
+      }
+      if (ev.usd < opts.minUsd) continue;
+      if (opts.replayAt !== null && ev.at >= opts.replayAt) continue;
+      if (refPx > 0 && Math.abs(ev.price - refPx) / refPx > 0.12) continue;
+      const k = `${ev.side}:${ev.price}`;
+      const prev = latest.get(k);
+      if (!prev || ev.at >= prev.at) latest.set(k, ev);
+    }
+    for (const side of ['buy', 'sell'] as const) {
+      const top = [...latest.values()]
+        .filter((e) => e.side === side)
+        .sort((a, b) => b.usd - a.usd)
+        .slice(0, maxPerSide);
+      for (const w of top) {
+        out.push({
+          id: `lvl-wall:${side}:${w.price}`,
+          category: 'wall',
+          side,
+          price: w.price,
+          usd: w.usd,
+          tag: side === 'buy' ? 'BID WALL' : 'ASK WALL',
+          detail: `$${formatTurnover(w.usd)}`,
+          event: w,
+        });
+      }
+    }
+  }
+
+  // 3. Opt-in Hyperliquid Whale Entries, Liquidations & Resting Open Orders
+  if (opts.showHlLevels && opts.replayAt === null) {
+    const positions = opts.positions ?? [];
+    const orders = opts.orders ?? [];
+    const minFloor = Math.max(opts.minUsd, 50_000);
+    const maxPos = opts.maxHlPositions ?? 2;
+    const maxOrd = opts.maxHlOrders ?? 2;
+    const top = positions
+      .filter((p) => p.coin === opts.coin && p.notionalUsd >= minFloor && p.entryPx > 0)
+      .sort((a, b) => b.notionalUsd - a.notionalUsd)
+      .slice(0, maxPos);
+
+    const allCoinLiqs = positions.filter(
+      (p) => p.coin === opts.coin && p.liquidationPx !== null && Number.isFinite(p.liquidationPx) && p.liquidationPx > 0,
+    );
+    const liqConc = (pos: HlWhalePosition): { note: string; concentrated: boolean } => {
+      const px = pos.liquidationPx!;
+      let total = 0;
+      let count = 0;
+      for (const other of allCoinLiqs) {
+        if (other.side === pos.side && Math.abs(other.liquidationPx! - px) / px <= 0.0015) {
+          total += other.notionalUsd;
+          count += 1;
+        }
+      }
+      if (total <= 0) return { note: '', concentrated: false };
+      const share = pos.notionalUsd / total;
+      if (count > 1 && share >= 0.5) return { note: ` · ◆ ${Math.round(share * 100)}% of cluster`, concentrated: true };
+      if (count === 1 && pos.notionalUsd >= 1_000_000) return { note: ' · ◆ Single whale', concentrated: true };
+      return { note: '', concentrated: false };
+    };
+
+    for (const pos of top) {
+      const short = shortWallet(pos.wallet);
+      const who = pos.label && pos.label !== short && !pos.label.startsWith('HL Whale ') ? pos.label : short;
+      const dir = pos.side === 'long' ? 'Long' : 'Short';
+      const pnlSign = pos.unrealizedPnl >= 0 ? '+' : '-';
+      const pnlStr = `${pnlSign}$${formatTurnover(Math.abs(pos.unrealizedPnl))}`;
+      const levStr = pos.leverage != null && pos.leverage > 0 ? `${pos.leverage.toFixed(1)}x` : '';
+      const entryEv: WhaleEvent = {
+        id: `hl-entry:${pos.wallet}:${pos.coin}`,
+        at: 1,
+        coin: pos.coin,
+        market: `hyperliquid-perp:${pos.coin}USD`,
+        venue: 'hyperliquid-perp',
+        marketKind: 'perp',
+        kind: 'wall',
+        side: pos.side === 'long' ? 'buy' : 'sell',
+        price: pos.entryPx,
+        usd: pos.notionalUsd,
+        qty: Math.abs(pos.sizeCoins),
+        wallet: pos.wallet,
+        label: `HL ${dir} Entry · ${who}${levStr ? ` · ${levStr}` : ''} · uPnL ${pnlStr}`,
+      };
+      out.push({
+        id: entryEv.id,
+        category: 'hl_entry',
+        side: entryEv.side,
+        price: pos.entryPx,
+        usd: pos.notionalUsd,
+        tag: pos.side === 'long' ? 'HL LONG' : 'HL SHORT',
+        detail: `$${formatTurnover(pos.notionalUsd)}`,
+        event: entryEv,
+      });
+
+      const liqRef = refPx > 0 ? refPx : pos.entryPx;
+      if (
+        pos.liquidationPx !== null &&
+        Number.isFinite(pos.liquidationPx) &&
+        pos.liquidationPx > 0 &&
+        Math.abs(pos.liquidationPx - liqRef) / liqRef <= 0.25 &&
+        !isHlLevelConsumed(pos.liquidationPx, pos.side === 'long', opts.excursion)
+      ) {
+        const conc = liqConc(pos);
+        const liqEv: WhaleEvent = {
+          id: `hl-liq:${pos.wallet}:${pos.coin}`,
+          at: 1,
+          coin: pos.coin,
+          market: `hyperliquid-perp:${pos.coin}USD`,
+          venue: 'hyperliquid-perp',
+          marketKind: 'perp',
+          kind: 'wall',
+          side: pos.side === 'long' ? 'sell' : 'buy',
+          price: pos.liquidationPx,
+          usd: pos.notionalUsd,
+          qty: Math.abs(pos.sizeCoins),
+          wallet: pos.wallet,
+          label: `HL ${dir} Liq · ${who} · Entry ${formatPrice(pos.entryPx)}${levStr ? ` · ${levStr}` : ''}${conc.note}`,
+        };
+        out.push({
+          id: liqEv.id,
+          category: 'hl_liq',
+          side: liqEv.side,
+          price: pos.liquidationPx,
+          usd: pos.notionalUsd,
+          tag: conc.concentrated ? 'HL LIQ ◆' : 'HL LIQ',
+          detail: `$${formatTurnover(pos.notionalUsd)}`,
+          event: liqEv,
+        });
+      }
+    }
+
+    const ordRef = refPx > 0 ? refPx : top[0]?.entryPx ?? 0;
+    const rawOrders = orders
+      .filter((o) => o.coin === opts.coin && o.usd >= minFloor && o.price > 0)
+      .sort((a, b) => b.usd - a.usd);
+    let added = 0;
+    const seen = new Set<string>();
+    for (const o of rawOrders) {
+      if (added >= maxOrd) break;
+      if (ordRef > 0 && Math.abs(o.price - ordRef) / ordRef > 0.2) continue;
+      const belowMark = ordRef > 0 ? o.price < ordRef : o.side === 'buy';
+      if (isHlLevelConsumed(o.price, belowMark, opts.excursion)) continue;
+      const k = `${o.side}:${Math.round(o.price * 100)}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      added += 1;
+      const short = shortWallet(o.wallet);
+      const who = o.label && o.label !== short && !o.label.startsWith('HL Whale ') ? o.label : short;
+      const tag = hlOrderTag(o);
+      const dir = o.side === 'buy' ? 'Buy' : 'Sell';
+      const ordEv: WhaleEvent = {
+        id: `hl-order:${tag.toLowerCase()}:${o.wallet}:${o.coin}:${Math.round(o.price * 100)}`,
+        at: 1,
+        coin: o.coin,
+        market: `hyperliquid-perp:${o.coin}USD`,
+        venue: 'hyperliquid-perp',
+        marketKind: 'perp',
+        kind: 'wall',
+        side: o.side,
+        price: o.price,
+        usd: o.usd,
+        qty: o.usd / o.price,
+        wallet: o.wallet,
+        label: `HL ${tag} ${dir} · ${who} · $${formatTurnover(o.usd)}`,
+      };
+      out.push({
+        id: ordEv.id,
+        category: 'hl_order',
+        side: o.side,
+        price: o.price,
+        usd: o.usd,
+        tag: `HL ${tag}`,
+        detail: `$${formatTurnover(o.usd)}`,
+        event: ordEv,
+      });
+    }
+  }
+
+  return out;
+}
+
+/** Project level lines into `[top..bottom]` CSS Y coordinates and de-collide right-edge label pills. */
+export function layoutChartLevels(
+  levels: readonly ChartLevelLine[],
+  yOf: (price: number) => number | null,
+  top: number,
+  bottom: number,
+  minGap = 18,
+): PlacedChartLevel[] {
+  const pad = 8;
+  const lo = top + pad;
+  const hi = bottom - pad;
+  if (!(hi > lo)) return [];
+  const placed: PlacedChartLevel[] = [];
+  for (const l of levels) {
+    const rawY = yOf(l.price);
+    if (rawY === null || rawY < top + 2 || rawY > bottom - 2) continue;
+    placed.push({ ...l, rawY, pillY: Math.max(lo, Math.min(hi, rawY)) });
+  }
+  placed.sort((a, b) => a.rawY - b.rawY);
+  // Forward pass: push overlapping pills downward.
+  for (let i = 1; i < placed.length; i++) {
+    const prev = placed[i - 1]!;
+    const cur = placed[i]!;
+    if (cur.pillY < prev.pillY + minGap) cur.pillY = prev.pillY + minGap;
+  }
+  // Backward pass: keep the stack inside the plot bottom.
+  if (placed.length > 0 && placed[placed.length - 1]!.pillY > hi) {
+    placed[placed.length - 1]!.pillY = hi;
+    for (let i = placed.length - 2; i >= 0; i--) {
+      const next = placed[i + 1]!;
+      const cur = placed[i]!;
+      if (cur.pillY > next.pillY - minGap) cur.pillY = next.pillY - minGap;
+    }
+    if (placed[0]!.pillY < lo) placed[0]!.pillY = lo;
+  }
+  return placed;
 }

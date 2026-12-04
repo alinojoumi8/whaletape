@@ -244,6 +244,43 @@ impl LongShort {
         Ok(answer.send(headers))
     }
 
+    /// Return the latest composite Long/Short ratio point for `(coin, period)`, reusing
+    /// the 60s singleflight cache so brief/MCP callers never amplify upstream requests.
+    pub async fn latest_composite(&self, coin: &str, period: &str, catalog: &crate::catalog::Catalog) -> Option<Value> {
+        if !is_valid_coin(coin) {
+            return None;
+        }
+        let p = Period::parse(period)?;
+        if !catalog.lists_coin(coin).await {
+            return None;
+        }
+        let key = (coin.to_string(), p.as_str().to_string());
+        let answer = if let Some(hit) = self.get_fresh(&key).await {
+            hit
+        } else {
+            let gate = self.key_lock(&key).await;
+            let _guard = gate.lock().await;
+            if let Some(hit) = self.get_fresh(&key).await {
+                hit
+            } else {
+                let (okx, bybit, bitget, binance) = tokio::join!(
+                    fetch_okx(&self.http, coin, p),
+                    fetch_bybit(&self.http, coin, p),
+                    fetch_bitget(&self.http, coin, p),
+                    fetch_binance(&self.http, coin, p),
+                );
+                let payload = assemble_response(coin, p, now_ms(), vec![okx, bybit, bitget, binance]);
+                let bytes = serde_json::to_vec(&payload).ok()?;
+                let ans = Answer::new(bytes);
+                let mut cache = self.cache.lock().await;
+                insert_bounded(&mut cache, key, ans.clone(), CACHE_TTL, MAX_CACHE_KEYS);
+                ans
+            }
+        };
+        let parsed: Value = serde_json::from_slice(answer.plain_bytes()).ok()?;
+        parsed.get("composite")?.as_array()?.last().cloned()
+    }
+
     async fn get_fresh(&self, key: &(String, String)) -> Option<Answer> {
         let cache = self.cache.lock().await;
         cache.get(key).filter(|a| a.at.elapsed() < CACHE_TTL).cloned()

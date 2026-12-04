@@ -400,10 +400,13 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   const heatOn = () => props.panel.heat === true && !props.training && !tpoShown() && !footprintOn() && !isRatio(market()) && !forceFlatRenderer();
   const [whaleMenu, setWhaleMenu] = createSignal(false);
   const whalesOn = () => props.panel.whales === true && !props.training && !isRatio(market());
+  createEffect(() => {
+    if (!whalesOn()) setWhaleMenu(false);
+  });
   const whaleScriptOn = () => !props.training && !isRatio(market()) && formulaRuns(props.panel.studies).some((f) => /\bwhale_(?:buy|sell)\b/.test(f.source));
   const lsAvail = () => !isRatio(market()) && !market().startsWith('index:');
   const lsOn = () => props.panel.lsRatio === true && !props.training && lsAvail();
-  const [lsRange, setLsRange] = createSignal<{ from: number; to: number; axisX?: number } | null>(null);
+  const [lsRange, setLsRange] = createSignal<{ from: number; to: number; axisX?: number; p0?: number; p500?: number; p1000?: number } | null>(null);
   const lineOn = () => props.panel.line === true && !tpoShown() && !footprintOn();
   /** What the chart draws its bars as. TPO is one type: its period is picked in its quick settings. */
   const chartType = () => (tpoShown() ? 'tpo' : footprintOn() ? 'footprint' : lineOn() ? 'line' : 'candles');
@@ -1083,7 +1086,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   createEffect(() => {
     if (!lsOn() && !whalesOn() && !whaleScriptOn()) return void setLsRange(null);
     const ch = new MessageChannel();
-    ch.port2.onmessage = (e: MessageEvent<{ from: number; to: number; axisX?: number } | null>) => setLsRange(e.data);
+    ch.port2.onmessage = (e: MessageEvent<{ from: number; to: number; axisX?: number; p0?: number; p500?: number; p1000?: number } | null>) => setLsRange(e.data);
     send({ t: 'viewPort', id: sid, port: ch.port1 }, [ch.port1]);
     onCleanup(() => {
       ch.port2.close();
@@ -1744,7 +1747,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   const toggleMax = (group: string) => patchPanel(id, { paneMax: props.panel.paneMax === group ? undefined : group, paneShut: undefined });
 
   /** What the legend holds under its arrow: every row, the lower panes' too, as one handle folds them all. */
-  const folded = () => layers().length + studies().length;
+  const folded = () => layers().length + studies().length + (whalesOn() ? 1 : 0);
 
   /** Whether the legend writes this part (Settings → General → Chart legend). */
   const shows = (part: string) => doc.theme[part] !== '0';
@@ -1932,7 +1935,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
               <span class="tb-word">{tl('Heatmap')}</span>
             </button>
           </Show>
-          <button class="tb" classList={{ on: whalesOn() }} data-tip="Whale Watcher overlay" onPointerDown={(e) => e.stopPropagation()} onClick={() => (whalesOn() ? setWhaleMenu((v) => !v) : patchPanel(id, { whales: true }))}>
+          <button class="tb whales-btn" classList={{ on: whalesOn() }} data-tip="Whale Watcher overlay — click to toggle on or open settings" onPointerDown={(e) => e.stopPropagation()} onClick={() => (whalesOn() ? setWhaleMenu((v) => !v) : patchPanel(id, { whales: true }))}>
             <Icon name="droplet" size={13} />
             <span class="tb-word">{tl('Whales')}</span>
           </button>
@@ -2362,7 +2365,19 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
             <Heatmap sid={sid} panel={props.panel} gl={chart.gl} box={box} menu={heatMenu()} onMenu={setHeatMenu} finger={fingerCursor()} />
           </Show>
           <Show when={whalesOn() || whaleScriptOn()}>
-            <WhaleChart sid={sid} panel={props.panel} replayAt={replayAt()} hovered={legend()?.whale ?? null} range={lsRange()} box={box} menu={whaleMenu()} onMenu={setWhaleMenu} marks={whalesOn()} script={whaleScriptOn()} />
+            <WhaleChart
+              sid={sid}
+              panel={props.panel}
+              replayAt={replayAt()}
+              hovered={legend()?.whale ?? null}
+              range={lsRange()}
+              plot={{ left: plotLeft(), right: plotRight(), top: priceTop(), bottom: priceBottom(), axisLeft: props.panel.axisLeft === true }}
+              box={box}
+              menu={whaleMenu()}
+              onMenu={setWhaleMenu}
+              marks={whalesOn()}
+              script={whaleScriptOn()}
+            />
           </Show>
           <Show when={hoveredCell()}>
             {(h) => (
@@ -2476,6 +2491,21 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
             </div>
             <Show when={!props.panel.legendShut}>
               <For each={layers()}>{(layer) => <LayerRow label={named(layerLabel(layer.id, layer.label))} off={hidden().has(layer.id)} onToggle={() => toggleLayer(layer.id)} onRemove={() => removeLayer(layer.id)} onSettings={() => editStudy(layer.id)} />}</For>
+              <Show when={whalesOn()}>
+                <LayerRow
+                  label={tl('Whale Watcher')}
+                  off={false}
+                  onToggle={() => {
+                    setWhaleMenu(false);
+                    patchPanel(id, { whales: false });
+                  }}
+                  onSettings={() => setWhaleMenu((v) => !v)}
+                  onRemove={() => {
+                    setWhaleMenu(false);
+                    patchPanel(id, { whales: false });
+                  }}
+                />
+              </Show>
             </Show>
             <For each={props.panel.legendShut ? [] : topStudies()}>{(s) => studyRow(s)}</For>
             {/* The list's own handle, under it: folded, the count is all that

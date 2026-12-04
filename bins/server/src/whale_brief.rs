@@ -1,0 +1,1237 @@
+//! Step 3 — LLM Connection Layer:
+//!
+//! 1. Deterministic multi-pillar confluence engine (`score_confluence`) combining:
+//!    - Active TWAP / algo slicers (Step 1)
+//!    - Spot-vs-Perp whale flow + non-zero z-scores + whale VWAP position (Step 2)
+//!    - Minute-by-minute NL/NS OI attribution regime (Step 2)
+//!    - ±X% orderbook depth imbalance percentile + LT skew with `DepthCoverage` guard (Step 2)
+//!    - 10ms hidden passive iceberg absorptions & 5ms cross-venue SOR sweeps (Step 1)
+//!    - 1h on-chain CEX flows & realized liquidations (`whale_event`)
+//!    - Cross-venue composite Long/Short account ratio (`long_short`)
+//!    - Tracked Hyperliquid whale positions, nearest liquidation clusters & resting open orders
+//! 2. Compact REST endpoints:
+//!    - `GET /api/whales/brief?coin=BTC&windowMin=15&format=json|markdown`
+//!    - `GET /api/whales/scan?windowMin=15` (multi-coin confluence scanner)
+//! 3. Native Read-Only Streamable HTTP MCP JSON-RPC 2.0 server (`POST /api/mcp` & `GET /api/mcp`):
+//!    Exposes 6 strictly read-only tools for Claude, Codex, Gemini, Cursor, T3 Code, or custom
+//!    LLM bots: `get_market_brief`, `scan_confluence`, `list_active_slicers`, `get_whale_levels`,
+//!    `get_oi_nlns`, and `get_recent_whale_events`.
+
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tradoor_core::format::{format_price, format_turnover};
+use tradoor_store::now_ms;
+
+use crate::api::{ApiError, ApiResult, AppState};
+use crate::liquidations::Answer;
+use crate::whales::{valid_coin, CAPTURE_MIN_USD};
+
+const BRIEF_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(8);
+const HOUR_MS: i64 = 3_600_000;
+const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const SERVER_NAME: &str = "tradoor-whale-mcp";
+
+// ---------------------------------------------------------------- Deterministic Confluence Engine
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyLevel {
+    pub price: f64,
+    pub side: &'static str,
+    pub kind: &'static str,
+    pub usd: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance_pct: Option<f64>,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfluenceSummary {
+    /// `"bullish" | "bearish" | "conflicted" | "neutral"`
+    pub bias: &'static str,
+    /// Net directional score in `-10..=10`.
+    pub score: i32,
+    /// Total number of independent active microstructure signals/anomalies.
+    pub anomaly_count: usize,
+    /// True when `>= 2` independent signals fire (high-value trigger for LLM interpretation).
+    pub llm_recommended: bool,
+    pub bullish_factors: Vec<String>,
+    pub bearish_factors: Vec<String>,
+    pub key_levels: Vec<KeyLevel>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnchainSummary1h {
+    pub coin_cex_inflow_usd: f64,
+    pub coin_cex_outflow_usd: f64,
+    pub stablecoin_cex_inflow_usd: f64,
+    pub stablecoin_cex_outflow_usd: f64,
+    /// Positive = bullish (asset outflows + stablecoin dry-powder inflows); negative = bearish.
+    pub net_bullish_usd: f64,
+    pub events: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiquidationsSummary1h {
+    pub long_liq_usd: f64,
+    pub short_liq_usd: f64,
+    pub events: i64,
+}
+
+/// Deterministic, side-effect-free multi-pillar confluence scorer over Step 1 + Step 2 JSON state.
+pub fn score_confluence(
+    coin: &str,
+    price: Option<f64>,
+    signals: &Value,
+    context: &Value,
+    hl: &Value,
+    onchain: &OnchainSummary1h,
+    liqs: &LiquidationsSummary1h,
+) -> ConfluenceSummary {
+    let mut bull_pts = 0i32;
+    let mut bear_pts = 0i32;
+    let mut bull_factors: Vec<String> = Vec::new();
+    let mut bear_factors: Vec<String> = Vec::new();
+    let mut levels: Vec<KeyLevel> = Vec::new();
+
+    let dist_pct = |lvl_px: f64| -> Option<f64> {
+        let px = price.filter(|p| p.is_finite() && *p > 0.0)?;
+        (lvl_px.is_finite() && lvl_px > 0.0).then(|| ((lvl_px - px) / px) * 100.0)
+    };
+
+    // 1. Active TWAP / Algo Slicers (Step 1)
+    if let Some(slicers) = signals["slicers"].as_array() {
+        for s in slicers.iter().take(3) {
+            let side = s["side"].as_str().unwrap_or("");
+            let rate = s["rateUsdMin"].as_f64().unwrap_or(0.0);
+            let total = s["totalUsd"].as_f64().unwrap_or(0.0);
+            let dur = s["durationMin"].as_f64().unwrap_or(0.0);
+            let venue = s["venue"].as_str().unwrap_or("venue");
+            let every_s = s["everyS"].as_i64().unwrap_or(0);
+            let pts = if rate >= 100_000.0 { 2 } else { 1 };
+            let msg = format!(
+                "Active TWAP {side} on {venue} (${}/m every {every_s}s, {dur:.0}m, ${} total)",
+                format_turnover(rate),
+                format_turnover(total)
+            );
+            if side == "buy" {
+                bull_pts += pts;
+                bull_factors.push(msg);
+            } else if side == "sell" {
+                bear_pts += pts;
+                bear_factors.push(msg);
+            }
+        }
+    }
+
+    // 2. Spot-vs-Perp Whale Flow, Non-Zero Z-Scores & Session Whale VWAP (Step 2)
+    let flow = &context["flow"];
+    if flow.is_object() {
+        let ws = &flow["tiers"]["whaleSpot"];
+        let wp = &flow["tiers"]["whalePerp"];
+        let ws_z = ws["nonZeroZ"].as_f64();
+        let wp_z = wp["nonZeroZ"].as_f64();
+        let ws_net = ws["netUsd"].as_f64().unwrap_or(0.0);
+        let wp_net = wp["netUsd"].as_f64().unwrap_or(0.0);
+        let total_whale_net = ws_net + wp_net;
+        let skew = flow["sizeSkewLog2"].as_f64();
+        let dom = flow["dominantWhaleShare"].as_bool().unwrap_or(false);
+
+        if let Some(z) = ws_z.filter(|z| z.abs() >= 2.0) {
+            let msg = format!("Whale Spot CVD anomaly ({z:+.1}σ, net {}${})", if ws_net >= 0.0 { "+" } else { "-" }, format_turnover(ws_net.abs()));
+            if z > 0.0 {
+                bull_pts += 2;
+                bull_factors.push(msg);
+            } else {
+                bear_pts += 2;
+                bear_factors.push(msg);
+            }
+        } else if let Some(z) = wp_z.filter(|z| z.abs() >= 2.0) {
+            let msg = format!("Whale Perp CVD anomaly ({z:+.1}σ, net {}${})", if wp_net >= 0.0 { "+" } else { "-" }, format_turnover(wp_net.abs()));
+            if z > 0.0 {
+                bull_pts += 2;
+                bull_factors.push(msg);
+            } else {
+                bear_pts += 2;
+                bear_factors.push(msg);
+            }
+        } else if total_whale_net.abs() >= 250_000.0 && (dom || skew.is_some_and(|s| s.abs() >= 0.6)) {
+            let msg = format!(
+                "Whale flow skew ({}${} net, whale share {:.0}%)",
+                if total_whale_net >= 0.0 { "+" } else { "-" },
+                format_turnover(total_whale_net.abs()),
+                flow["whaleSharePct"].as_f64().unwrap_or(0.0)
+            );
+            if total_whale_net > 0.0 {
+                bull_pts += 1;
+                bull_factors.push(msg);
+            } else {
+                bear_pts += 1;
+                bear_factors.push(msg);
+            }
+        }
+
+        // Session Whale Buy/Sell VWAP structural levels
+        let sess = &flow["whaleVwapSession"];
+        if let (Some(vw), Some(usd)) = (sess["buyVwap"].as_f64(), sess["buyUsd"].as_f64()) {
+            if vw > 0.0 && usd > 0.0 {
+                levels.push(KeyLevel {
+                    price: vw,
+                    side: "buy",
+                    kind: "whale_buy_vwap",
+                    usd,
+                    distance_pct: dist_pct(vw),
+                    label: format!("Session Whale Buy VWAP (${} bought)", format_turnover(usd)),
+                });
+            }
+        }
+        if let (Some(vw), Some(usd)) = (sess["sellVwap"].as_f64(), sess["sellUsd"].as_f64()) {
+            if vw > 0.0 && usd > 0.0 {
+                levels.push(KeyLevel {
+                    price: vw,
+                    side: "sell",
+                    kind: "whale_sell_vwap",
+                    usd,
+                    distance_pct: dist_pct(vw),
+                    label: format!("Session Whale Sell VWAP (${} sold)", format_turnover(usd)),
+                });
+            }
+        }
+    }
+
+    // 3. Minute-by-Minute NL/NS OI Regime (Step 2)
+    let nlns = &context["nlns"];
+    if let Some(regime) = nlns["regime"].as_str() {
+        let net_oi = nlns["netOiChangeUsd"].as_f64().unwrap_or(0.0);
+        let taker_pct = nlns["takerAttributedPct"].as_f64().unwrap_or(0.0);
+        if taker_pct >= 50.0 {
+            match regime {
+                "long_buildup" => {
+                    bull_pts += 1;
+                    bull_factors.push(format!(
+                        "OI Long Buildup (+${} new longs, net ΔOI +${})",
+                        format_turnover(nlns["newLongsUsd"].as_f64().unwrap_or(0.0)),
+                        format_turnover(net_oi.max(0.0))
+                    ));
+                }
+                "short_buildup" => {
+                    bear_pts += 1;
+                    bear_factors.push(format!(
+                        "OI Short Buildup (+${} new shorts, net ΔOI +${})",
+                        format_turnover(nlns["newShortsUsd"].as_f64().unwrap_or(0.0)),
+                        format_turnover(net_oi.max(0.0))
+                    ));
+                }
+                "short_covering" => {
+                    bull_pts += 1;
+                    bull_factors.push(format!(
+                        "OI Short Covering (-${} shorts closed; squeeze/de-risking flow)",
+                        format_turnover(nlns["shortsClosedUsd"].as_f64().unwrap_or(0.0))
+                    ));
+                }
+                "long_unwinding" => {
+                    bear_pts += 1;
+                    bear_factors.push(format!(
+                        "OI Long Unwinding (-${} longs closed)",
+                        format_turnover(nlns["longsClosedUsd"].as_f64().unwrap_or(0.0))
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 4. ±1.0% Orderbook Depth Percentile & LT Skew (guarded by DepthCoverage)
+    let depth = &context["depth"];
+    if let Some(bands) = depth["bands"].as_array() {
+        // Use ±1.0% band (index 1) when it reaches bounds.
+        if let Some(b1) = bands.iter().find(|b| b["bandBp"].as_f64() == Some(100.0)) {
+            if b1["coverage"].as_str() == Some("reaches_bounds") {
+                let imb = b1["imbalance"].as_f64().unwrap_or(0.0);
+                let pct_rank = b1["imbalancePctRank"].as_f64();
+                if pct_rank.is_some_and(|p| p >= 85.0) && imb >= 0.10 {
+                    bull_pts += 1;
+                    bull_factors.push(format!(
+                        "±1% Book Bid-Heavy ({:+.1}% imbalance, P{:.0} vs {:.0}h history)",
+                        imb * 100.0,
+                        pct_rank.unwrap_or(0.0),
+                        depth["historySpanHours"].as_f64().unwrap_or(0.0)
+                    ));
+                } else if pct_rank.is_some_and(|p| p <= 15.0) && imb <= -0.10 {
+                    bear_pts += 1;
+                    bear_factors.push(format!(
+                        "±1% Book Ask-Heavy ({:+.1}% imbalance, P{:.0} vs {:.0}h history)",
+                        imb * 100.0,
+                        pct_rank.unwrap_or(0.0),
+                        depth["historySpanHours"].as_f64().unwrap_or(0.0)
+                    ));
+                }
+            }
+        }
+    }
+
+    // 5. Recent 15m 10ms Passive Iceberg Absorptions (Step 1)
+    if let Some(icebergs) = signals["icebergs"].as_array() {
+        let (mut bid_ice, mut ask_ice) = (0.0f64, 0.0f64);
+        for ic in icebergs {
+            let usd = ic["absorbedUsd"].as_f64().unwrap_or(0.0);
+            let side = ic["side"].as_str().unwrap_or("");
+            if side == "buy" {
+                bid_ice += usd;
+            } else if side == "sell" {
+                ask_ice += usd;
+            }
+            if levels.len() < 24 {
+                if let Some(px) = ic["price"].as_f64().filter(|p| *p > 0.0) {
+                    levels.push(KeyLevel {
+                        price: px,
+                        side: if side == "buy" { "buy" } else { "sell" },
+                        kind: "iceberg_absorption",
+                        usd,
+                        distance_pct: dist_pct(px),
+                        label: format!(
+                            "{} iceberg absorbed ${} ({:.1}σ on {})",
+                            if side == "buy" { "Bid" } else { "Ask" },
+                            format_turnover(usd),
+                            ic["sigma"].as_f64().unwrap_or(0.0),
+                            ic["venue"].as_str().unwrap_or("venue")
+                        ),
+                    });
+                }
+            }
+        }
+        let net_ice = bid_ice - ask_ice;
+        if net_ice >= 250_000.0 {
+            bull_pts += 1;
+            bull_factors.push(format!("Passive Bid Icebergs absorbed ${} (vs ${} ask)", format_turnover(bid_ice), format_turnover(ask_ice)));
+        } else if net_ice <= -250_000.0 {
+            bear_pts += 1;
+            bear_factors.push(format!("Passive Ask Icebergs absorbed ${} (vs ${} bid)", format_turnover(ask_ice), format_turnover(bid_ice)));
+        }
+    }
+
+    // 6. Recent 15m 5ms Cross-Venue SOR Coincidences (Step 1)
+    if let Some(coinc) = signals["coincidences"].as_array() {
+        let (mut buy_sor, mut sell_sor, mut buy_n, mut sell_n) = (0.0f64, 0.0f64, 0usize, 0usize);
+        for c in coinc {
+            let usd = c["usd"].as_f64().unwrap_or(0.0);
+            if c["side"].as_str() == Some("buy") {
+                buy_sor += usd;
+                buy_n += 1;
+            } else {
+                sell_sor += usd;
+                sell_n += 1;
+            }
+        }
+        let net_sor = buy_sor - sell_sor;
+        if net_sor >= 300_000.0 {
+            bull_pts += 1;
+            bull_factors.push(format!("5ms Cross-Venue Buy Sweeps ({buy_n}×, ${} vs ${} sell)", format_turnover(buy_sor), format_turnover(sell_sor)));
+        } else if net_sor <= -300_000.0 {
+            bear_pts += 1;
+            bear_factors.push(format!("5ms Cross-Venue Sell Sweeps ({sell_n}×, ${} vs ${} buy)", format_turnover(sell_sor), format_turnover(buy_sor)));
+        }
+    }
+
+    // 7. On-Chain 1h CEX Flows
+    if onchain.net_bullish_usd >= 5_000_000.0 {
+        bull_pts += 1;
+        bull_factors.push(format!(
+            "On-Chain 1h bullish flow (+${} net: {coin} CEX outflows ${}, stable inflows ${})",
+            format_turnover(onchain.net_bullish_usd),
+            format_turnover(onchain.coin_cex_outflow_usd),
+            format_turnover(onchain.stablecoin_cex_inflow_usd)
+        ));
+    } else if onchain.net_bullish_usd <= -5_000_000.0 {
+        bear_pts += 1;
+        bear_factors.push(format!(
+            "On-Chain 1h bearish flow (-${} net: {coin} CEX inflows ${}, stable outflows ${})",
+            format_turnover(onchain.net_bullish_usd.abs()),
+            format_turnover(onchain.coin_cex_inflow_usd),
+            format_turnover(onchain.stablecoin_cex_outflow_usd)
+        ));
+    }
+
+    // Collect top L2 standing/moved walls & Hyperliquid liquidation/order levels into `key_levels`.
+    if let Some(walls) = signals["walls"].as_array() {
+        for w in walls.iter().take(6) {
+            if let (Some(px), Some(usd)) = (w["price"].as_f64(), w["usd"].as_f64()) {
+                let side = if w["side"].as_str() == Some("buy") { "buy" } else { "sell" };
+                let status = w["status"].as_str().unwrap_or("standing");
+                let dwell = w["dwellS"].as_i64().unwrap_or(0);
+                levels.push(KeyLevel {
+                    price: px,
+                    side,
+                    kind: "l2_wall",
+                    usd,
+                    distance_pct: dist_pct(px),
+                    label: format!("L2 {} wall (${}, {status}, {dwell}s)", if side == "buy" { "bid" } else { "ask" }, format_turnover(usd)),
+                });
+            }
+        }
+    }
+    if let Some(positions) = hl["positions"].as_array() {
+        for p in positions.iter().take(4) {
+            if let (Some(liq), Some(usd)) = (p["liquidationPx"].as_f64(), p["notionalUsd"].as_f64()) {
+                if liq > 0.0 && dist_pct(liq).is_none_or(|d| d.abs() <= 20.0) {
+                    let is_long = p["side"].as_str() == Some("long");
+                    let who = p["label"].as_str().unwrap_or("HL Whale");
+                    levels.push(KeyLevel {
+                        price: liq,
+                        side: if is_long { "sell" } else { "buy" },
+                        kind: "hl_liquidation",
+                        usd,
+                        distance_pct: dist_pct(liq),
+                        label: format!("HL {} liq ({who}, ${})", if is_long { "Long" } else { "Short" }, format_turnover(usd)),
+                    });
+                }
+            }
+        }
+    }
+    if let Some(orders) = hl["orders"].as_array() {
+        for o in orders.iter().take(4) {
+            if let (Some(px), Some(usd)) = (o["price"].as_f64(), o["usd"].as_f64()) {
+                if px > 0.0 && dist_pct(px).is_none_or(|d| d.abs() <= 20.0) {
+                    let side = if o["side"].as_str() == Some("buy") { "buy" } else { "sell" };
+                    let otype = o["orderType"].as_str().unwrap_or("Limit");
+                    let who = o["label"].as_str().unwrap_or("HL Whale");
+                    levels.push(KeyLevel {
+                        price: px,
+                        side,
+                        kind: "hl_open_order",
+                        usd,
+                        distance_pct: dist_pct(px),
+                        label: format!("HL {otype} {side} ({who}, ${})", format_turnover(usd)),
+                    });
+                }
+            }
+        }
+    }
+    // Sort key levels closest to mark first (or highest USD if mark unavailable), capped to top 12.
+    levels.sort_by(|a, b| match (a.distance_pct, b.distance_pct) {
+        (Some(da), Some(db)) => da.abs().total_cmp(&db.abs()),
+        _ => b.usd.total_cmp(&a.usd),
+    });
+    levels.truncate(12);
+
+    // Realized liquidations note (adds factor only on significant 1h cascades >= $2M)
+    if liqs.short_liq_usd >= 2_000_000.0 && liqs.short_liq_usd > liqs.long_liq_usd * 2.0 {
+        bull_factors.push(format!("1h Short Liquidations ${} (vs ${} long)", format_turnover(liqs.short_liq_usd), format_turnover(liqs.long_liq_usd)));
+    } else if liqs.long_liq_usd >= 2_000_000.0 && liqs.long_liq_usd > liqs.short_liq_usd * 2.0 {
+        bear_factors.push(format!("1h Long Liquidations ${} (vs ${} short)", format_turnover(liqs.long_liq_usd), format_turnover(liqs.short_liq_usd)));
+    }
+
+    let score = (bull_pts - bear_pts).clamp(-10, 10);
+    let anomaly_count = bull_factors.len() + bear_factors.len();
+    let bias = if bull_pts >= 2 && bear_pts >= 2 && score.abs() <= 1 {
+        "conflicted"
+    } else if score >= 2 {
+        "bullish"
+    } else if score <= -2 {
+        "bearish"
+    } else {
+        "neutral"
+    };
+
+    ConfluenceSummary {
+        bias,
+        score,
+        anomaly_count,
+        llm_recommended: anomaly_count >= 2,
+        bullish_factors: bull_factors,
+        bearish_factors: bear_factors,
+        key_levels: levels,
+    }
+}
+
+fn format_brief_price(p: f64) -> String {
+    let a = p.abs();
+    let d = if a >= 100.0 {
+        2
+    } else if a >= 1.0 {
+        4
+    } else if a >= 0.01 {
+        5
+    } else {
+        6
+    };
+    format_price(p, Some(d))
+}
+
+/// Format a compact, low-token Markdown briefing suitable for pasting directly into any LLM
+/// (or returned by `format=markdown` / MCP `get_market_brief`).
+pub fn render_brief_markdown(brief: &Value) -> String {
+    let coin = brief["coin"].as_str().unwrap_or("COIN");
+    let w_min = brief["windowMin"].as_i64().unwrap_or(15);
+    let px = brief["price"].as_f64();
+    let px_str = px.map_or_else(|| "n/a".to_string(), format_brief_price);
+    let conf = &brief["confluence"];
+    let bias = conf["bias"].as_str().unwrap_or("neutral").to_uppercase();
+    let score = conf["score"].as_i64().unwrap_or(0);
+    let anomalies = conf["anomalyCount"].as_u64().unwrap_or(0);
+
+    let mut md = format!(
+        "# Tradoor Market Microstructure Brief — {coin} ({w_min}m)\n\
+         - **Mark:** `{px_str}` | **Confluence:** `{bias}` (score `{score:+}`, `{anomalies}` active signals)\n"
+    );
+
+    if let Some(bf) = conf["bullishFactors"].as_array().filter(|a| !a.is_empty()) {
+        md.push_str("\n## Bullish Signals\n");
+        for f in bf {
+            if let Some(s) = f.as_str() {
+                md.push_str(&format!("- {s}\n"));
+            }
+        }
+    }
+    if let Some(sf) = conf["bearishFactors"].as_array().filter(|a| !a.is_empty()) {
+        md.push_str("\n## Bearish Signals\n");
+        for f in sf {
+            if let Some(s) = f.as_str() {
+                md.push_str(&format!("- {s}\n"));
+            }
+        }
+    }
+
+    let flow = &brief["flow"];
+    if flow.is_object() {
+        let sess = &flow["whaleVwapSession"];
+        md.push_str("\n## Flow & Whale VWAP\n");
+        if let Some(bv) = sess["buyVwap"].as_f64() {
+            let d = sess["buyDistPct"].as_f64().map(|v| format!(" ({v:+.2}%)")).unwrap_or_default();
+            md.push_str(&format!("- **Session Whale Buy VWAP:** `{}`{d} (${} bought)\n", format_brief_price(bv), format_turnover(sess["buyUsd"].as_f64().unwrap_or(0.0))));
+        }
+        if let Some(sv) = sess["sellVwap"].as_f64() {
+            let d = sess["sellDistPct"].as_f64().map(|v| format!(" ({v:+.2}%)")).unwrap_or_default();
+            md.push_str(&format!("- **Session Whale Sell VWAP:** `{}`{d} (${} sold)\n", format_brief_price(sv), format_turnover(sess["sellUsd"].as_f64().unwrap_or(0.0))));
+        }
+        let tiers = &flow["tiers"];
+        let fmt_tier = |label: &str, t: &Value| {
+            let net = t["netUsd"].as_f64().unwrap_or(0.0);
+            let z = t["nonZeroZ"].as_f64().map(|v| format!(" ({v:+.1}σ)")).unwrap_or_default();
+            format!("{label}: {}${}{z}", if net >= 0.0 { "+" } else { "-" }, format_turnover(net.abs()))
+        };
+        md.push_str(&format!(
+            "- **Tiered Net Flow ({w_min}m):** {} | {} | {} | {}\n",
+            fmt_tier("Whale Spot", &tiers["whaleSpot"]),
+            fmt_tier("Whale Perp", &tiers["whalePerp"]),
+            fmt_tier("Retail Spot", &tiers["retailSpot"]),
+            fmt_tier("Retail Perp", &tiers["retailPerp"]),
+        ));
+        if let Some(skew) = flow["sizeSkewLog2"].as_f64() {
+            md.push_str(&format!(
+                "- **Order Size Skew:** `log2(avgBuy/avgSell) = {skew:+.2}` (avg buy `${}`, avg sell `${}`, whale share `{:.1}%`)\n",
+                format_turnover(flow["avgBuyUsd"].as_f64().unwrap_or(0.0)),
+                format_turnover(flow["avgSellUsd"].as_f64().unwrap_or(0.0)),
+                flow["whaleSharePct"].as_f64().unwrap_or(0.0),
+            ));
+        }
+    }
+
+    let nlns = &brief["nlns"];
+    if nlns["venuesCovered"].as_u64().unwrap_or(0) > 0 {
+        let net_oi = nlns["netOiChangeUsd"].as_f64().unwrap_or(0.0);
+        let net_oi_sign = if net_oi >= 0.0 { "+" } else { "-" };
+        md.push_str(&format!(
+            "\n## Open Interest Attribution ({w_min}m · {} venues, {:.0}% taker-backed)\n\
+             - **Regime:** `{}` | **Net ΔOI:** `{net_oi_sign}${}` ({:+.2}%)\n\
+             - New Longs `+${}` | New Shorts `+${}` | Shorts Closed `-${}` | Longs Closed `-${}`\n",
+            nlns["venuesCovered"].as_u64().unwrap_or(0),
+            nlns["takerAttributedPct"].as_f64().unwrap_or(0.0),
+            nlns["regime"].as_str().unwrap_or("mixed"),
+            format_turnover(net_oi.abs()),
+            nlns["netOiChangePct"].as_f64().unwrap_or(0.0),
+            format_turnover(nlns["newLongsUsd"].as_f64().unwrap_or(0.0)),
+            format_turnover(nlns["newShortsUsd"].as_f64().unwrap_or(0.0)),
+            format_turnover(nlns["shortsClosedUsd"].as_f64().unwrap_or(0.0)),
+            format_turnover(nlns["longsClosedUsd"].as_f64().unwrap_or(0.0)),
+        ));
+    }
+
+    let depth = &brief["depth"];
+    if depth.is_object() {
+        md.push_str(&format!(
+            "\n## Orderbook Depth & LT (Spread `{:.2}bp` · {} snaps / {:.0}h)\n",
+            depth["spreadBps"].as_f64().unwrap_or(0.0),
+            depth["historySamples"].as_u64().unwrap_or(0),
+            depth["historySpanHours"].as_f64().unwrap_or(0.0),
+        ));
+        if let Some(bands) = depth["bands"].as_array() {
+            for b in bands {
+                let pct_bp = b["bandBp"].as_f64().unwrap_or(0.0) / 100.0;
+                let imb = b["imbalance"].as_f64().unwrap_or(0.0) * 100.0;
+                let rank = b["imbalancePctRank"].as_f64().map(|p| format!(" (P{p:.0})")).unwrap_or_default();
+                let cov = if b["coverage"].as_str() == Some("falls_short") { " [COVERAGE SHORT]" } else { "" };
+                md.push_str(&format!(
+                    "- **±{pct_bp:.1}%:** Bid `${}` / Ask `${}` → `{imb:+.1}%`{rank}{cov}\n",
+                    format_turnover(b["bidUsd"].as_f64().unwrap_or(0.0)),
+                    format_turnover(b["askUsd"].as_f64().unwrap_or(0.0)),
+                ));
+            }
+        }
+    }
+
+    if let Some(ls) = brief["longShort"].as_object() {
+        if let Some(ratio) = ls.get("ratio").and_then(Value::as_f64) {
+            md.push_str(&format!(
+                "\n## Positioning & 1h Tape Context\n- **Cross-Venue L/S Ratio:** `{ratio:.2}` ({} venues)\n",
+                ls.get("venues").and_then(Value::as_u64).unwrap_or(0)
+            ));
+        }
+    }
+
+    if let Some(lvls) = conf["keyLevels"].as_array().filter(|a| !a.is_empty()) {
+        md.push_str("\n## Nearby Structural Levels\n");
+        for l in lvls.iter().take(8) {
+            let p = l["price"].as_f64().unwrap_or(0.0);
+            let d = l["distancePct"].as_f64().map(|v| format!(" ({v:+.2}%)")).unwrap_or_default();
+            md.push_str(&format!("- `{}`{d} — {}\n", format_brief_price(p), l["label"].as_str().unwrap_or("")));
+        }
+    }
+
+    md.push_str("\n---\n*Analyze the current orderflow regime, spot-vs-perp/OI alignment, squeeze or trap risks, and concrete bullish/bearish invalidation levels based only on the data above.*\n");
+    md
+}
+
+// ---------------------------------------------------------------- Brief & Scanner Builders
+
+async fn query_1h_onchain_and_liqs(pool: &deadpool_postgres::Pool, coin: &str, now: i64) -> (OnchainSummary1h, LiquidationsSummary1h) {
+    let since = now - HOUR_MS;
+    let Ok(client) = pool.get().await else {
+        return (OnchainSummary1h::default(), LiquidationsSummary1h::default());
+    };
+    let onchain = match client
+        .query_one(
+            "SELECT
+                 COALESCE(SUM(usd) FILTER (WHERE coin = $1 AND side = 'sell'), 0.0),
+                 COALESCE(SUM(usd) FILTER (WHERE coin = $1 AND side = 'buy'), 0.0),
+                 COALESCE(SUM(usd) FILTER (WHERE coin IN ('USDT', 'USDC') AND side = 'buy'), 0.0),
+                 COALESCE(SUM(usd) FILTER (WHERE coin IN ('USDT', 'USDC') AND side = 'sell'), 0.0),
+                 COUNT(*)::bigint
+             FROM whale_event
+             WHERE at >= $2
+               AND kind = 'onchain_flow'
+               AND (coin = $1 OR ($1 IN ('BTC', 'ETH') AND coin IN ('USDT', 'USDC')))",
+            &[&coin, &since],
+        )
+        .await
+    {
+        Ok(r) => {
+            let coin_in: f64 = r.get(0);
+            let coin_out: f64 = r.get(1);
+            let st_in: f64 = r.get(2);
+            let st_out: f64 = r.get(3);
+            OnchainSummary1h {
+                coin_cex_inflow_usd: coin_in,
+                coin_cex_outflow_usd: coin_out,
+                stablecoin_cex_inflow_usd: st_in,
+                stablecoin_cex_outflow_usd: st_out,
+                net_bullish_usd: (coin_out - coin_in) + (st_in - st_out),
+                events: r.get(4),
+            }
+        }
+        Err(_) => OnchainSummary1h::default(),
+    };
+
+    let liqs = match client
+        .query_one(
+            "SELECT
+                 COALESCE(SUM(usd) FILTER (WHERE side = 'sell'), 0.0),
+                 COALESCE(SUM(usd) FILTER (WHERE side = 'buy'), 0.0),
+                 COUNT(*)::bigint
+             FROM whale_event
+             WHERE at >= $2 AND coin = $1 AND kind = 'liquidation'",
+            &[&coin, &since],
+        )
+        .await
+    {
+        Ok(r) => LiquidationsSummary1h {
+            long_liq_usd: r.get(0),
+            short_liq_usd: r.get(1),
+            events: r.get(2),
+        },
+        Err(_) => LiquidationsSummary1h::default(),
+    };
+
+    (onchain, liqs)
+}
+
+async fn build_coin_brief(state: &AppState, coin: &str, window_min: i64, include_long_short: bool) -> Value {
+    let now = now_ms();
+    let w_min = window_min.clamp(1, 1_440);
+    let signals = state
+        .whales
+        .as_ref()
+        .map(|w| w.signals_snapshot(Some(coin)))
+        .unwrap_or_else(|| json!({ "slicers": [], "coincidences": [], "icebergs": [], "walls": [] }));
+    let context = match state.whales.as_ref() {
+        Some(w) => w.build_context(&state.pool, coin, w_min).await,
+        None => json!({ "flow": null, "nlns": null, "depth": null }),
+    };
+    let hl = state
+        .hl_whales
+        .as_ref()
+        .map(|h| h.snapshot(Some(coin)))
+        .unwrap_or_else(|| json!({ "trackedWallets": 0, "positions": [], "orders": [] }));
+    let ((onchain, liqs), ls) = tokio::join!(
+        query_1h_onchain_and_liqs(&state.pool, coin, now),
+        async {
+            if include_long_short {
+                let ls_period = if w_min >= 240 { "4h" } else if w_min >= 60 { "1h" } else { "15m" };
+                state.long_short.latest_composite(coin, ls_period, &state.catalog).await
+            } else {
+                None
+            }
+        }
+    );
+
+    let price = context["flow"]["price"]
+        .as_f64()
+        .or_else(|| context["depth"]["mid"].as_f64())
+        .filter(|p| p.is_finite() && *p > 0.0);
+
+    let confluence = score_confluence(coin, price, &signals, &context, &hl, &onchain, &liqs);
+    // Keep HL section compact (top 5 positions & top 5 orders) so total JSON stays ~2 KB.
+    let top_hl_positions: Vec<Value> = hl["positions"].as_array().map(|a| a.iter().take(5).cloned().collect()).unwrap_or_default();
+    let top_hl_orders: Vec<Value> = hl["orders"].as_array().map(|a| a.iter().take(5).cloned().collect()).unwrap_or_default();
+
+    json!({
+        "now": now,
+        "coin": coin,
+        "windowMin": w_min,
+        "price": price,
+        "confluence": confluence,
+        "slicers": signals["slicers"],
+        "flow": context["flow"],
+        "nlns": context["nlns"],
+        "depth": context["depth"],
+        "microstructure": {
+            "walls": signals["walls"],
+            "coincidences": signals["coincidences"],
+            "icebergs": signals["icebergs"],
+        },
+        "hyperliquid": {
+            "trackedWallets": hl["trackedWallets"],
+            "positions": top_hl_positions,
+            "orders": top_hl_orders,
+        },
+        "onchain1h": onchain,
+        "liquidations1h": liqs,
+        "longShort": ls,
+    })
+}
+
+async fn build_confluence_scan(state: &AppState, window_min: i64) -> Value {
+    let now = now_ms();
+    let w_min = window_min.clamp(1, 1_440);
+    let coins: Vec<String> = state
+        .whales
+        .as_ref()
+        .map(|w| w.tracked_coins())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec!["BTC".into(), "ETH".into(), "SOL".into()]);
+
+    let mut rows = Vec::with_capacity(coins.len());
+    for coin in &coins {
+        // Skip external L/S fetches during multi-coin scan so the scan returns in <50ms.
+        let brief = build_coin_brief(state, coin, w_min, false).await;
+        rows.push(json!({
+            "coin": coin,
+            "price": brief["price"],
+            "bias": brief["confluence"]["bias"],
+            "score": brief["confluence"]["score"],
+            "anomalyCount": brief["confluence"]["anomalyCount"],
+            "llmRecommended": brief["confluence"]["llmRecommended"],
+            "regime": brief["nlns"]["regime"],
+            "activeSlicers": brief["slicers"].as_array().map_or(0, Vec::len),
+            "bullishFactors": brief["confluence"]["bullishFactors"],
+            "bearishFactors": brief["confluence"]["bearishFactors"],
+        }));
+    }
+    rows.sort_by(|a, b| {
+        let aa = a["anomalyCount"].as_u64().unwrap_or(0);
+        let ab = b["anomalyCount"].as_u64().unwrap_or(0);
+        let sa = a["score"].as_i64().unwrap_or(0).abs();
+        let sb = b["score"].as_i64().unwrap_or(0).abs();
+        ab.cmp(&aa).then_with(|| sb.cmp(&sa))
+    });
+    json!({
+        "now": now,
+        "windowMin": w_min,
+        "coins": rows,
+    })
+}
+
+// ---------------------------------------------------------------- REST Endpoints
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefQuery {
+    pub coin: Option<String>,
+    pub window_min: Option<i64>,
+    pub format: Option<String>,
+}
+
+/// `GET /api/whales/brief?coin=BTC&windowMin=15&format=json|markdown`
+pub async fn brief(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<BriefQuery>) -> ApiResult<Response> {
+    let coin = q
+        .coin
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "BTC".to_string());
+    if !valid_coin(&coin) {
+        return Err(ApiError::bad_request("coin must be 1 to 20 uppercase letters/digits, like BTC"));
+    }
+    let window_min = q.window_min.unwrap_or(15).clamp(1, 1_440);
+    let as_markdown = q.format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("markdown") || f.eq_ignore_ascii_case("md"));
+
+    if !as_markdown {
+        if let Some(whales) = state.whales.as_ref() {
+            let cache_key = format!("brief|{coin}|{window_min}");
+            if let Some(hit) = whales.cached_answer_ttl(&cache_key, BRIEF_CACHE_TTL) {
+                return Ok(hit.send(&headers));
+            }
+            let gate = whales.key_lock(&cache_key);
+            let _guard = gate.lock().await;
+            if let Some(hit) = whales.cached_answer_ttl(&cache_key, BRIEF_CACHE_TTL) {
+                return Ok(hit.send(&headers));
+            }
+            let payload = build_coin_brief(&state, &coin, window_min, true).await;
+            let ans = Answer::new(payload.to_string().into_bytes());
+            whales.store_answer(cache_key, ans.clone());
+            return Ok(ans.send(&headers));
+        }
+    }
+
+    let payload = build_coin_brief(&state, &coin, window_min, true).await;
+    if as_markdown {
+        let md = render_brief_markdown(&payload);
+        return Ok(([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], md).into_response());
+    }
+    Ok(Json(payload).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanQuery {
+    pub window_min: Option<i64>,
+}
+
+/// `GET /api/whales/scan?windowMin=15`: multi-coin deterministic confluence scan.
+pub async fn scan(State(state): State<AppState>, Query(q): Query<ScanQuery>) -> ApiResult<Json<Value>> {
+    let window_min = q.window_min.unwrap_or(15).clamp(1, 1_440);
+    Ok(Json(build_confluence_scan(&state, window_min).await))
+}
+
+// ---------------------------------------------------------------- Read-Only MCP JSON-RPC 2.0 Server (`/api/mcp`)
+
+#[derive(Deserialize)]
+pub struct RpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+fn rpc_ok(id: Value, result: Value) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+    )
+        .into_response()
+}
+
+fn rpc_err(id: Value, code: i64, message: impl Into<String>) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message.into() }
+        })),
+    )
+        .into_response()
+}
+
+pub fn mcp_tools_schema() -> Value {
+    json!([
+        {
+            "name": "get_market_brief",
+            "description": "Get a compact, LLM-ready crypto market microstructure brief for one coin: deterministic confluence score, active TWAP slicers, Session Whale Buy/Sell VWAP, Retail/Mid/Whale Spot-vs-Perp CVD with non-zero z-scores, minute-by-minute NL/NS OI attribution, ±X% orderbook depth percentiles, Hyperliquid whale positions/orders, 1h on-chain CEX flows, liquidations, and cross-venue L/S ratio.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "coin": { "type": "string", "description": "Base asset ticker such as BTC, ETH, SOL (default BTC)." },
+                    "windowMin": { "type": "integer", "minimum": 1, "maximum": 1440, "description": "Lookback window in minutes (default 15)." },
+                    "format": { "type": "string", "enum": ["json", "markdown"], "description": "Output format (default json)." }
+                }
+            }
+        },
+        {
+            "name": "scan_confluence",
+            "description": "Scan all actively watched coins and rank them by deterministic whale/orderflow anomaly count and directional confluence score so you can immediately identify which coin has the strongest active setup.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "windowMin": { "type": "integer", "minimum": 1, "maximum": 1440, "description": "Lookback window in minutes (default 15)." }
+                }
+            }
+        },
+        {
+            "name": "list_active_slicers",
+            "description": "List currently active TWAP / algo slicers, recent 15m 5ms cross-venue SOR coincidences, 10ms hidden passive iceberg absorptions, and live L2 walls with move/dwell state.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "coin": { "type": "string", "description": "Optional base coin filter (omit for all watched coins)." }
+                }
+            }
+        },
+        {
+            "name": "get_whale_levels",
+            "description": "Get exact nearby structural price levels for trade/invalidation framing: Session Whale Buy/Sell VWAP, standing/moved L2 walls, recent iceberg prices, and Hyperliquid whale entries, liquidation clusters, and resting TP/SL/limit open orders.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "coin": { "type": "string", "description": "Base asset ticker such as BTC, ETH, SOL (default BTC)." }
+                }
+            }
+        },
+        {
+            "name": "get_oi_nlns",
+            "description": "Get minute-by-minute per-venue Open Interest attribution (New Longs, New Shorts, Shorts Closed, Longs Closed, regime, taker attribution %) and cross-venue Long/Short composite ratio.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "coin": { "type": "string", "description": "Base asset ticker (default BTC)." },
+                    "windowMin": { "type": "integer", "minimum": 1, "maximum": 1440, "description": "Lookback window in minutes (default 15)." }
+                }
+            }
+        },
+        {
+            "name": "get_recent_whale_events",
+            "description": "Query persisted 7-day whale events from Postgres filtered by coin, kind (print, sweep, wall, absorption, spoof, liquidation, onchain_flow, slicer), minimum USD notional, and lookback window.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "coin": { "type": "string", "description": "Base asset ticker (default BTC)." },
+                    "kind": { "type": "string", "description": "Optional event kind filter." },
+                    "minUsd": { "type": "number", "description": "Minimum USD notional (default 100000)." },
+                    "windowMin": { "type": "integer", "minimum": 1, "maximum": 10080, "description": "Lookback window in minutes (default 60)." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Max events returned (default 25)." }
+                }
+            }
+        }
+    ])
+}
+
+fn parse_coin_arg(args: &Value, default_btc: bool) -> Result<Option<String>, String> {
+    match args.get("coin").and_then(Value::as_str).map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty()) {
+        Some(c) if valid_coin(&c) => Ok(Some(c)),
+        Some(_) => Err("coin must be 1 to 20 uppercase letters/digits, like BTC".into()),
+        None if default_btc => Ok(Some("BTC".into())),
+        None => Ok(None),
+    }
+}
+
+async fn call_mcp_tool(state: &AppState, name: &str, args: &Value) -> Result<(String, Value), String> {
+    match name {
+        "get_market_brief" => {
+            let coin = parse_coin_arg(args, true)?.unwrap();
+            let w_min = args.get("windowMin").and_then(Value::as_i64).unwrap_or(15).clamp(1, 1_440);
+            let brief = build_coin_brief(state, &coin, w_min, true).await;
+            let text = if args.get("format").and_then(Value::as_str).is_some_and(|f| f.eq_ignore_ascii_case("markdown")) {
+                render_brief_markdown(&brief)
+            } else {
+                serde_json::to_string_pretty(&brief).unwrap_or_default()
+            };
+            Ok((text, brief))
+        }
+        "scan_confluence" => {
+            let w_min = args.get("windowMin").and_then(Value::as_i64).unwrap_or(15).clamp(1, 1_440);
+            let res = build_confluence_scan(state, w_min).await;
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        "list_active_slicers" => {
+            let coin = parse_coin_arg(args, false)?;
+            let res = state
+                .whales
+                .as_ref()
+                .map(|w| w.signals_snapshot(coin.as_deref()))
+                .unwrap_or_else(|| json!({ "now": now_ms(), "coin": coin, "slicers": [], "coincidences": [], "icebergs": [], "walls": [] }));
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        "get_whale_levels" => {
+            let coin = parse_coin_arg(args, true)?.unwrap();
+            let brief = build_coin_brief(state, &coin, 15, false).await;
+            let res = json!({
+                "now": brief["now"],
+                "coin": coin,
+                "price": brief["price"],
+                "whaleVwapSession": brief["flow"]["whaleVwapSession"],
+                "keyLevels": brief["confluence"]["keyLevels"],
+                "l2Walls": brief["microstructure"]["walls"],
+                "hyperliquid": brief["hyperliquid"],
+            });
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        "get_oi_nlns" => {
+            let coin = parse_coin_arg(args, true)?.unwrap();
+            let w_min = args.get("windowMin").and_then(Value::as_i64).unwrap_or(15).clamp(1, 1_440);
+            let ctx = match state.whales.as_ref() {
+                Some(w) => w.build_context(&state.pool, &coin, w_min).await,
+                None => json!({ "nlns": null }),
+            };
+            let ls_period = if w_min >= 240 { "4h" } else if w_min >= 60 { "1h" } else { "15m" };
+            let ls = state.long_short.latest_composite(&coin, ls_period, &state.catalog).await;
+            let res = json!({
+                "now": now_ms(),
+                "coin": coin,
+                "windowMin": w_min,
+                "nlns": ctx["nlns"],
+                "longShort": ls,
+            });
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        "get_recent_whale_events" => {
+            let coin = parse_coin_arg(args, true)?.unwrap();
+            let kind = args.get("kind").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let min_usd = args.get("minUsd").and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(CAPTURE_MIN_USD.max(100_000.0));
+            let w_min = args.get("windowMin").and_then(Value::as_i64).unwrap_or(60).clamp(1, 10_080);
+            let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(25).clamp(1, 100);
+            let now = now_ms();
+            let since = now - w_min * 60_000;
+            let client = state.pool.get().await.map_err(|e| format!("db unavailable: {e}"))?;
+            let rows = client
+                .query(
+                    "SELECT at, kind, side, venue, market_kind, price, end_price, usd, qty, prints, label, wallet
+                     FROM whale_event
+                     WHERE at >= $1
+                       AND coin = $2
+                       AND usd >= $3
+                       AND ($4::text IS NULL OR kind = $4)
+                     ORDER BY at DESC, id DESC
+                     LIMIT $5",
+                    &[&since, &coin, &min_usd, &kind, &limit],
+                )
+                .await
+                .map_err(|e| format!("query failed: {e}"))?;
+            let events: Vec<Value> = rows
+                .iter()
+                .map(|r| {
+                    json!({
+                        "at": r.get::<_, i64>(0),
+                        "kind": r.get::<_, String>(1),
+                        "side": r.get::<_, String>(2),
+                        "venue": r.get::<_, String>(3),
+                        "marketKind": r.get::<_, String>(4),
+                        "price": r.get::<_, f64>(5),
+                        "endPrice": r.get::<_, Option<f64>>(6),
+                        "usd": r.get::<_, f64>(7),
+                        "qty": r.get::<_, f64>(8),
+                        "prints": r.get::<_, i32>(9),
+                        "label": r.get::<_, Option<String>>(10),
+                        "wallet": r.get::<_, Option<String>>(11),
+                    })
+                })
+                .collect();
+            let res = json!({
+                "now": now,
+                "coin": coin,
+                "windowMin": w_min,
+                "minUsd": min_usd,
+                "count": events.len(),
+                "events": events,
+            });
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        other => Err(format!("unknown MCP tool: {other}")),
+    }
+}
+
+/// `GET /api/mcp`: discovery metadata so humans or clients browsing the URL see available tools.
+pub async fn mcp_info() -> Json<Value> {
+    Json(json!({
+        "name": SERVER_NAME,
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "transport": "streamable-http",
+        "readOnly": true,
+        "endpoint": "/api/mcp",
+        "tools": mcp_tools_schema(),
+    }))
+}
+
+/// `POST /api/mcp`: stateless Streamable HTTP MCP JSON-RPC 2.0 handler.
+pub async fn mcp_rpc(State(state): State<AppState>, Json(req): Json<RpcRequest>) -> Response {
+    // Notifications have no `id` and expect 202 Accepted with empty body per MCP spec.
+    if req.id.is_none() || req.method.starts_with("notifications/") {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let id = req.id.unwrap_or(Value::Null);
+    match req.method.as_str() {
+        "initialize" => rpc_ok(
+            id,
+            json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": { "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": SERVER_NAME,
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "instructions": "Read-only crypto market microstructure intelligence from Tradoor (Whale Watcher, TWAP slicers, Whale Buy/Sell VWAP, Spot/Perp tiered CVD, NL/NS OI attribution, ±X% depth percentiles, Hyperliquid whale positions/orders, and on-chain CEX flows). Start with scan_confluence or get_market_brief."
+            }),
+        ),
+        "ping" => rpc_ok(id, json!({})),
+        "tools/list" => rpc_ok(id, json!({ "tools": mcp_tools_schema() })),
+        "tools/call" => {
+            let Some(name) = req.params.get("name").and_then(Value::as_str) else {
+                return rpc_err(id, -32602, "missing params.name");
+            };
+            let args = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match call_mcp_tool(&state, name, &args).await {
+                Ok((text, structured)) => rpc_ok(
+                    id,
+                    json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "structuredContent": structured,
+                        "isError": false,
+                    }),
+                ),
+                Err(msg) => rpc_ok(
+                    id,
+                    json!({
+                        "content": [{ "type": "text", "text": msg }],
+                        "isError": true,
+                    }),
+                ),
+            }
+        }
+        other => rpc_err(id, -32601, format!("method not found: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confluence_scorer_identifies_bullish_alignment_and_conflicted_squeeze_setup() {
+        let signals = json!({
+            "slicers": [{ "side": "buy", "venue": "coinbase-spot", "rateUsdMin": 150000.0, "totalUsd": 3200000.0, "durationMin": 22.0, "everyS": 5 }],
+            "coincidences": [{ "side": "buy", "usd": 420000.0 }],
+            "icebergs": [{ "side": "buy", "price": 94900.0, "absorbedUsd": 350000.0, "sigma": 10.2, "venue": "okx-perp" }],
+            "walls": [{ "side": "buy", "price": 94800.0, "usd": 6500000.0, "status": "moved_up", "dwellS": 180 }],
+        });
+        let context = json!({
+            "flow": {
+                "whaleSharePct": 42.0,
+                "dominantWhaleShare": true,
+                "sizeSkewLog2": 1.1,
+                "whaleVwapSession": { "buyVwap": 94700.0, "buyUsd": 25000000.0, "buyDistPct": 0.42, "sellVwap": 95200.0, "sellUsd": 18000000.0, "sellDistPct": 0.1 },
+                "tiers": {
+                    "whaleSpot": { "netUsd": 3200000.0, "nonZeroZ": 2.9 },
+                    "whalePerp": { "netUsd": 400000.0, "nonZeroZ": 0.5 },
+                }
+            },
+            "nlns": { "regime": "long_buildup", "newLongsUsd": 14000000.0, "netOiChangeUsd": 12000000.0, "takerAttributedPct": 95.0 },
+            "depth": {
+                "historySpanHours": 72.0,
+                "bands": [
+                    { "bandBp": 50.0, "coverage": "reaches_bounds", "imbalance": 0.12, "imbalancePctRank": 70.0 },
+                    { "bandBp": 100.0, "coverage": "reaches_bounds", "imbalance": 0.22, "imbalancePctRank": 92.0 },
+                ]
+            }
+        });
+        let hl = json!({
+            "positions": [{ "side": "short", "label": "BearWhale", "notionalUsd": 4000000.0, "liquidationPx": 96200.0 }],
+            "orders": [{ "side": "sell", "label": "BearWhale", "orderType": "Take Profit Market", "price": 93500.0, "usd": 900000.0 }]
+        });
+        let onchain = OnchainSummary1h { coin_cex_outflow_usd: 12_000_000.0, net_bullish_usd: 12_000_000.0, events: 2, ..Default::default() };
+        let liqs = LiquidationsSummary1h::default();
+
+        let bull = score_confluence("BTC", Some(95_100.0), &signals, &context, &hl, &onchain, &liqs);
+        assert_eq!(bull.bias, "bullish");
+        assert!(bull.score >= 7, "score was {}", bull.score);
+        assert!(bull.llm_recommended);
+        assert!(bull.key_levels.iter().any(|l| l.kind == "whale_buy_vwap"));
+        assert!(bull.key_levels.iter().any(|l| l.kind == "hl_liquidation"));
+        assert!(bull.key_levels.iter().any(|l| l.kind == "hl_open_order"));
+
+        // Conflicted regime: bullish TWAP (+2) vs bearish perp whale anomaly (-2) + short buildup (-1) -> score -1, both sides >= 2 -> conflicted!
+        let conflict_sig = json!({ "slicers": signals["slicers"], "coincidences": [], "icebergs": [], "walls": [] });
+        let conflict_ctx = json!({
+            "flow": {
+                "whaleVwapSession": {},
+                "tiers": {
+                    "whaleSpot": { "netUsd": 0.0 },
+                    "whalePerp": { "netUsd": -4000000.0, "nonZeroZ": -2.7 },
+                }
+            },
+            "nlns": { "regime": "short_buildup", "newShortsUsd": 22000000.0, "netOiChangeUsd": 18000000.0, "takerAttributedPct": 90.0 },
+            "depth": null,
+        });
+        let conf = score_confluence("BTC", Some(95_100.0), &conflict_sig, &conflict_ctx, &json!({}), &OnchainSummary1h::default(), &liqs);
+        assert_eq!(conf.bias, "conflicted");
+        assert!(conf.llm_recommended);
+    }
+
+    #[test]
+    fn brief_markdown_and_mcp_tool_schema_are_well_formed() {
+        let tools = mcp_tools_schema();
+        let arr = tools.as_array().expect("tools schema array");
+        assert_eq!(arr.len(), 6);
+        assert!(arr.iter().any(|t| t["name"] == "get_market_brief"));
+        assert!(arr.iter().any(|t| t["name"] == "scan_confluence"));
+
+        let sample = json!({
+            "coin": "BTC",
+            "windowMin": 15,
+            "price": 95120.0,
+            "confluence": {
+                "bias": "bullish",
+                "score": 5,
+                "anomalyCount": 3,
+                "bullishFactors": ["Active TWAP buy on coinbase-spot"],
+                "bearishFactors": [],
+                "keyLevels": [{ "price": 94800.0, "distancePct": -0.34, "label": "L2 bid wall ($6.5M)" }]
+            },
+            "flow": {
+                "whaleSharePct": 41.0,
+                "avgBuyUsd": 35000.0,
+                "avgSellUsd": 14000.0,
+                "sizeSkewLog2": 1.32,
+                "whaleVwapSession": { "buyVwap": 94680.12345678, "buyUsd": 22000000.0, "buyDistPct": 0.46 },
+                "tiers": {
+                    "whaleSpot": { "netUsd": 2100000.0, "nonZeroZ": 2.4 },
+                    "whalePerp": { "netUsd": 500000.0 },
+                    "retailSpot": { "netUsd": 100000.0 },
+                    "retailPerp": { "netUsd": -400000.0 }
+                }
+            },
+            "nlns": { "venuesCovered": 9, "takerAttributedPct": 100.0, "regime": "long_buildup", "netOiChangeUsd": -9000000.0, "netOiChangePct": -0.08, "newLongsUsd": 15000000.0, "newShortsUsd": 5000000.0, "shortsClosedUsd": 6000000.0, "longsClosedUsd": 5000000.0 },
+            "depth": { "spreadBps": 0.02, "historySamples": 120, "historySpanHours": 88.0, "bands": [{ "bandBp": 100.0, "bidUsd": 80000000.0, "askUsd": 55000000.0, "imbalance": 0.185, "imbalancePctRank": 89.0, "coverage": "reaches_bounds" }] },
+            "longShort": { "ratio": 0.84, "venues": 4 }
+        });
+        let md = render_brief_markdown(&sample);
+        assert!(md.contains("Tradoor Market Microstructure Brief — BTC (15m)"));
+        assert!(md.contains("BULLISH"));
+        assert!(md.contains("`94,680.12`"));
+        assert!(md.contains("`-$9.0M`"));
+        assert!(md.contains("New Longs `+$15.0M`"));
+        assert!(md.contains("Cross-Venue L/S Ratio"));
+    }
+}

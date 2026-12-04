@@ -182,10 +182,50 @@ fn quoted(symbols: &[String]) -> String {
     symbols.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(",")
 }
 
+/// Exchange-provided aggressor order/tx identifier when a venue splits one
+/// aggressive market order across multiple passive fill messages (Coinbase
+/// `taker_order_id`, Bybit `seq`, Hyperliquid non-zero `hash`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderKey<'a> {
+    Str(&'a str),
+    Int(i64),
+}
+
+impl OrderKey<'_> {
+    pub fn into_owned_string(self) -> String {
+        match self {
+            OrderKey::Str(s) => s.to_string(),
+            OrderKey::Int(n) => n.to_string(),
+        }
+    }
+}
+
+/// Reject empty strings and Hyperliquid's all-zero system/vault hash (`0x000…000`).
+fn non_zero_hash(raw: Option<&str>) -> Option<&str> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    if hex.is_empty() || hex.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    Some(s)
+}
+
+fn bybit_seq_key(v: &Value) -> Option<OrderKey<'_>> {
+    if let Some(n) = v.as_i64().filter(|&n| n > 0) {
+        return Some(OrderKey::Int(n));
+    }
+    let s = v.as_str()?.trim();
+    (!s.is_empty() && s != "0").then_some(OrderKey::Str(s))
+}
+
 /// One trade as both readers need it: what it cost, how much, and whether the
 /// aggressor was buying — the taker's side, which is what flow counts.
 /// Venues that publish trade participants (currently Hyperliquid) also attach
-/// `taker` and `maker` wallet addresses borrowed from the JSON frame.
+/// `taker` and `maker` wallet addresses borrowed from the JSON frame, and
+/// multi-fill venues attach `order_key` for exact order reconstruction.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Print<'a> {
     pub symbol: &'a str,
@@ -195,10 +235,11 @@ pub struct Print<'a> {
     pub at: i64,
     pub taker: Option<&'a str>,
     pub maker: Option<&'a str>,
+    pub order_key: Option<OrderKey<'a>>,
 }
 
 fn plain_print<'a>(symbol: &'a str, price: f64, qty: f64, buy: bool, at: i64) -> Print<'a> {
-    Print { symbol, price, qty, buy, at, taker: None, maker: None }
+    Print { symbol, price, qty, buy, at, taker: None, maker: None, order_key: None }
 }
 
 /// A time an exchange writes as a string of milliseconds, which Gate takes to six decimals.
@@ -336,6 +377,7 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
                     at: r["time"].as_i64().unwrap_or_default(),
                     taker,
                     maker,
+                    order_key: non_zero_hash(r["hash"].as_str()).map(OrderKey::Str),
                 });
             }
         }
@@ -442,7 +484,9 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
             let (Some(symbol), Some(price), Some(qty)) = (frame["product_id"].as_str(), num(&frame["price"]), num(&frame["size"])) else { return };
             let at = frame["time"].as_str().map(parse_iso_ms).unwrap_or_default();
             // `side` is the maker's, so the taker bought when it is a sell.
-            into.push(plain_print(symbol, price, qty, frame["side"] == "sell", at));
+            let mut p = plain_print(symbol, price, qty, frame["side"] == "sell", at);
+            p.order_key = frame["taker_order_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(OrderKey::Str);
+            into.push(p);
         }
         Venue::BitstampSpot | Venue::BitstampPerp => {
             if frame["event"] != "trade" {
@@ -461,7 +505,9 @@ pub fn read_prints<'a>(venue: Venue, frame: &'a Value, into: &mut Vec<Print<'a>>
             let Some(rows) = frame["data"].as_array() else { return };
             for r in rows {
                 let (Some(symbol), Some(price), Some(qty)) = (r["s"].as_str(), num(&r["p"]), num(&r["v"])) else { continue };
-                into.push(plain_print(symbol, price, qty, r["S"] == "Buy", r["T"].as_i64().unwrap_or_default()));
+                let mut p = plain_print(symbol, price, qty, r["S"] == "Buy", r["T"].as_i64().unwrap_or_default());
+                p.order_key = bybit_seq_key(&r["seq"]);
+                into.push(p);
             }
         }
         _ => {
@@ -756,5 +802,36 @@ mod tests {
         assert_eq!(into.len(), 1);
         assert_eq!(into[0].taker, None);
         assert_eq!(into[0].maker, None);
+        assert_eq!(into[0].order_key, None);
+    }
+
+    #[test]
+    fn extracts_venue_order_keys_and_rejects_zero_hyperliquid_hash() {
+        let mut into = Vec::new();
+        let cb: Value = serde_json::from_str(
+            r#"{"type":"match","trade_id":1,"side":"sell","size":"0.5","price":"75479","product_id":"BTC-USD","time":"2026-11-05T15:54:35.753Z","taker_order_id":"ord-uuid-1"}"#,
+        )
+        .unwrap();
+        read_prints(Venue::CoinbaseSpot, &cb, &mut into);
+        assert_eq!(into[0].order_key, Some(OrderKey::Str("ord-uuid-1")));
+
+        let bybit: Value = serde_json::from_str(
+            r#"{"topic":"publicTrade.BTCUSDT","data":[{"s":"BTCUSDT","p":"84251.5","v":"0.2","S":"Buy","T":9,"seq":987654321},{"s":"BTCUSDT","p":"84252","v":"0.1","S":"Buy","T":9,"seq":"987654322"}]}"#,
+        )
+        .unwrap();
+        read_prints(Venue::BybitPerp, &bybit, &mut into);
+        assert_eq!(into[0].order_key, Some(OrderKey::Int(987_654_321)));
+        assert_eq!(into[1].order_key, Some(OrderKey::Str("987654322")));
+
+        let hl: Value = serde_json::from_str(
+            r#"{"channel":"trades","data":[
+                {"coin":"BTC","side":"B","px":"84120.0","sz":"2.5","time":1790000000000,"hash":"0x0000000000000000000000000000000000000000000000000000000000000000"},
+                {"coin":"BTC","side":"B","px":"84121.0","sz":"1.5","time":1790000000001,"hash":"0xabcdef123456"}
+            ]}"#,
+        )
+        .unwrap();
+        read_prints(Venue::HyperliquidPerp, &hl, &mut into);
+        assert_eq!(into[0].order_key, None, "all-zero HL hash must be rejected");
+        assert_eq!(into[1].order_key, Some(OrderKey::Str("0xabcdef123456")));
     }
 }
