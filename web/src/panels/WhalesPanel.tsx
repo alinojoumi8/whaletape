@@ -19,6 +19,9 @@ import { tfMs } from '../lib/timeframes';
 import { formatClock } from '../lib/timezone';
 import { hlOrderTag } from '../lib/whale-detector';
 import {
+  askWhaleAi,
+  fetchConfluenceAlerts,
+  fetchWhaleAiStatus,
   fetchWhaleBrief,
   fetchWhaleBriefMarkdown,
   fetchWhalePositions,
@@ -27,6 +30,7 @@ import {
   holdWhaleBook,
   holdWhaleCoin,
   saveWhaleWatch,
+  sendTestConfluenceAlert,
   setWhaleAlertThreshold,
   whaleCoinOf,
   whaleEvents,
@@ -46,10 +50,13 @@ import {
   whaleVenueName,
   writeWhalePanel,
   type ActiveSlicerSignal,
+  type ConfluenceAlertRecord,
   type HlWhaleOrder,
   type HlWhalePosition,
   type HlWhaleSnapshot,
   type TierFlowSnapshot,
+  type WhaleAiStatus,
+  type WhaleAiTurn,
   type WhaleBriefSnapshot,
   type WhaleEvent,
   type WhaleKind,
@@ -129,14 +136,23 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
   const [paused, setPaused] = createSignal(false);
   const [frozen, setFrozen] = createSignal<WhaleEvent[]>([]);
   const [hlSnap, setHlSnap] = createSignal<HlWhaleSnapshot | null>(null);
-  const [drawerView, setDrawerView] = createSignal<'feed' | 'hl' | 'ctx'>('feed');
+  const [drawerView, setDrawerView] = createSignal<'feed' | 'hl' | 'ctx' | 'ai'>('feed');
   const [barMode, setBarMode] = createSignal<'vol' | 'avg'>('vol');
   const [ctxWin, setCtxWin] = createSignal<15 | 60 | 240>(15);
   const [ctxSnap, setCtxSnap] = createSignal<WhaleBriefSnapshot | null>(null);
   const [copyState, setCopyState] = createSignal<'' | 'brief' | 'mcp'>('');
   const [activeSlicers, setActiveSlicers] = createSignal<ActiveSlicerSignal[]>([]);
+  const [aiStatus, setAiStatus] = createSignal<WhaleAiStatus | null>(null);
+  const [aiAlerts, setAiAlerts] = createSignal<ConfluenceAlertRecord[]>([]);
+  const [aiTurns, setAiTurns] = createSignal<WhaleAiTurn[]>([]);
+  const [aiInput, setAiInput] = createSignal('');
+  const [aiBusy, setAiBusy] = createSignal(false);
+  const [aiErr, setAiErr] = createSignal('');
+  const [testAlertMsg, setTestAlertMsg] = createSignal('');
+  const [testAlertBusy, setTestAlertBusy] = createSignal(false);
   const hlView = () => drawerView() === 'hl';
   const ctxView = () => drawerView() === 'ctx';
+  const aiView = () => drawerView() === 'ai';
   const [tgState, setTgState] = createSignal<{
     configured: boolean;
     linked: boolean;
@@ -297,6 +313,93 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
       clearInterval(timer);
     });
   });
+
+  // Poll AI/alert readiness & recent confluence alerts while the AI drawer is open.
+  createEffect(() => {
+    if (!aiView()) return;
+    let alive = true;
+    const load = () => {
+      void fetchWhaleAiStatus()
+        .then((s) => {
+          if (alive) setAiStatus(s);
+        })
+        .catch(() => {});
+      void fetchConfluenceAlerts(undefined, 12)
+        .then((res) => {
+          if (alive && Array.isArray(res?.alerts)) setAiAlerts(res.alerts);
+        })
+        .catch(() => {});
+    };
+    load();
+    const timer = setInterval(load, 20_000);
+    onCleanup(() => {
+      alive = false;
+      clearInterval(timer);
+    });
+  });
+
+  const submitAiQuestion = async (promptText: string, includeScan = false) => {
+    const q = promptText.trim();
+    if (!q || aiBusy()) return;
+    setAiErr('');
+    setAiInput('');
+    const prevTurns = aiTurns();
+    const history = prevTurns
+      .filter((t) => !t.unconfigured)
+      .slice(-6)
+      .map((t) => ({ role: t.role, content: t.content }));
+    setAiTurns([...prevTurns, { role: 'user', content: q, at: Date.now() }]);
+    setAiBusy(true);
+    try {
+      const res = await askWhaleAi({
+        coin: coin(),
+        windowMin: ctxWin(),
+        question: q,
+        includeScan,
+        history,
+      });
+      const scoreStr = `${res.score >= 0 ? '+' : ''}${res.score}`;
+      const meta = `${res.coin} · ${res.bias.toUpperCase()} (${scoreStr}, ${res.anomalyCount} sig)${res.model ? ` · ${res.model}` : ''}`;
+      if (res.configured && res.answer) {
+        setAiTurns((list) => [...list, { role: 'assistant', content: res.answer!, at: Date.now(), meta, briefMarkdown: res.briefMarkdown }]);
+      } else {
+        setAiTurns((list) => [
+          ...list,
+          {
+            role: 'assistant',
+            content: res.hint ?? 'LLM API key is not configured yet. Copy the live brief below to paste into any LLM.',
+            at: Date.now(),
+            meta,
+            briefMarkdown: res.briefMarkdown,
+            unconfigured: true,
+          },
+        ]);
+      }
+    } catch (e) {
+      setAiErr(e instanceof Error ? e.message : 'AI request failed');
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const triggerTestConfluenceAlert = async () => {
+    if (testAlertBusy()) return;
+    setTestAlertBusy(true);
+    setTestAlertMsg('');
+    try {
+      const res = await sendTestConfluenceAlert(coin(), ctxWin());
+      setTestAlertMsg(
+        res.delivered
+          ? `Sent ${res.coin} test alert (${res.bias.toUpperCase()}${res.aiIncluded ? ' + AI' : ''})`
+          : 'Not linked yet — link Telegram/Discord in Settings → Alerts',
+      );
+      setTimeout(() => setTestAlertMsg(''), 5_000);
+    } catch (e) {
+      setTestAlertMsg(e instanceof Error ? e.message : 'Test alert failed');
+    } finally {
+      setTestAlertBusy(false);
+    }
+  };
 
   const copyAiBrief = async () => {
     try {
@@ -557,6 +660,14 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
         >
           CTX
         </button>
+        <button
+          class="wh-hl-tab"
+          classList={{ on: aiView() }}
+          data-tip="In-app AI microstructure analyst & automated confluence alerts"
+          onClick={() => setDrawerView((v) => (v === 'ai' ? 'feed' : 'ai'))}
+        >
+          AI
+        </button>
         <Show when={hlPositions().length > 0 || hlOrders().length > 0}>
           <button
             class="wh-hl-tab"
@@ -693,6 +804,9 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
       </Show>
 
       <div class="wh-body">
+        <Show
+          when={aiView()}
+          fallback={
         <div class="scroll" onMouseEnter={pauseFeed} onMouseLeave={resumeFeed}>
           <Show
             when={ctxView()}
@@ -966,6 +1080,13 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
                             </div>
                             <div class="wh-ctx-actions">
                               <button
+                                class="wh-hl-tab on"
+                                data-tip="Open the in-app AI Microstructure Drawer for live Q&A"
+                                onClick={() => setDrawerView('ai')}
+                              >
+                                Ask AI
+                              </button>
+                              <button
                                 class="wh-hl-tab"
                                 data-tip="Copy compact Markdown brief + prompt for any LLM"
                                 onClick={() => void copyAiBrief()}
@@ -1217,6 +1338,204 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
             </div>
           </Show>
         </div>
+          }
+        >
+          <div class="wh-ai-drawer">
+            <div class="wh-hl-head">
+              <div class="wh-hl-htitle">
+                <strong>AI Microstructure · {coin()}</strong>
+                <span class="wh-hl-hmeta num">
+                  <Show when={aiStatus()?.llmConfigured} fallback={tl('Deterministic mode · add TRADOOR_LLM_API_KEY for live chat')}>
+                    {aiStatus()!.provider} · {aiStatus()!.model}
+                  </Show>
+                </span>
+              </div>
+              <span class="wh-seg">
+                <For each={CTX_WINDOWS}>
+                  {(w) => (
+                    <button classList={{ on: ctxWin() === w }} onClick={() => setCtxWin(w)}>
+                      {w < 60 ? `${w}m` : `${w / 60}h`}
+                    </button>
+                  )}
+                </For>
+              </span>
+              <Show when={aiTurns().length > 0}>
+                <button class="wh-hl-tab" onClick={() => setAiTurns([])}>
+                  {tl('Clear')}
+                </button>
+              </Show>
+              <button class="wh-hl-tab" onClick={() => setDrawerView('feed')}>
+                {tl('Feed')}
+              </button>
+            </div>
+
+            <div class="wh-ai-status-bar">
+              <span class="wh-ctx-z" classList={{ bull: aiStatus()?.llmConfigured === true }}>
+                {aiStatus()?.llmConfigured ? 'LLM Ready' : 'LLM Key Unset'}
+              </span>
+              <span
+                class="wh-ctx-z"
+                classList={{ bull: aiStatus()?.notifyLinked === true }}
+                data-tip={
+                  aiStatus()?.telegramLinked
+                    ? `Telegram linked · Confluence cooldown ${aiStatus()?.cooldownMin ?? 15}m`
+                    : 'Link Telegram/Discord in Settings → Alerts to receive automated confluence alerts'
+                }
+              >
+                {aiStatus()?.telegramLinked
+                  ? `TG Alerts · ${aiStatus()?.cooldownMin ?? 15}m`
+                  : aiStatus()?.notifyLinked
+                    ? 'Alerts Linked'
+                    : 'Alerts Unlinked'}
+              </span>
+              <button
+                class="wh-hl-tab"
+                style={{ 'margin-left': 'auto' }}
+                disabled={testAlertBusy()}
+                data-tip="Send a live [TEST] confluence alert to your linked Telegram / Discord / Push"
+                onClick={() => void triggerTestConfluenceAlert()}
+              >
+                {testAlertBusy() ? 'Sending…' : 'Test Alert'}
+              </button>
+            </div>
+
+            <Show when={testAlertMsg()}>
+              {(msg) => <div class="wh-ai-note">{msg()}</div>}
+            </Show>
+
+            <div class="wh-ai-prompts">
+              <button
+                class="wh-ai-chip"
+                disabled={aiBusy()}
+                onClick={() => void submitAiQuestion('Analyze the current orderflow setup, spot-vs-perp/OI alignment, and next likely move.')}
+              >
+                Analyze setup
+              </button>
+              <button
+                class="wh-ai-chip"
+                disabled={aiBusy()}
+                onClick={() => void submitAiQuestion('What are the main short-squeeze, long-liquidation, or bull/bear trap risks right now?')}
+              >
+                Squeeze / trap?
+              </button>
+              <button
+                class="wh-ai-chip"
+                disabled={aiBusy()}
+                onClick={() => void submitAiQuestion('Give concrete bullish and bearish invalidation price levels from the Whale VWAPs, walls, and HL levels.')}
+              >
+                Invalidation levels
+              </button>
+              <button
+                class="wh-ai-chip"
+                disabled={aiBusy()}
+                onClick={() => void submitAiQuestion('Scan all tracked coins and rank the cleanest setups right now.', true)}
+              >
+                Scan all coins
+              </button>
+            </div>
+
+            <div class="wh-ai-thread">
+              <Show when={aiTurns().length === 0}>
+                <div class="wh-ctx-card">
+                  <div class="wh-ctx-title">
+                    <span>Recent Automated Confluence Alerts</span>
+                    <span class="num">{aiAlerts().length}</span>
+                  </div>
+                  <Show
+                    when={aiAlerts().length > 0}
+                    fallback={
+                      <div class="dim" style={{ 'font-size': '.61rem', 'line-height': '1.4' }}>
+                        Background scanner checks watched coins every 60s and dispatches alerts whenever ≥2 microstructure pillars align (cooldown {aiStatus()?.cooldownMin ?? 15}m). Pick a quick prompt above or ask anything about {coin()}.
+                      </div>
+                    }
+                  >
+                    <div class="wh-ai-alerts">
+                      <For each={aiAlerts().slice(0, 6)}>
+                        {(a) => (
+                          <div class="wh-ai-alert-row">
+                            <div class="wh-ctx-row">
+                              <span class="wh-hl-coin">{a.coin}</span>
+                              <span
+                                class="wh-badge"
+                                classList={{
+                                  bull: a.bias === 'bullish',
+                                  bear: a.bias === 'bearish',
+                                  conflicted: a.bias === 'conflicted',
+                                }}
+                              >
+                                {a.bias.toUpperCase()} {a.score >= 0 ? `+${a.score}` : a.score}
+                              </span>
+                              <span class="dim num" style={{ 'margin-left': 'auto' }}>
+                                {formatClock(a.at).slice(0, 5)}
+                              </span>
+                            </div>
+                            <Show when={a.aiSummary}>
+                              {(s) => <div class="wh-ai-msg-body">{s()}</div>}
+                            </Show>
+                            <Show when={!a.aiSummary && (a.bullishFactors.length > 0 || a.bearishFactors.length > 0)}>
+                              <div class="wh-ctx-factors">
+                                <For each={a.bullishFactors.slice(0, 2)}>{(f) => <div class="bull">▲ {f}</div>}</For>
+                                <For each={a.bearishFactors.slice(0, 2)}>{(f) => <div class="bear">▼ {f}</div>}</For>
+                              </div>
+                            </Show>
+                          </div>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+                </div>
+              </Show>
+
+              <For each={aiTurns()}>
+                {(turn) => (
+                  <div class="wh-ai-msg" classList={{ user: turn.role === 'user', assistant: turn.role === 'assistant' }}>
+                    <div class="wh-ai-msg-head">
+                      <span>{turn.role === 'user' ? 'You' : 'WhaleTape AI'}</span>
+                      <Show when={turn.meta}>{(m) => <span class="dim num">{m()}</span>}</Show>
+                    </div>
+                    <div class="wh-ai-msg-body">{turn.content}</div>
+                    <Show when={turn.unconfigured && turn.briefMarkdown}>
+                      <div class="wh-ctx-actions" style={{ 'margin-top': '4px' }}>
+                        <button class="wh-hl-tab" onClick={() => void copyAiBrief()}>
+                          {copyState() === 'brief' ? 'Copied Brief!' : 'Copy Live Brief'}
+                        </button>
+                        <button class="wh-hl-tab" onClick={() => void copyMcpUrl()}>
+                          {copyState() === 'mcp' ? 'MCP URL Copied!' : 'Copy MCP URL'}
+                        </button>
+                      </div>
+                    </Show>
+                  </div>
+                )}
+              </For>
+
+              <Show when={aiBusy()}>
+                <div class="wh-ai-msg assistant dim">Analyzing live {coin()} microstructure…</div>
+              </Show>
+              <Show when={aiErr()}>
+                {(e) => <div class="wh-ai-note bear">{e()}</div>}
+              </Show>
+            </div>
+
+            <form
+              class="wh-ai-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submitAiQuestion(aiInput());
+              }}
+            >
+              <input
+                type="text"
+                placeholder={`Ask about ${coin()} flow, OI, walls, levels…`}
+                value={aiInput()}
+                onInput={(e) => setAiInput(e.currentTarget.value)}
+                disabled={aiBusy()}
+              />
+              <button type="submit" class="wh-hl-tab on" disabled={aiBusy() || !aiInput().trim()}>
+                Send
+              </button>
+            </form>
+          </div>
+        </Show>
         <Show when={paused() && drawerView() === 'feed'}>
           <div class="wh-paused">
             {tl('PAUSED')}

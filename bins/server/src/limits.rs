@@ -43,6 +43,10 @@ pub const NEW_OWNERS: Rate = Rate { name: "new-owners", per_min: 0.5, burst: 20.
 pub const OPEN_INTEREST: Rate = Rate { name: "open-interest", per_min: 120.0, burst: 60.0 };
 /// Multi-venue long/short ratio fetches, which fan out to upstream exchanges on cache miss.
 pub const LONG_SHORT: Rate = Rate { name: "long-short", per_min: 60.0, burst: 20.0 };
+/// In-app AI microstructure Q&A & test alert requests per address.
+pub const AI_ASK: Rate = Rate { name: "ai-ask", per_min: 12.0, burst: 6.0 };
+/// Shared global AI completion cap across all visitors so LLM API spend stays bounded.
+pub const AI_GLOBAL: Rate = Rate { name: "ai-global", per_min: 40.0, burst: 15.0 };
 /// Relayed exchange REST calls from one address.
 pub const RELAY_REST: Rate = Rate { name: "relay-rest", per_min: 240.0, burst: 120.0 };
 /// Relayed calls to one exchange host from everyone: well inside the lightest

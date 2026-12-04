@@ -25,11 +25,16 @@ import {
   WHALE_KINDS,
   whaleVenueLabel,
   type HlWhaleSnapshot,
+  type WhaleAiAskResponse,
+  type WhaleAiStatus,
+  type WhaleAiTurn,
   type WhaleBriefSnapshot,
   type WhaleContextSnapshot,
   type WhaleEvent,
   type WhaleKind,
   type WhaleSignalsSnapshot,
+  type ConfluenceAlertRecord,
+  type TestConfluenceAlertResponse,
 } from './whale-types';
 
 const MAX_IN_MEMORY = 6_000;
@@ -847,4 +852,34 @@ export async function fetchWhaleBriefMarkdown(coin: string, windowMin = 15): Pro
   const res = await fetch(`/api/whales/brief?${params.toString()}`);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.text();
+}
+
+export function fetchWhaleAiStatus(): Promise<WhaleAiStatus> {
+  return apiJson<WhaleAiStatus>('/api/whales/ai/status');
+}
+
+export function fetchConfluenceAlerts(coin?: string, limit = 15): Promise<{ now: number; cooldownMin: number; alerts: ConfluenceAlertRecord[] }> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (coin) params.set('coin', coin);
+  return apiJson(`/api/whales/confluence-alerts?${params.toString()}`);
+}
+
+export function askWhaleAi(req: {
+  coin: string;
+  windowMin: number;
+  question: string;
+  includeScan?: boolean;
+  history?: Pick<WhaleAiTurn, 'role' | 'content'>[];
+}): Promise<WhaleAiAskResponse> {
+  return apiJson<WhaleAiAskResponse>('/api/whales/ai/ask', {
+    method: 'POST',
+    body: req,
+  });
+}
+
+export function sendTestConfluenceAlert(coin: string, windowMin = 15): Promise<TestConfluenceAlertResponse> {
+  return apiJson<TestConfluenceAlertResponse>('/api/whales/confluence-alerts/test', {
+    method: 'POST',
+    body: { coin, windowMin },
+  });
 }

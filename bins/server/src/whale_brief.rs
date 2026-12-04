@@ -662,7 +662,7 @@ async fn query_1h_onchain_and_liqs(pool: &deadpool_postgres::Pool, coin: &str, n
     (onchain, liqs)
 }
 
-async fn build_coin_brief(state: &AppState, coin: &str, window_min: i64, include_long_short: bool) -> Value {
+pub(crate) async fn build_coin_brief(state: &AppState, coin: &str, window_min: i64, include_long_short: bool) -> Value {
     let now = now_ms();
     let w_min = window_min.clamp(1, 1_440);
     let signals = state
@@ -727,7 +727,7 @@ async fn build_coin_brief(state: &AppState, coin: &str, window_min: i64, include
     })
 }
 
-async fn build_confluence_scan(state: &AppState, window_min: i64) -> Value {
+pub(crate) async fn build_confluence_scan(state: &AppState, window_min: i64) -> Value {
     let now = now_ms();
     let w_min = window_min.clamp(1, 1_440);
     let coins: Vec<String> = state

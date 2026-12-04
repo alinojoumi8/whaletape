@@ -31,6 +31,7 @@ mod import;
 mod indices;
 mod journal;
 mod limits;
+mod llm;
 mod long_short;
 mod messenger;
 mod notify;
@@ -49,6 +50,7 @@ mod telegram;
 mod trade_hub;
 mod trades;
 mod training;
+mod whale_alerts;
 mod whale_brief;
 mod whale_context;
 mod whale_dex;
@@ -120,6 +122,22 @@ struct Cli {
     /// Without one the page has nothing to read.
     #[arg(long, env = "TRADOOR_ADMIN_KEY", default_value = "", hide_env_values = true)]
     admin_key: String,
+    /// Optional LLM provider for confluence alert summaries and the in-app AI drawer:
+    /// auto (infer from key) | anthropic | openai | openrouter | gemini | ollama.
+    #[arg(long, env = "TRADOOR_LLM_PROVIDER", default_value = "auto")]
+    llm_provider: String,
+    /// Optional LLM API key (never logged or returned to browsers).
+    #[arg(long, env = "TRADOOR_LLM_API_KEY", default_value = "", hide_env_values = true)]
+    llm_api_key: String,
+    /// Optional LLM model override (e.g. claude-sonnet-4-20250514, gpt-4.1-mini, gemini-2.5-flash).
+    #[arg(long, env = "TRADOOR_LLM_MODEL", default_value = "")]
+    llm_model: String,
+    /// Optional custom LLM base URL (OpenRouter, local Ollama, or OpenAI-compatible proxy).
+    #[arg(long, env = "TRADOOR_LLM_BASE_URL", default_value = "")]
+    llm_base_url: String,
+    /// Minimum minutes between automated confluence alerts per coin (bypassed on bias flip).
+    #[arg(long, env = "TRADOOR_CONFLUENCE_COOLDOWN_MIN", default_value_t = whale_alerts::default_cooldown_min())]
+    confluence_cooldown_min: u64,
 }
 
 #[derive(Subcommand)]
@@ -291,6 +309,11 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
             let long_short = long_short::LongShort::new(doh.clone());
+            let llm = match llm::LlmConfig::resolve(&cli.llm_provider, &cli.llm_api_key, &cli.llm_model, &cli.llm_base_url) {
+                Some(cfg) => Some(llm::LlmClient::start(cfg, &doh)?),
+                None => None,
+            };
+            let confluence_alerts = whale_alerts::ConfluenceAlerts::new(cli.confluence_cooldown_min);
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let state = api::AppState {
                 econ,
@@ -299,6 +322,8 @@ async fn main() -> anyhow::Result<()> {
                 whales: Some(whales_svc.clone()),
                 hl_whales: Some(hl_whales),
                 long_short,
+                llm,
+                confluence_alerts,
                 telegram,
                 discord,
                 push,
@@ -318,6 +343,7 @@ async fn main() -> anyhow::Result<()> {
                 messenger,
                 shutdown: shutdown_rx,
             };
+            whale_alerts::start(state.clone());
             let app = api::router(state, cli.data_dir.clone(), cli.web_dir.clone());
             let listener = tokio::net::TcpListener::bind(cli.bind).await.with_context(|| format!("binding {}", cli.bind))?;
             tracing::info!(addr = %cli.bind, "listening");

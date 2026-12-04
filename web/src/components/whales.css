@@ -881,3 +881,125 @@
     display: none;
   }
 }
+
+/* In-app AI Microstructure Drawer (`AI` tab in WhalesPanel) */
+.wh-ai-drawer {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.wh-ai-status-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  flex-wrap: wrap;
+}
+.wh-ai-note {
+  padding: 4px 8px;
+  font-size: .6rem;
+  color: var(--text);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+}
+.wh-ai-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+}
+.wh-ai-chip {
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: .58rem;
+  cursor: pointer;
+}
+.wh-ai-chip:hover:not(:disabled) {
+  border-color: var(--primary);
+}
+.wh-ai-chip:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.wh-ai-thread {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wh-ai-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 7px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--surface);
+  font-size: .63rem;
+}
+.wh-ai-msg.user {
+  background: color-mix(in oklab, var(--primary) 10%, var(--surface));
+  border-color: color-mix(in oklab, var(--primary) 35%, var(--border));
+}
+.wh-ai-msg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: .56rem;
+  font-weight: 700;
+  color: var(--dim);
+  text-transform: uppercase;
+  letter-spacing: .03em;
+}
+.wh-ai-msg-body {
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.42;
+  color: var(--text);
+}
+.wh-ai-alerts {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.wh-ai-alert-row {
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wh-ai-form {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+.wh-ai-form input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: .64rem;
+}
+.wh-ai-form input:focus {
+  outline: none;
+  border-color: var(--primary);
+}

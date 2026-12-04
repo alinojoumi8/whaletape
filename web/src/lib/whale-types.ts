@@ -317,6 +317,69 @@ export interface WhaleBriefSnapshot extends WhaleContextSnapshot {
   } | null;
 }
 
+export interface WhaleAiStatus {
+  llmConfigured: boolean;
+  provider: string | null;
+  model: string | null;
+  telegramConfigured: boolean;
+  telegramBot: string | null;
+  telegramLinked: boolean;
+  discordConfigured: boolean;
+  pushConfigured: boolean;
+  notifyLinked: boolean;
+  confluenceAlertsActive: boolean;
+  cooldownMin: number;
+  recentAlertCount: number;
+}
+
+export interface ConfluenceAlertRecord {
+  id: string;
+  at: number;
+  coin: string;
+  price?: number;
+  bias: 'bullish' | 'bearish' | 'conflicted' | 'neutral';
+  score: number;
+  anomalyCount: number;
+  bullishFactors: string[];
+  bearishFactors: string[];
+  aiSummary?: string;
+  deliveredOwners: number;
+}
+
+export interface WhaleAiTurn {
+  role: 'user' | 'assistant';
+  content: string;
+  at?: number;
+  meta?: string;
+  briefMarkdown?: string;
+  unconfigured?: boolean;
+}
+
+export interface WhaleAiAskResponse {
+  configured: boolean;
+  coin: string;
+  windowMin: number;
+  price?: number | null;
+  bias: 'bullish' | 'bearish' | 'conflicted' | 'neutral';
+  score: number;
+  anomalyCount: number;
+  provider: string | null;
+  model: string | null;
+  answer: string | null;
+  briefMarkdown: string;
+  hint?: string;
+}
+
+export interface TestConfluenceAlertResponse {
+  delivered: boolean;
+  coin: string;
+  bias: string;
+  score: number;
+  anomalyCount: number;
+  aiIncluded: boolean;
+  preview: string;
+}
+
 export interface HlWhaleSnapshot {
   trackedWallets: number;
   updatedAt: number;

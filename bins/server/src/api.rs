@@ -13,7 +13,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tradoor_store::DataDir;
 
-use crate::{account, alerts, catalog::Catalog, discord, drawings, econ, favourites, flow, footprint, footprint_history, heatmap, indices, journal, limits, liquidations, long_short, notify, open_interest, push, relay, seconds, session, signals, telegram, training, whale_brief, whale_hyperliquid, whales, workspaces};
+use crate::{account, alerts, catalog::Catalog, discord, drawings, econ, favourites, flow, footprint, footprint_history, heatmap, indices, journal, limits, liquidations, llm, long_short, notify, open_interest, push, relay, seconds, session, signals, telegram, training, whale_alerts, whale_brief, whale_hyperliquid, whales, workspaces};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -41,6 +41,10 @@ pub struct AppState {
     pub hl_whales: Option<Arc<whale_hyperliquid::HyperliquidWhales>>,
     /// Multi-venue Top-Trader Long/Short Account Ratio aggregator.
     pub long_short: Arc<long_short::LongShort>,
+    /// Optional server-side LLM client for confluence alert takes & in-app AI Q&A.
+    pub llm: Option<Arc<llm::LlmClient>>,
+    /// Event-driven multi-pillar confluence alert tracker & ring buffer.
+    pub confluence_alerts: Arc<whale_alerts::ConfluenceAlerts>,
     /// Absent when no Telegram bot token was given.
     pub telegram: Option<Arc<telegram::Telegram>>,
     /// Absent unless all four Discord keys were given.
@@ -213,6 +217,10 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/whales/context", get(whales::context))
         .route("/whales/brief", get(whale_brief::brief))
         .route("/whales/scan", get(whale_brief::scan))
+        .route("/whales/ai/status", get(whale_alerts::get_ai_status))
+        .route("/whales/ai/ask", axum::routing::post(whale_alerts::post_ai_ask))
+        .route("/whales/confluence-alerts", get(whale_alerts::get_confluence_alerts))
+        .route("/whales/confluence-alerts/test", axum::routing::post(whale_alerts::post_test_confluence_alert))
         .route("/whales/positions", get(whale_positions))
         .route("/mcp", get(whale_brief::mcp_info).post(whale_brief::mcp_rpc))
         .route("/whales/watch", get(whales::get_watches))
