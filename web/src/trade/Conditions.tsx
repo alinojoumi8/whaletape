@@ -116,7 +116,7 @@ export function ConditionsEditor(props: { state: ReturnType<typeof useConditions
           + Another condition
         </button>
       </Show>
-      <p class="dim om-note">Checked while tradoor is open; candles once each closes. The order goes out, held to your guards, the moment they are met.</p>
+      <p class="dim om-note">Checked while WhaleTape is open; candles once each closes. The order goes out, held to your guards, the moment they are met.</p>
     </div>
   );
 }

@@ -215,7 +215,7 @@ function Ticket(props: { panel: TradePanelState; account: AccountRef; market: st
     const c = coin();
     if (!c) return;
     const m = await venueMarket(a(), c);
-    if (!m) return toast({ tone: 'warn', title: 'No DOM for it', body: `tradoor has no ${VENUE_NAME[a().venue]} ${c} market to draw` });
+    if (!m) return toast({ tone: 'warn', title: 'No DOM for it', body: `WhaleTape has no ${VENUE_NAME[a().venue]} ${c} market to draw` });
     const held = domOf(a().id);
     if (held) {
       setPanelMarket(held.id, m);

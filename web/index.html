@@ -4,48 +4,46 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark" />
-    <!-- Before anything of the app: on the old address, on to tradoorterminal.com (public/moved.js). -->
-    <script src="/moved.js"></script>
-    <meta name="theme-color" content="#070907" />
-    <title>Tradoor Terminal — crypto charts, TPO market profile, open interest &amp; liquidations</title>
-    <meta name="description" content="Tradoor Terminal, a fast trading terminal in the browser: crypto candle charts and TPO market profiles, aggregated open interest and live liquidations from Binance, Bybit, OKX, Bitget, Hyperliquid, Kraken and Lighter. Free, no sign-up." />
+    <meta name="theme-color" content="#0d1216" />
+    <title>WhaleTape — crypto orderflow, whale watcher, TPO profile &amp; liquidations</title>
+    <meta name="description" content="WhaleTape, a fast open-source crypto trading terminal in the browser: live whale watcher, on-chain exchange flows, perp DEX whales, candle charts, TPO market profiles, open interest, long/short ratio and liquidations across Binance, Bybit, OKX, Bitget, Hyperliquid, Kraken, GMX, Lighter and Drift." />
     <meta name="robots" content="index, follow, max-image-preview:large" />
-    <meta name="application-name" content="Tradoor Terminal" />
-    <meta name="apple-mobile-web-app-title" content="Tradoor" />
+    <meta name="application-name" content="WhaleTape" />
+    <meta name="apple-mobile-web-app-title" content="WhaleTape" />
     <meta property="og:type" content="website" />
-    <meta property="og:site_name" content="Tradoor Terminal" />
-    <meta property="og:title" content="Tradoor Terminal — crypto charts, TPO market profile &amp; liquidations" />
-    <meta property="og:description" content="Candle charts, TPO market profiles, aggregated open interest and live liquidations from every major crypto exchange, in the browser." />
-    <meta property="og:image" content="/og.png?v=3" />
+    <meta property="og:site_name" content="WhaleTape" />
+    <meta property="og:title" content="WhaleTape — crypto orderflow, whale watcher &amp; liquidations" />
+    <meta property="og:description" content="Multi-exchange crypto orderflow, whale watcher, on-chain exchange flows, TPO market profiles, aggregated open interest and live liquidations in the browser." />
+    <meta property="og:image" content="/og.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="Tradoor Terminal: the owl mark and the name" />
+    <meta property="og:image:alt" content="WhaleTape — multi-exchange crypto orderflow and whale watcher terminal" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Tradoor Terminal — crypto charts, TPO market profile &amp; liquidations" />
-    <meta name="twitter:description" content="Candle charts, TPO market profiles, aggregated open interest and live liquidations from every major crypto exchange." />
-    <meta name="twitter:image" content="/og.png?v=3" />
-    <link rel="icon" href="/favicon.svg?v=4" type="image/svg+xml" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=3" />
+    <meta name="twitter:title" content="WhaleTape — crypto orderflow, whale watcher &amp; liquidations" />
+    <meta name="twitter:description" content="Multi-exchange crypto orderflow, whale watcher, on-chain exchange flows, TPO market profiles, open interest and live liquidations." />
+    <meta name="twitter:image" content="/og.png" />
+    <link rel="icon" href="/favicon.png?v=1" type="image/png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=4" />
     <link rel="manifest" href="/site.webmanifest" />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
         "@type": "WebApplication",
-        "name": "Tradoor Terminal",
-        "alternateName": "tradoor",
-        "url": "https://tradoorterminal.com/",
-        "image": "https://tradoorterminal.com/logo.svg",
+        "name": "WhaleTape",
+        "alternateName": "WhaleTape Terminal",
+        "url": "https://github.com/alinojoumi8/whaletape",
+        "image": "/whaletape-logo.png",
         "applicationCategory": "FinanceApplication",
         "operatingSystem": "Any (web browser)",
         "browserRequirements": "Requires JavaScript and WebAssembly",
-        "description": "A trading terminal in the browser: crypto candle charts, TPO market profiles, aggregated open interest and live liquidations across Binance, Bybit, OKX, Bitget, Hyperliquid, Kraken and Lighter.",
+        "description": "An open-source crypto orderflow and whale-watching terminal in the browser: multi-exchange tape & orderbook whales, on-chain BTC/EVM exchange flows, Hyperliquid/GMX/Lighter/Drift perp DEX whales, TPO market profiles, aggregated open interest, long/short ratios and live liquidations.",
         "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
         "featureList": [
-          "Candle charts with indicators: EMA, RSI, Stochastic RSI, volume",
+          "Cross-exchange Whale Watcher: tape prints, orderbook walls, liquidations, on-chain BTC/EVM exchange flows and perp DEX whales",
+          "Multi-venue Long/Short Ratio sub-pane aligned with the chart",
+          "Candle charts, footprint, heatmap and indicators: EMA, RSI, Stochastic RSI, volume, Frost Script",
           "TPO and volume market profile with value area, POC and initial balance",
-          "Aggregated open interest across exchanges",
-          "Live liquidations from eleven exchanges",
-          "Drawing tools: trendlines, channels, Fibonacci, long and short positions",
+          "Aggregated open interest and live liquidations across eleven+ exchanges",
           "Watchlists with sections, split layouts and linked panels"
         ]
       }
@@ -55,8 +53,8 @@
   <body>
     <div id="root"></div>
     <noscript>
-      <h1>Tradoor Terminal — a crypto trading terminal in the browser</h1>
-      <p>Candle charts and TPO market profiles, aggregated open interest and live liquidations from Binance, Bybit, OKX, Bitget, Hyperliquid, Kraken and Lighter. The charts are drawn with WebAssembly and need JavaScript.</p>
+      <h1>WhaleTape — a crypto orderflow &amp; whale-watching terminal in the browser</h1>
+      <p>Cross-exchange whale watcher, on-chain flows, candle charts, TPO market profiles, aggregated open interest, long/short ratios and live liquidations. The charts are drawn with WebAssembly and need JavaScript.</p>
     </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>

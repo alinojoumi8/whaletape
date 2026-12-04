@@ -223,20 +223,20 @@ export function Messenger(props: { onClose(): void }) {
   const held = () => accountsOnly() && !as();
 
   return (
-    <section class="msgr" role="dialog" aria-label={tl('tradoor messenger')} onPointerDown={(e) => e.stopPropagation()}>
+    <section class="msgr" role="dialog" aria-label={tl('WhaleTape messenger')} onPointerDown={(e) => e.stopPropagation()}>
       <header>
         <Icon name="chat" size={14} />
-        <span class="title">{tl('tradoor messenger')}</span>
+        <span class="title">{tl('WhaleTape messenger')}</span>
         <span class="live">
           <span class="dot" aria-hidden="true" />
           {online() || '·'} {tl('online')}
         </span>
-        <button class="x" aria-label={tl('Close tradoor messenger')} data-tip="Close · Esc" onClick={() => props.onClose()}>
+        <button class="x" aria-label={tl('Close WhaleTape messenger')} data-tip="Close · Esc" onClick={() => props.onClose()}>
           ✕
         </button>
       </header>
       {/* Said always: the bait a link cannot carry is talk, and talk is answered here. */}
-      <p class="msgr-safe">{tl('tradoor never asks for your keys, seed phrase or login. No one here is tradoor staff.')}</p>
+      <p class="msgr-safe">{tl('WhaleTape never asks for your keys, seed phrase or login. No one here is WhaleTape staff.')}</p>
       <div class="msgr-list" ref={list}>
         <Show when={loaded()} fallback={<p class="msgr-note">{tl('Loading…')}</p>}>
           <Show when={messages().length > 0} fallback={<p class="msgr-note">{tl('No messages yet. Say hello.')}</p>}>

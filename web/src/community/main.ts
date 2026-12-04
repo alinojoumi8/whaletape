@@ -309,7 +309,7 @@ function card(s: Listed): HTMLElement {
     show();
   });
   const foot = el('div', 'meta');
-  foot.append(by, el('span', 'when', s.kind ? 'built into tradoor' : day(s.updated)));
+  foot.append(by, el('span', 'when', s.kind ? 'built into WhaleTape' : day(s.updated)));
   c.append(thumb, el('h3', 'name', s.name), el('p', 'about', s.about + (s.more ? '…' : '')), foot);
   c.addEventListener('click', () => void open(s.id));
   c.addEventListener('keydown', (e) => e.key === 'Enter' && void open(s.id));
@@ -337,7 +337,7 @@ function show(): void {
       return c;
     }),
   );
-  if (list.length === 0) grid.append(el('p', 'empty', listed.length === 0 ? 'No public scripts yet. Write one in tradoor and make it public: it shows up here.' : `Nothing matches “${find.value.trim()}”.`));
+  if (list.length === 0) grid.append(el('p', 'empty', listed.length === 0 ? 'No public scripts yet. Write one in WhaleTape and make it public: it shows up here.' : `Nothing matches “${find.value.trim()}”.`));
   $('count').textContent = listed.length === 0 ? '' : list.length === listed.length ? `${listed.length} ${listed.length === 1 ? 'script' : 'scripts'}` : `${list.length} of ${listed.length}`;
   const url = new URL(location.href);
   if (q) url.searchParams.set('q', find.value.trim());
@@ -424,7 +424,7 @@ async function open(id: string): Promise<void> {
   const by = $<HTMLAnchorElement>('o-by');
   by.textContent = `@${s.username}`;
   by.href = `?q=${encodeURIComponent(`@${s.username}`)}`;
-  $('o-when').textContent = s.kind ? 'built into tradoor' : s.created === s.updated ? `shared ${day(s.created)}` : `changed ${day(s.updated)}`;
+  $('o-when').textContent = s.kind ? 'built into WhaleTape' : s.created === s.updated ? `shared ${day(s.created)}` : `changed ${day(s.updated)}`;
   $('o-market').textContent = `${symbol} · ${venue} · ${p.timeframe}${p.inputs.length ? ` · settings ${p.inputs.join(', ')}` : ''}`;
   $('o-about').textContent = s.about;
   $('o-source').textContent = s.source;

@@ -139,7 +139,7 @@ export function AccountCard(props: { onSignedIn?: () => void }) {
                     </Show>
                   </div>
                   <p class="note">
-                    {tl('No password and no phone number: the tradoor bot asks you to confirm in Telegram, and your alerts then come to that chat. If you already have an account, this browser switches to it; anything made here before signing in stays behind.')}
+                    {tl('No password and no phone number: the WhaleTape bot asks you to confirm in Telegram, and your alerts then come to that chat. If you already have an account, this browser switches to it; anything made here before signing in stays behind.')}
                   </p>
                 </Show>
               </div>

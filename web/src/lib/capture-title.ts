@@ -17,15 +17,15 @@ function themed(name: string, fallback: string): string {
   return color || fallback;
 }
 
-/** The owl, as the live chart shows it; none if it will not load. */
-async function owl(): Promise<HTMLImageElement | null> {
+/** WhaleTape's mark, as the live chart shows it; none if it will not load. */
+async function brandMark(): Promise<HTMLImageElement | null> {
   const img = new Image();
-  img.src = '/mark.svg';
+  img.src = '/whaletape-mark.png';
   return img.decode().then(() => img, () => null);
 }
 
 export async function titled({ picture, px }: { picture: ImageBitmap; px: number }, title: CaptureTitle): Promise<Blob> {
-  const mark = title.mark ? await owl() : null;
+  const mark = title.mark ? await brandMark() : null;
   const canvas = document.createElement('canvas');
   canvas.width = picture.width;
   canvas.height = picture.height;
@@ -98,22 +98,21 @@ export async function titled({ picture, px }: { picture: ImageBitmap; px: number
 const [BIG, SMALL] = [11.5, 7.5];
 
 /**
- * The owl in the 34px box the live chart gives it, and TRADOOR TERMINAL to its
- * right as the top bar writes it: the name bold, TERMINAL spread under it to
- * the same width, the two centred on the owl.
+ * The WhaleTape mark in the 34px box the live chart gives it, and WHALETAPE
+ * TERMINAL to its right as the top bar writes it: the name bold, TERMINAL
+ * spread under it to the same width, the two centred on the mark.
  */
-function signed(ctx: CanvasRenderingContext2D, owl: HTMLImageElement, x: number, y: number, family: string, color: string): void {
-  const [w, h] = [34, 34 * (1820 / 2320)];
+function signed(ctx: CanvasRenderingContext2D, mark: HTMLImageElement, x: number, y: number, family: string, color: string): void {
+  const [w, h] = [32, 32];
   const middle = y + 17;
-  ctx.drawImage(owl, x, middle - h / 2, w, h);
-  const left = x + w + 6;
+  ctx.drawImage(mark, x + 1, middle - h / 2, w, h);
+  const left = x + w + 8;
   ctx.textBaseline = 'alphabetic';
   ctx.textAlign = 'left';
   ctx.fillStyle = color;
-  // TRADOOR, its letters spaced as the bar's are (0.12em), the last one's space not counted.
-  // The two lines together stand as tall as the owl's head and wings.
+  // WHALETAPE, its letters spaced as the bar's are (0.12em), the last one's space not counted.
   ctx.font = `700 ${BIG}px ${family}`;
-  const big = [...'TRADOOR'];
+  const big = [...'WHALETAPE'];
   const track = BIG * 0.12;
   const widths = big.map((c) => ctx.measureText(c).width);
   const wide = widths.reduce((a, b) => a + b, 0) + track * (big.length - 1);

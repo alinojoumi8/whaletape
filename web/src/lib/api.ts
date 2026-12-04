@@ -27,7 +27,7 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
   try {
     res = method === 'GET' && !init.once ? await read(path, headers) : await fetch(path, { method, headers, body: init.body === undefined ? undefined : JSON.stringify(init.body) });
   } catch {
-    throw new ApiError(0, 'the tradoor server is not reachable');
+    throw new ApiError(0, 'the WhaleTape server is not reachable');
   }
   const text = await res.text();
   if (!text) return { status: res.status, body: null };
@@ -36,7 +36,7 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
     body = JSON.parse(text) as T;
   } catch {
     // A dev proxy with nothing behind it answers with plain text.
-    throw new ApiError(res.status, res.status >= 500 ? 'the tradoor server is not reachable' : `unexpected response (${res.status})`);
+    throw new ApiError(res.status, res.status >= 500 ? 'the WhaleTape server is not reachable' : `unexpected response (${res.status})`);
   }
   if (isSignedOut(res.status, body)) startOver(SIGNED_OUT);
   return { status: res.status, body };

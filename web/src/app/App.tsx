@@ -20,10 +20,8 @@ import { loadMarks } from '../lib/exchanges';
 import { showAlertsPanel, startAlerts, unread } from '../lib/alerts';
 import { Toasts } from '../components/Toasts';
 import { toast } from '../lib/toasts';
-import { session, takeNotice } from '../lib/owner';
-import { readPref, writePref } from '../lib/prefs';
+import { takeNotice } from '../lib/owner';
 import { insertMarket, isSection, visible } from '../lib/watchlist';
-import { referralCard, startReferral } from '../lib/referral';
 import { editing, loadFormulas, setEditing } from '../lib/formulas';
 import { watchAnnouncements } from '../lib/announcement';
 import { AnnouncementBar } from '../components/AnnouncementBar';
@@ -51,7 +49,7 @@ import {
   toggleMaximized,
   update,
 } from '../workspace/store';
-import { CAPTURE_KEY, chartControllers, closeOverlay, covered, cycleMagnet, isTypingTarget, journalOpen, MAGNET_KEY, mobile, mobileMenu, overlay, panelSteps, setJournalOpen, setOverlay, setTrainingOpen, TOOL_KEYS, TRAINING_CHART, trainingOpen } from './ui';
+import { CAPTURE_KEY, chartControllers, closeOverlay, covered, cycleMagnet, isTypingTarget, journalOpen, MAGNET_KEY, mobile, overlay, panelSteps, setJournalOpen, setOverlay, setTrainingOpen, TOOL_KEYS, TRAINING_CHART, trainingOpen } from './ui';
 import { tl, tlf } from '../lib/i18n';
 
 // Dialogs opened now and then load when first opened: nobody needs them to see a chart.
@@ -66,7 +64,6 @@ const LayoutPicker = lazy(() => import('../components/LayoutPicker').then((m) =>
 const LayoutsMenu = lazy(() => import('../components/LayoutsMenu').then((m) => ({ default: m.LayoutsMenu })));
 const TpoSettings = lazy(() => import('../components/TpoSettings').then((m) => ({ default: m.TpoSettings })));
 const ReferralDialog = lazy(() => import('../components/Referrals').then((m) => ({ default: m.ReferralDialog })));
-const ReferralCard = lazy(() => import('../components/Referrals').then((m) => ({ default: m.ReferralCard })));
 const Journal = lazy(() => import('../journal/Journal').then((m) => ({ default: m.Journal })));
 const Training = lazy(() => import('../training/Training').then((m) => ({ default: m.Training })));
 
@@ -124,7 +121,7 @@ function commands(): Command[] {
     { group: 'App', label: 'Settings and colours…', run: () => setOverlay({ kind: 'settings' }) },
     { group: 'App', label: 'Frost Script — write an indicator of your own', run: () => setEditing({ panelId: targetChart()?.id }) },
     { group: 'App', label: 'Keyboard shortcuts', hint: '?', run: () => setOverlay({ kind: 'help' }) },
-    { group: 'App', label: 'Support tradoor', run: () => setOverlay({ kind: 'referrals' }) },
+    { group: 'App', label: 'About WhaleTape', run: () => setOverlay({ kind: 'referrals' }) },
     {
       group: 'App',
       label: 'Reset workspace to default',
@@ -307,10 +304,10 @@ function Health() {
   });
   const title = () =>
     ({
-      checking: 'Checking the tradoor server…',
+      checking: 'Checking the WhaleTape server…',
       ok: 'Server and database reachable: drawings and layouts are saved.',
       db: 'The server answers but its database does not: drawings cannot be saved.',
-      down: 'The tradoor server is not reachable. Charts still load from the exchanges; drawings and layout sync are paused.',
+      down: 'The WhaleTape server is not reachable. Charts still load from the exchanges; drawings and layout sync are paused.',
     })[state()];
   return (
     <span class="item" data-tip={title()}>
@@ -369,7 +366,7 @@ const SAVE_TEXT = {
   conflict: 'another tab changed this layout',
 } as const;
 
-/** tradoor messenger, open or not: its panel is loaded the first time it is opened. */
+/** WhaleTape messenger, open or not: its panel is loaded the first time it is opened. */
 const [messengerOpen, setMessengerOpen] = createSignal(false);
 
 function StatusBar() {
@@ -396,8 +393,8 @@ function StatusBar() {
       <button
         class="msgr-btn"
         classList={{ on: messengerOpen() }}
-        data-tip="tradoor messenger — talk with everyone here"
-        aria-label={tlf('tradoor messenger, {0} online', online())}
+        data-tip="WhaleTape messenger — talk with everyone here"
+        aria-label={tlf('WhaleTape messenger, {0} online', online())}
         aria-expanded={messengerOpen()}
         onClick={() => setMessengerOpen((v) => !v)}
       >
@@ -406,8 +403,7 @@ function StatusBar() {
         <span class="num">{online() || '·'}</span>
         <span class="lbl">{tl('online')}</span>
       </button>
-      <a class="dc" href="https://discord.gg/zCaWsFpXq4" target="_blank" rel="noopener" data-tip="tradoor on Discord — come and talk" aria-label={tl('tradoor on Discord')} />
-      <a class="gh" href="https://github.com/tradoor-terminal/tradoor" target="_blank" rel="noopener" data-tip="tradoor on GitHub — open source, AGPL-3.0" aria-label={tl('tradoor on GitHub')} />
+      <a class="gh" href="https://github.com/alinojoumi8/whaletape" target="_blank" rel="noopener" data-tip="WhaleTape on GitHub — open source, AGPL-3.0" aria-label={tl('WhaleTape on GitHub')} />
       <Show when={messengerOpen()}>
         <Messenger onClose={() => setMessengerOpen(false)} />
       </Show>
@@ -505,16 +501,10 @@ export function App() {
     // Signed out by the server or another browser: said once, with the way back.
     const notice = takeNotice();
     if (notice) toast({ tone: 'info', title: 'Signed out', body: notice, action: () => setOverlay({ kind: 'settings' }) }, 30_000);
-    // Signed in on the old address (public/moved.js marks it): here once more, and the account brings the rest.
-    if (readPref('movedSignedIn') && !session()) {
-      writePref('movedSignedIn', '');
-      toast({ tone: 'info', title: 'tradoor moved to tradoorterminal.com', body: 'Sign in with Telegram again here: your account brings your layouts, drawings, journal and scripts along.', action: () => setOverlay({ kind: 'settings' }) }, 30_000);
-    }
     if (!IS_CRAWLER) {
       tellPresence();
       void loadFormulas();
       watchAnnouncements();
-      startReferral();
       setTimeout(() => void import('../lib/signal-alerts').then((m) => m.watchSignals()), 4_000);
     }
     addEventListener('keydown', onKeyDown);
@@ -606,10 +596,6 @@ export function App() {
       {/* Keyed: opened again on another formula, it starts over on that one. */}
       <Show when={editing()} keyed>
         {(e) => <FormulaEditor id={e.id} seed={e.seed} panelId={e.panelId} />}
-      </Show>
-      {/* Offered once, and never over a dialog, the phone's menu or the journal. */}
-      <Show when={referralCard() && !overlay() && !mobileMenu() && !journalOpen() && !trainingOpen()}>
-        <ReferralCard />
       </Show>
       <Toasts />
     </div>

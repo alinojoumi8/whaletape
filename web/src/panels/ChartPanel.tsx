@@ -429,7 +429,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
     const fills = /^Binance/.test(venue);
     return {
       text: fills ? `footprint from this browser, since ${at}` : `footprint since ${at} · ${venue} keeps no trade history for earlier bars`,
-      tip: `Recorded in this browser while tradoor is open, kept ${recorderSettings().days} days: a bar with no cells is from before, or when it was closed.${fills ? " Binance's history fills the last day's gaps." : ''} Settings, General.`,
+      tip: `Recorded in this browser while WhaleTape is open, kept ${recorderSettings().days} days: a bar with no cells is from before, or when it was closed.${fills ? " Binance's history fills the last day's gaps." : ''} Settings, General.`,
       progress: null,
     };
   };
@@ -1444,7 +1444,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
       time: `${at === null ? '' : 'Replay · '}${formatAlertTime(at ?? Date.now())} ${zoneLabel(timeZone())}`,
       mark: l?.mark ? { x: l.mark.x, y: l.mark.y } : undefined,
     };
-    captureChart(sid, `tradoor ${symbolOf(market())} ${tfLabel(timeframe())} ${formatFileTime(Date.now())}.png`, title, save);
+    captureChart(sid, `whaletape ${symbolOf(market())} ${tfLabel(timeframe())} ${formatFileTime(Date.now())}.png`, title, save);
   };
 
   const undo = () => {
@@ -2770,7 +2770,7 @@ function LiveBadge(props: { market: string; live: LiveStatus; relayed: boolean; 
   };
   const state = () => (props.replay ? REPLAY_BADGE : LIVE[props.live]);
   return (
-    <span class="live" data-tip={props.relayed ? tlf('{0} Through the tradoor server, because this network blocks the exchange.', state().title) : state().title}>
+    <span class="live" data-tip={props.relayed ? tlf('{0} Through the WhaleTape server, because this network blocks the exchange.', state().title) : state().title}>
       <span class={`state ${state().tone}`} classList={{ pulse: props.live === 'connecting' || props.live === 'retrying' }}>
         {tl(state().label)}
       </span>

@@ -27,7 +27,7 @@ function Coin(props: { a: AccountRef; coin: string; children?: JSXElement; /** A
     const chart = targetChart();
     const m = await venueMarket(props.a, props.coin);
     if (!chart) return toast({ tone: 'warn', title: 'No chart to show it on', body: 'Open a chart panel first' });
-    if (!m) return toast({ tone: 'warn', title: `No ${props.coin} chart`, body: `tradoor has no market for ${props.coin} on this exchange` });
+    if (!m) return toast({ tone: 'warn', title: `No ${props.coin} chart`, body: `WhaleTape has no market for ${props.coin} on this exchange` });
     setPanelMarket(chart.id, m);
   };
   return (
@@ -519,7 +519,7 @@ function Activity(props: { accounts: AccountRef[]; many: boolean }) {
   const byId = () => new Map(trade.accounts().map((a) => [a.id, a]));
   const list = () => trade.activity().filter((x) => ids().has(x.account));
   return (
-    <Show when={list().length} fallback={<p class="empty">Orders sent from tradoor show here, with how long the exchange took to answer.</p>}>
+    <Show when={list().length} fallback={<p class="empty">Orders sent from WhaleTape show here, with how long the exchange took to answer.</p>}>
       <table>
         <thead>
           <tr>

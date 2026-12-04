@@ -22,5 +22,5 @@ Deno.test('without a price of its own the tab names the symbol, and without a ch
   assertEquals(tabTitle('bybit-perp:SOLUSDT', at('bybit-perp:BTCUSDT', 76551.8, 1, 1)), 'SOLUSDT.P', 'the old market price is not shown');
   assertEquals(tabTitle('bybit-perp:SOLUSDT', at('bybit-perp:SOLUSDT', Number.NaN, 2)), 'SOLUSDT.P');
   assertEquals(tabTitle('bybit-perp:SOLUSDT', undefined), 'SOLUSDT.P');
-  assertEquals(tabTitle(null, undefined), 'tradoor');
+  assertEquals(tabTitle(null, undefined), 'WhaleTape');
 });

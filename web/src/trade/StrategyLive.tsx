@@ -47,7 +47,7 @@ export function StrategyLive(props: { market: string; timeframe: string; onOn: (
         <button class={on() ? 'tb om-kill on' : 'om-primary'} onClick={() => save(!on())}>
           {on() ? 'Stop trading it' : 'Trade it live'}
         </button>
-        <p class="dim om-note">As each bar of this market and timeframe closes with an order: a long or a short at the market (turning a position round), an exit closing it. While tradoor and a chart of it are open; held to your guards.</p>
+        <p class="dim om-note">As each bar of this market and timeframe closes with an order: a long or a short at the market (turning a position round), an exit closing it. While WhaleTape and a chart of it are open; held to your guards.</p>
       </Show>
     </div>
   );

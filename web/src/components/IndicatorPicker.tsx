@@ -326,7 +326,7 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
                 <p>{community() ? tl('No public scripts yet. Make one of yours public in the editor, and it is listed here under your username.') : tl('Loading the Community…')}</p>
                 {/* The showcase is never empty: tradoor's own scripts are there, drawn live. */}
                 <a class="ind-hint" href="/community.html" target="_blank" rel="noopener">
-                  {tl('The showcase, with tradoor\'s own scripts ↗')}
+                  {tl('The showcase, with WhaleTape\'s own scripts ↗')}
                 </a>
               </Show>
             </Show>

@@ -242,7 +242,7 @@ function MobileShell() {
           <hr />
           <button class="ref-item" onClick={overlay('referrals')}>
             <Icon name="gift" size={15} />
-            <span class="grow">{tl('Support tradoor')}</span>
+            <span class="grow">{tl('About WhaleTape')}</span>
           </button>
         </nav>
       </Show>

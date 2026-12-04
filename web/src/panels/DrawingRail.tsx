@@ -217,7 +217,7 @@ function RailGroup(props: { rail: object; group: { name: string; kinds: string[]
       <button
         classList={{ on: props.group.kinds.includes(armedTool()) }}
         disabled={props.offline() !== null}
-        data-tip={props.offline() ? tlf('{0} — unavailable: drawings are saved on the tradoor server ({1})', toolName(kind()), props.offline()) : toolTip(tool())}
+        data-tip={props.offline() ? tlf('{0} — unavailable: drawings are saved on the WhaleTape server ({1})', toolName(kind()), props.offline()) : toolTip(tool())}
         onClick={() => setArmedTool(armedTool() === kind() ? '' : kind())}
       >
         <Icon name={tool().icon} />

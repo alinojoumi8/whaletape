@@ -84,7 +84,7 @@ export function LayoutsMenu(props: { onClose?(): void; inSettings?: boolean }) {
     const blob = new Blob([JSON.stringify(doc, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `tradoor-${slug(doc.name)}.json`;
+    a.download = `whaletape-${slug(doc.name)}.json`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1_000);
   };
@@ -99,7 +99,7 @@ export function LayoutsMenu(props: { onClose?(): void; inSettings?: boolean }) {
         next = null;
       }
       if (!next) {
-        toast({ tone: 'warn', title: tlf('{0} is not a tradoor layout', file.name), body: 'Export one from Layouts to see what a layout file holds.' });
+        toast({ tone: 'warn', title: tlf('{0} is not a WhaleTape layout', file.name), body: 'Export one from Layouts to see what a layout file holds.' });
         return;
       }
       if (!confirm(`Open ${next.name} from ${file.name}? The layout in use is replaced; save it first to keep it.`)) return;

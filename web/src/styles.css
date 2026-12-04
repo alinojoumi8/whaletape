@@ -1,4 +1,4 @@
-/* tradoor — terminal chrome. Square, hairline borders, monospace, one accent.
+/* WhaleTape — terminal chrome. Square, hairline borders, monospace, one accent.
    Bold is spent on data, never on labels. */
 
 :root {
@@ -78,7 +78,8 @@ kbd { border: 1px solid var(--border); background: var(--surface-2); padding: 0 
 .shell { display: grid; grid-template-rows: 28px minmax(0, 1fr) 22px; height: 100%; }
 .topbar { display: flex; align-items: stretch; border-bottom: 1px solid var(--border); background: var(--surface); min-width: 0; }
 .brand { display: flex; align-items: center; gap: 6px; padding: 0 9px 0 6px; color: var(--text); font-weight: 700; font-size: .59375rem; letter-spacing: 0.14em; }
-/* The name in two lines, TERMINAL spread to the width of TRADOOR above it. */
+.brand img { display: block; border-radius: 4px; flex: none; }
+/* The name in two lines, TERMINAL spread to the width of WHALETAPE above it. */
 .brand-name { display: grid; gap: 3.5px; line-height: 1; }
 .brand-name b { font-weight: 700; font-size: .78125rem; letter-spacing: 0.12em; margin-right: -0.12em; }
 .brand-name i { display: flex; justify-content: space-between; font-style: normal; font-weight: 600; font-size: .5rem; letter-spacing: 0; opacity: 0.75; }
@@ -89,14 +90,10 @@ kbd { border: 1px solid var(--border); background: var(--surface-2); padding: 0 
 .topbar .item.icon { justify-content: center; min-width: 34px; padding: 0 8px; }
 .statusbar { display: flex; align-items: center; gap: 12px; padding: 0 8px; border-top: 1px solid var(--border); background: var(--surface); font-size: .6875rem; color: var(--dim); white-space: nowrap; overflow: hidden; }
 .statusbar .hint-key { display: flex; align-items: center; gap: 4px; }
-.statusbar .dc, .statusbar .gh { flex: none; width: 13px; height: 13px; background: currentColor; -webkit-mask: var(--mark) center / contain no-repeat; mask: var(--mark) center / contain no-repeat; }
-/* The marks drawn by CSS, not as paths in what loads first. Discord's in its own blurple. */
-.statusbar .dc { --mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z'/%3E%3C/svg%3E"); color: #5865f2; }
-.statusbar .dc:hover { color: #7b84f6; }
-.statusbar .gh { --mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 1C5.92 1 1 5.92 1 12c0 4.87 3.15 8.98 7.52 10.44.55.1.76-.23.76-.52l-.01-2.05c-2.77.51-3.48-.67-3.7-1.29-.13-.32-.66-1.3-1.13-1.56-.39-.2-.94-.71-.02-.73.87-.01 1.49.8 1.7 1.13.99 1.66 2.57 1.2 3.2.91.1-.72.39-1.2.7-1.47-2.45-.28-5-1.23-5-5.43 0-1.2.43-2.19 1.13-2.96-.11-.27-.5-1.4.11-2.91 0 0 .92-.29 3.02 1.13a10.2 10.2 0 0 1 5.5 0c2.1-1.43 3.03-1.13 3.03-1.13.6 1.51.22 2.64.11 2.91.7.77 1.13 1.75 1.13 2.96 0 4.22-2.57 5.16-5.02 5.43.4.34.74 1 .74 2.04l-.01 3.02c0 .29.2.63.75.52A11.02 11.02 0 0 0 23 12c0-6.08-4.92-11-11-11z'/%3E%3C/svg%3E"); color: color-mix(in oklab, var(--text) 80%, var(--surface)); }
+.statusbar .gh { flex: none; width: 13px; height: 13px; background: currentColor; -webkit-mask: var(--mark) center / contain no-repeat; mask: var(--mark) center / contain no-repeat; --mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 1C5.92 1 1 5.92 1 12c0 4.87 3.15 8.98 7.52 10.44.55.1.76-.23.76-.52l-.01-2.05c-2.77.51-3.48-.67-3.7-1.29-.13-.32-.66-1.3-1.13-1.56-.39-.2-.94-.71-.02-.73.87-.01 1.49.8 1.7 1.13.99 1.66 2.57 1.2 3.2.91.1-.72.39-1.2.7-1.47-2.45-.28-5-1.23-5-5.43 0-1.2.43-2.19 1.13-2.96-.11-.27-.5-1.4.11-2.91 0 0 .92-.29 3.02 1.13a10.2 10.2 0 0 1 5.5 0c2.1-1.43 3.03-1.13 3.03-1.13.6 1.51.22 2.64.11 2.91.7.77 1.13 1.75 1.13 2.96 0 4.22-2.57 5.16-5.02 5.43.4.34.74 1 .74 2.04l-.01 3.02c0 .29.2.63.75.52A11.02 11.02 0 0 0 23 12c0-6.08-4.92-11-11-11z'/%3E%3C/svg%3E"); color: color-mix(in oklab, var(--text) 80%, var(--surface)); }
 .statusbar .gh:hover { color: var(--text); }
 
-/* tradoor messenger: its button beside the GitHub mark, with how many are here, and its room above it. */
+/* WhaleTape messenger: its button beside the GitHub mark, with how many are here, and its room above it. */
 .statusbar .msgr-btn { display: flex; align-items: center; gap: 5px; padding: 0 6px; height: 18px; border: 1px solid var(--border); color: var(--muted); font-size: .6875rem; }
 .statusbar .msgr-btn:hover, .statusbar .msgr-btn.on { color: var(--text); border-color: var(--primary); }
 .msgr-btn .dot, .msgr .live .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--primary); box-shadow: 0 0 6px color-mix(in oklab, var(--primary) 70%, transparent); }
@@ -1178,18 +1175,13 @@ table.venues tr.off td { color: var(--dim); }
 .al-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 15px; height: 15px; margin-left: 4px; padding: 0 4px; border-radius: 8px; background: var(--bear); color: #fff; font-size: .5625rem; font-weight: 700; line-height: 1; }
 .alerts-btn { position: relative; }
 .alerts-btn .al-badge { position: absolute; top: 1px; right: -2px; margin: 0; }
-/* The tradoor owl over a live chart (components/ChartMark): it plays now and then, and opens the rewards. */
-.chart-mark { position: absolute; z-index: 5; display: block; width: 34px; height: 34px; padding: 0; border: 0; background: none; cursor: pointer; }
-/* Perched, the logo across the box; in flight, one frame of the sprite (four side by side) in its
-   place, its face on the logo's face; the raised wings and the downstroke reach past the box. */
-.chart-mark .fly { position: absolute; inset: 0; pointer-events: none; transition: filter 0.15s; }
-.chart-mark .perch { position: absolute; left: 0; top: 10.7%; width: 100%; height: auto; }
-.chart-mark .owl { position: absolute; left: -10.9%; top: -41.2%; width: 121.2%; height: 159.7%; background: url(/owl-fly.svg) 0 0 / 400% 100% no-repeat; opacity: 0; }
-.chart-mark:hover .fly { filter: brightness(1.3) drop-shadow(0 0 4px color-mix(in oklab, var(--primary) 45%, transparent)); }
-/* A phone's chart is small: the owl a little smaller too, kept on the same corner — the engine
-   places it for 34px, so the 4px it lost go on top, and its foot stays 12px above the axis. */
+/* WhaleTape's mark over a live chart (components/ChartMark): opens About WhaleTape. */
+.chart-mark { position: absolute; z-index: 5; display: flex; align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0; border: 0; background: none; cursor: pointer; }
+.chart-mark .wt-mark { display: block; width: 30px; height: 30px; border-radius: 6px; opacity: 0.85; transition: opacity 0.15s, filter 0.15s, transform 0.15s; }
+.chart-mark:hover .wt-mark { opacity: 1; transform: translateY(-1px); filter: brightness(1.15) drop-shadow(0 0 6px color-mix(in oklab, var(--primary) 50%, transparent)); }
 @media (max-width: 760px), (max-height: 500px) and (pointer: coarse) {
   .chart-mark { width: 30px; height: 30px; transform: translateY(4px); }
+  .chart-mark .wt-mark { width: 26px; height: 26px; }
 }
 .alert-add { position: absolute; z-index: 6; display: flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 50%; color: var(--text); background: var(--surface-3); border: 1px solid var(--border); }
 .alert-add:hover { color: #fff; background: #22ab94; border-color: #22ab94; }
@@ -1253,6 +1245,11 @@ table.venues tr.off td { color: var(--dim); }
 .mdrawer .ref-item svg { color: var(--primary); }
 /* What lies between the header and the footer scrolls, on a screen too short for all of it. */
 .ref-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.wt-about-hero { display: flex; align-items: center; gap: 14px; padding: 14px 14px 4px; }
+.wt-about-hero img { display: block; border-radius: 12px; flex: none; box-shadow: 0 4px 16px #0006; }
+.wt-about-title { display: grid; gap: 4px; }
+.wt-about-title b { font-size: .9375rem; letter-spacing: 0.04em; color: var(--text); }
+.wt-about-title span { font-size: .75rem; color: var(--muted); }
 .ref-intro { margin: 0; padding: 12px 14px 10px; color: var(--muted); font-size: .75rem; line-height: 1.55; }
 .ref-list { display: flex; flex-direction: column; gap: 6px; padding: 0 14px 14px; }
 .ref-row { display: flex; align-items: center; gap: 12px; padding: 11px 12px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); text-decoration: none; transition: border-color 0.12s, background 0.12s; }

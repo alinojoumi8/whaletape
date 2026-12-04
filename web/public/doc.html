@@ -4,10 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>Frost Script docs · Tradoor Terminal</title>
-<meta name="description" content="Frost Script, tradoor's language for indicators of your own: how a script runs, settings, variables, every function, drawing, limits and safety.">
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<script src="/moved.js"></script>
+<title>Frost Script docs · WhaleTape</title>
+<meta name="description" content="Frost Script, WhaleTape's language for indicators of your own: how a script runs, settings, variables, every function, drawing, limits and safety.">
+<link rel="icon" href="/favicon.png?v=1" type="image/png">
 <script src="/doc.js" defer></script>
 <style>
   :root { --bg: #070907; --surface: #0d100e; --surface-2: #131714; --border: #232823; --text: #dfe6e0; --muted: #9aa29b; --dim: #5d645e; --bull: #aafd35; --bear: #ff4d5f; --warn: #ffc247; --ice: #8fd3ff; --font: ui-monospace, 'JetBrains Mono', SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace; }
@@ -68,9 +67,9 @@
 </head>
 <body>
 <header class="top">
-  <b>tradoor</b> docs
+  <b>WhaleTape</b> docs
   <span class="spacer"></span>
-  <a href="/">Open tradoor</a>
+  <a href="/">Open WhaleTape</a>
 </header>
 <div class="wrap">
   <nav aria-label="Contents">
@@ -106,12 +105,12 @@
       <li><a href="#community">Public scripts and the Community</a></li>
       <li><a href="/community.html">The Community showcase ↗</a></li>
     </ol>
-    <p class="soon">More of tradoor's docs come here.</p>
+    <p class="soon">More of WhaleTape's docs come here.</p>
   </nav>
 
   <main>
     <h1 id="frost-script"><svg class="ice" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2L12 22M3.3 7L20.7 17M3.3 17L20.7 7M12 6.4L10 4.2M12 6.4L14 4.2M7.2 9.2L4.2 9.8M7.2 9.2L6.2 6.3M7.2 14.8L6.2 17.7M7.2 14.8L4.2 14.2M12 17.6L14 19.8M12 17.6L10 19.8M16.8 14.8L19.8 14.2M16.8 14.8L17.8 17.7M16.8 9.2L17.8 6.3M16.8 9.2L19.8 9.8"/></svg>Frost Script</h1>
-    <p class="lede">tradoor's own language for indicators: readable lines that work out a value on every bar and draw it — lines, histograms, levels, marks, shapes, labels and a table, on the chart or in a pane of their own — with settings of every kind and the same numbers as the built-in indicators.</p>
+    <p class="lede">WhaleTape's own language for indicators: readable lines that work out a value on every bar and draw it — lines, histograms, levels, marks, shapes, labels and a table, on the chart or in a pane of their own — with settings of every kind and the same numbers as the built-in indicators.</p>
 
     <p>A script reads the chart's candles and gives back what to draw. That is all it can do: it has no word for the network, your account, your browser or the page, so a script someone else wrote can draw wrong lines at worst, and nothing more. See <a href="#safety">Safety</a>.</p>
     <p>Every built-in indicator that can be written in Frost Script shows its own source: open its settings and the <b>Source</b> tab — the EMA ribbon, Ichimoku, the swing map and the key levels among them. Each gives exactly the numbers the built-in does, and they are the best place to start.</p>
@@ -133,7 +132,7 @@ mark(crossover(close, average), "Up", below, green)</code></pre>
     <p>The script is worked out once for every bar on the chart, from the oldest to the newest, top to bottom. On each bar, <code>close</code> is that bar's close, a variable holds what it was set to on that bar, and <code>plot</code> puts that bar's point on the line.</p>
     <ul>
       <li>It runs over the chart's <b>closed bars</b>, as the built-in indicators do, and again as each new bar closes. The bar still forming is not part of it: the newest closed bar is the last, and <code>islast</code> is true on it.</li>
-      <li>It runs in your browser, in tradoor's own engine for Frost Script. Nothing of it runs on the server.</li>
+      <li>It runs in your browser, in WhaleTape's own engine for Frost Script. Nothing of it runs on the server.</li>
     </ul>
 
     <h2 id="syntax">Writing it down</h2>
@@ -423,10 +422,10 @@ stop(inlong ? entryprice * 0.98 : entryprice * 1.02)</code></pre>
       <li><code>inlong</code>, <code>inshort</code>, <code>entryprice</code> and <code>barsheld</code> read the position after this bar's fills: 1 or 0, the entry's price, and the bars since it, <code>na</code> while flat.</li>
     </ul>
     <p>The tester's own settings add the account around it: capital and order size (a share of the equity, a fixed amount, or a share risked at the stop), leverage and liquidation, each exchange's fees, slippage, a stop, target and trailing stop by percent, ATRs or R, the longest a position is held, a perpetual's funding, and the stretch tested. Without a script, its rule builder writes one: pick the conditions from lists, then open it as code to take it further.</p>
-    <p>Its report: the figures (net profit against holding the coin, drawdown, profit factor, Sharpe and more), every trade, the equity and its drawdowns, the months, how the results spread, how far each trade went against it, and the trades drawn again at random a thousand times. The optimizer tries a grid of a script's settings, and can keep part of the bars back to judge its pick on bars it never saw; <b>Markets</b> runs the same strategy on your watchlists' markets. A forward test reports the trades from the moment it starts apart, and a notice can say when a bar closes with an order, while tradoor is open.</p>
+    <p>Its report: the figures (net profit against holding the coin, drawdown, profit factor, Sharpe and more), every trade, the equity and its drawdowns, the months, how the results spread, how far each trade went against it, and the trades drawn again at random a thousand times. The optimizer tries a grid of a script's settings, and can keep part of the bars back to judge its pick on bars it never saw; <b>Markets</b> runs the same strategy on your watchlists' markets. A forward test reports the trades from the moment it starts apart, and a notice can say when a bar closes with an order, while WhaleTape is open.</p>
 
     <h2 id="examples">Examples</h2>
-    <p>The editor's examples are tradoor's built-in indicators written in Frost Script, each giving exactly the built-in's numbers: SMA, EMA, the EMA 12/25 ribbon and EMA 200, Bollinger Bands, Keltner Channels, Ichimoku, RSI, Stochastic RSI, MACD, ATR, VWAP, anchored VWAP, the historical key levels, the swing structure map, trading sessions, moon phases, volume, volume delta and cumulative volume delta, and a SuperTrend; and CVD Aggregated, one coin's CVD on every exchange you tick, which reads the other markets with <code>cvd("bybit-perp")</code>; and on-balance volume, <code>cum(sign(change(close)) * volume)</code>. Open any of them, or any built-in's <b>Source</b> tab, to read it.</p>
+    <p>The editor's examples are WhaleTape's built-in indicators written in Frost Script, each giving exactly the built-in's numbers: SMA, EMA, the EMA 12/25 ribbon and EMA 200, Bollinger Bands, Keltner Channels, Ichimoku, RSI, Stochastic RSI, MACD, ATR, VWAP, anchored VWAP, the historical key levels, the swing structure map, trading sessions, moon phases, volume, volume delta and cumulative volume delta, and a SuperTrend; and CVD Aggregated, one coin's CVD on every exchange you tick, which reads the other markets with <code>cvd("bybit-perp")</code>; and on-balance volume, <code>cum(sign(change(close)) * volume)</code>. Open any of them, or any built-in's <b>Source</b> tab, to read it.</p>
     <h3>SuperTrend, with a mark at each turn</h3>
 <pre><code>input length = 10 min 1 max 1000 "ATR length"
 input mult = 3 min 0.1 max 10 step 0.1 "Multiplier"
@@ -477,7 +476,7 @@ if islast {
     </ol>
     <div class="ai">
       <button type="button" id="ai-copy" disabled>Copy the instructions for an AI</button>
-      <span id="ai-note">An AI that reads links can be given this one: <a href="/frost-script-ai.txt">tradoorterminal.com/frost-script-ai.txt</a></span>
+      <span id="ai-note">An AI that reads links can be given this one: <a href="/frost-script-ai.txt">/frost-script-ai.txt</a></span>
     </div>
     <details class="ai-text">
       <summary>Read the instructions</summary>
@@ -523,31 +522,31 @@ if islast {
     </table>
 
     <h2 id="safety">Safety</h2>
-    <p>Frost Script is safe by what it is, not by what it forbids. A script is read and worked out by tradoor's own engine for it, written in Rust. It is never turned into JavaScript or any other code a browser runs.</p>
+    <p>Frost Script is safe by what it is, not by what it forbids. A script is read and worked out by WhaleTape's own engine for it, written in Rust. It is never turned into JavaScript or any other code a browser runs.</p>
     <ul>
       <li><b>Nothing to reach.</b> The language has no word for the network, storage, your account, your browser, the page or the clock. In the browser it runs in a module that imports nothing at all: it is given candles and gives back numbers and short texts — what to draw, and where.</li>
       <li><b>It always ends.</b> Every <a href="#limits">limit</a> is held, so a script cannot freeze a chart.</li>
       <li><b>Checked twice.</b> The server checks a script with the same engine when it is saved; your browser checks it again before it runs.</li>
       <li><b>Text is text.</b> Titles, labels and mark text are shown as plain text, never as page code.</li>
-      <li><b>Moderated.</b> Scripts are looked after by tradoor's moderator, who can remove one that misleads. A removed script runs for no one, its author is told why, and it can be restored.</li>
+      <li><b>Moderated.</b> Scripts are looked after by WhaleTape's moderator, who can remove one that misleads. A removed script runs for no one, its author is told why, and it can be restored.</li>
     </ul>
     <div class="note warn"><b>A script can still be wrong.</b> It cannot harm you, but a script can draw a line that misleads. Read a script before you trade on it, and remember that no indicator knows where price goes next.</div>
 
     <h2 id="account">Your scripts and your account</h2>
     <ul>
       <li>Writing and keeping scripts needs you signed in with Telegram: Settings, Account. Signed out, you can read the examples and every built-in's source.</li>
-      <li>Your scripts are kept on tradoor's server with your account, so they follow you to every device you sign in on. Up to 100.</li>
+      <li>Your scripts are kept on WhaleTape's server with your account, so they follow you to every device you sign in on. Up to 100.</li>
       <li>A script on a chart is part of that chart's layout, with its settings and style, like any indicator.</li>
       <li>Deleting a script takes it off the charts of the layout you are in, and it draws on no chart anywhere after.</li>
       <li>A script the moderator removed shows in your list with the reason. It runs for no one and cannot be changed, but you can still read and delete it.</li>
     </ul>
 
     <h2 id="community">Public scripts and the Community</h2>
-    <p>The indicator picker has three tabs: <b>Built-in</b>, tradoor's own; <b>Community</b>, the scripts their authors made public; and <b>My scripts</b>. One search runs through all three, and each tab says how many it matches.</p>
+    <p>The indicator picker has three tabs: <b>Built-in</b>, WhaleTape's own; <b>Community</b>, the scripts their authors made public; and <b>My scripts</b>. One search runs through all three, and each tab says how many it matches.</p>
     <ul>
       <li>A script is <b>private</b> until you make it public: yours alone, on your charts.</li>
       <li>Set it to <b>Public</b> beside its name in the editor, write its <b>description</b> — what it shows, and how to read it, in 30 characters at least — and save. It is listed in the Community under your <b>username</b>, for anyone to add to a chart, signed in or not, and the chart's legend shows it beside the script's name. A public script must check.</li>
-      <li>Every public script is on the <a href="/community.html">Community showcase</a>, a page of its own with a link for each to share. Its chart there is drawn live by tradoor's engine, on the market and timeframe of the chart you shared it from, with your settings: open the editor from that chart before you save. No picture is kept.</li>
+      <li>Every public script is on the <a href="/community.html">Community showcase</a>, a page of its own with a link for each to share. Its chart there is drawn live by WhaleTape's engine, on the market and timeframe of the chart you shared it from, with your settings: open the editor from that chart before you save. No picture is kept.</li>
       <li>Your username is yours to choose, in place of your Telegram name, so you can stay anonymous: <b>Settings, Account</b>, or the editor the first time you share. It is 3 to 20 letters a to z, digits and <code>_</code>, starting with a letter, and one no one else has. <b>You choose it once</b>: it can never be changed, and stays with your Telegram account, so a name on a script always means the same author.</li>
       <li>A change you save to a public script reaches every chart it is on.</li>
       <li>Set it back to <b>Private</b>, or delete it, and it leaves the Community and draws on no one else's chart.</li>
@@ -556,7 +555,7 @@ if islast {
     </ul>
     <div class="note warn"><b>Read a script before you trade on it.</b> A Community script is someone else's work. It cannot reach your account or your browser, but it can draw a line that misleads.</div>
 
-    <footer>tradoor docs · Frost Script · <a href="/">tradoorterminal.com</a></footer>
+    <footer>WhaleTape docs · Frost Script · <a href="/">WhaleTape Terminal</a></footer>
   </main>
 </div>
 </body>

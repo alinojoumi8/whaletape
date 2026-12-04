@@ -651,7 +651,7 @@ function ThemesSection() {
       </div>
       <div class="set-actions">
         <button class="btn" onClick={() => pick(THEMES[0]!)}>
-          {tl('Back to tradoor dark')}
+          {tl('Back to WhaleTape Dark')}
         </button>
       </div>
     </>

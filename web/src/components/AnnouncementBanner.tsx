@@ -38,7 +38,7 @@ export default function AnnouncementBanner() {
             </button>
             <Show when={a.image}>{(src) => <img src={src()} alt="" />}</Show>
             <div class="announce-text">
-              <span class="eyebrow">{a.tone === 'warn' ? tl('Notice') : tl('New in tradoor')}</span>
+              <span class="eyebrow">{a.tone === 'warn' ? tl('Notice') : tl('New in WhaleTape')}</span>
               <h2>{tl(a.title)}</h2>
               <Show when={a.body}>
                 <p>{a.body}</p>

@@ -47,7 +47,7 @@ function draw(c: HTMLCanvasElement, p: Position, a: AccountRef, mark: number | n
   if (logo) ctx.drawImage(logo, 64, 56, 56, 56);
   ctx.fillStyle = bull;
   ctx.font = `700 34px ${font}`;
-  ctx.fillText('tradoor', logo ? 134 : 64, 96);
+  ctx.fillText('WHALETAPE', logo ? 134 : 64, 96);
   ctx.fillStyle = muted;
   ctx.font = `400 20px ${font}`;
   ctx.textAlign = 'right';
@@ -93,7 +93,7 @@ function draw(c: HTMLCanvasElement, p: Position, a: AccountRef, mark: number | n
   ctx.font = `400 20px ${font}`;
   ctx.fillStyle = muted;
   ctx.fillText(new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }), W - 64, 566);
-  ctx.fillText('tradoorterminal.com', W - 64, 536);
+  ctx.fillText('github.com/alinojoumi8/whaletape', W - 64, 536);
   ctx.textAlign = 'left';
 }
 
@@ -105,7 +105,7 @@ export function PnlCard(props: { account: AccountRef; position: Position; mark: 
   onMount(() => {
     const img = new Image();
     img.onload = () => setLogo(img);
-    img.src = '/logo.svg';
+    img.src = '/whaletape-logo.png';
   });
   createEffect(() => draw(canvas, props.position, props.account, props.mark, money(), prices(), logo()));
   const blob = () => new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/png'));
@@ -125,7 +125,7 @@ export function PnlCard(props: { account: AccountRef; position: Position; mark: 
     const url = URL.createObjectURL(b);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `tradoor ${props.position.coin} ${props.position.size > 0 ? 'long' : 'short'}.png`;
+    a.download = `whaletape ${props.position.coin} ${props.position.size > 0 ? 'long' : 'short'}.png`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 5000);
   };

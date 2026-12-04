@@ -147,7 +147,7 @@ export function StrategyTester(props: TesterProps) {
         <button class="iconbtn" classList={{ on: props.state.draw }} aria-label={props.state.draw ? tl('Hide the trades on the chart') : tl('Show the trades on the chart')} data-tip={props.state.draw ? 'Trades drawn on the chart · click to hide' : 'Trades hidden · click to draw them'} onClick={() => props.onChange({ draw: !props.state.draw })}>
           <Icon name={props.state.draw ? 'eye' : 'eyeOff'} size={13} />
         </button>
-        <button class="iconbtn" classList={{ on: props.state.alerts }} aria-label={tl('Notify on the strategy\'s orders')} data-tip={props.state.alerts ? 'A notice whenever a bar closes with an order, while tradoor is open · click to stop' : 'Tell me when a bar closes with an order, while tradoor is open'} onClick={() => void toggleAlerts(props)}>
+        <button class="iconbtn" classList={{ on: props.state.alerts }} aria-label={tl('Notify on the strategy\'s orders')} data-tip={props.state.alerts ? 'A notice whenever a bar closes with an order, while WhaleTape is open · click to stop' : 'Tell me when a bar closes with an order, while WhaleTape is open'} onClick={() => void toggleAlerts(props)}>
           <Icon name="alarm" size={13} />
         </button>
         <button class="tb bt-live" classList={{ on: liveOpen() }} data-tip="Trade this strategy on an account as its bars close" onClick={() => setLiveOpen(!liveOpen())}>
@@ -234,7 +234,7 @@ async function toggleAlerts(props: TesterProps): Promise<void> {
       // A toast still says it.
     }
   }
-  toast({ tone: 'info', title: on ? 'Strategy notices on' : 'Strategy notices off', body: on ? 'While tradoor is open, a notice each time a bar closes with an entry or an exit.' : 'No more notices from this strategy.' });
+  toast({ tone: 'info', title: on ? 'Strategy notices on' : 'Strategy notices off', body: on ? 'While WhaleTape is open, a notice each time a bar closes with an entry or an exit.' : 'No more notices from this strategy.' });
 }
 
 // ---------------------------------------------------------------- the summary
@@ -345,7 +345,7 @@ function Summary(props: TesterProps & { result: Ok; rows: TradeRow[]; stats: Sta
       <ul class="bt-notes dim">
         <li>
           {r().time.length.toLocaleString('en-US')} {tl('bars of')} {props.timeframe}, {when(first())} {tl('to')} {when(last())}
-          {props.state.settings.since > 0 ? tlf(' · trades from {0}', when(props.state.settings.since)) : props.state.settings.days > 0 ? tlf(' · trades from the last {0} days', props.state.settings.days) : props.state.settings.days < 0 ? (props.exhausted ? ' · the market’s whole history' : props.loading ? ' · reading back to the market’s first bar…' : tlf(' · as far back as tradoor reads on {0}: a 4-hour or daily chart reaches further', props.timeframe)) : ''}
+          {props.state.settings.since > 0 ? tlf(' · trades from {0}', when(props.state.settings.since)) : props.state.settings.days > 0 ? tlf(' · trades from the last {0} days', props.state.settings.days) : props.state.settings.days < 0 ? (props.exhausted ? ' · the market’s whole history' : props.loading ? ' · reading back to the market’s first bar…' : tlf(' · as far back as WhaleTape reads on {0}: a 4-hour or daily chart reaches further', props.timeframe)) : ''}
           {r().time.length >= 100_000 ? ' · 100,000 bars a test at most: the newest' : ''}
           {props.loading ? ' · loading more…' : ''}
         </li>

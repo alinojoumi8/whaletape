@@ -1,10 +1,10 @@
-/** tradoor's mark and name: the desktop's top bar, and a phone's chart toolbar in its place. */
+/** WhaleTape's mark and wordmark: the desktop's top bar, and a phone's chart toolbar in its place. */
 export function Brand() {
   return (
     <div class="brand">
-      <img src="/mark.svg" width="29" height="23" alt="Tradoor Terminal" />
+      <img src="/whaletape-mark.png" width="22" height="22" alt="WhaleTape" />
       <span class="brand-name" aria-hidden="true">
-        <b>TRADOOR</b>
+        <b>WHALETAPE</b>
         <i>
           {[...'TERMINAL'].map((c) => (
             <span>{c}</span>
