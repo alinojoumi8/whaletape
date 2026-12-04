@@ -4,25 +4,34 @@ This guide covers connecting **LLM API keys**, setting up **Telegram automated c
 
 ---
 
-## 1. Local Dev Quickstart (`.env.dev`)
+## 1. Local Dev Quickstart (`.env`)
 
-`./dev-local serve` loads `.env.dev` from the repo root (`.env.dev` is gitignored — never commit secrets).
+`./dev-local serve` sources `.env.dev`, which loads `.env` from the repo root (both `.env` and `.env.dev` are gitignored — never commit secrets).
 
-Add any of the following lines to `.env.dev`:
+You can configure **Claude (Anthropic)**, **OpenAI**, **OpenRouter**, and **Venice AI** (plus Gemini/Ollama) **side-by-side** in `.env` and switch between them live inside the Whales **`AI`** drawer (or leave on `Auto` for automatic failover across all configured keys):
 
 ```bash
 # --- Telegram Bot (from @BotFather) ---
 TRADOOR_TELEGRAM_TOKEN="123456789:AA..."
 
-# --- Optional LLM API Key (powers Confluence Alert AI reads + in-app AI drawer) ---
-# Provider auto-detects from key prefix (sk-ant- -> Anthropic, AIza -> Gemini,
-# sk-or- -> OpenRouter, sk- -> OpenAI), or set explicitly:
-#   auto | anthropic | openai | openrouter | gemini | ollama
+# --- Default LLM Provider: auto | anthropic | openai | openrouter | venice | gemini | ollama ---
 TRADOOR_LLM_PROVIDER="auto"
-TRADOOR_LLM_API_KEY="sk-ant-..."
-# Optional overrides:
-# TRADOOR_LLM_MODEL="claude-sonnet-4-20250514"
-# TRADOOR_LLM_BASE_URL="https://openrouter.ai/api/v1"
+
+# Claude (Anthropic) — also accepts ANTHROPIC_API_KEY
+TRADOOR_ANTHROPIC_API_KEY="sk-ant-..."
+# TRADOOR_ANTHROPIC_MODEL="claude-sonnet-4-20250514"
+
+# OpenAI — also accepts OPENAI_API_KEY
+TRADOOR_OPENAI_API_KEY="sk-..."
+# TRADOOR_OPENAI_MODEL="gpt-4.1-mini"
+
+# OpenRouter — also accepts OPENROUTER_API_KEY
+TRADOOR_OPENROUTER_API_KEY="sk-or-v1-..."
+# TRADOOR_OPENROUTER_MODEL="anthropic/claude-sonnet-4"
+
+# Venice AI (https://api.venice.ai/api/v1) — also accepts VENICE_API_KEY
+TRADOOR_VENICE_API_KEY="..."
+# TRADOOR_VENICE_MODEL="deepseek-v4-1-flash-1017-uncensored"
 
 # Minimum minutes between automated confluence alerts per coin (bypassed on bias flip)
 TRADOOR_CONFLUENCE_COOLDOWN_MIN="15"
@@ -30,9 +39,8 @@ TRADOOR_CONFLUENCE_COOLDOWN_MIN="15"
 
 > **Using local Ollama (zero API key)?** Set:
 > ```bash
-> TRADOOR_LLM_PROVIDER="ollama"
-> TRADOOR_LLM_MODEL="llama3.1:8b"
-> TRADOOR_LLM_BASE_URL="http://127.0.0.1:11434/v1"
+> TRADOOR_OLLAMA_BASE_URL="http://127.0.0.1:11434/v1"
+> TRADOOR_OLLAMA_MODEL="llama3.1:8b"
 > ```
 
 Restart the local dev service to apply changes:

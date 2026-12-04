@@ -41,8 +41,8 @@ pub struct AppState {
     pub hl_whales: Option<Arc<whale_hyperliquid::HyperliquidWhales>>,
     /// Multi-venue Top-Trader Long/Short Account Ratio aggregator.
     pub long_short: Arc<long_short::LongShort>,
-    /// Optional server-side LLM client for confluence alert takes & in-app AI Q&A.
-    pub llm: Option<Arc<llm::LlmClient>>,
+    /// Multi-provider server-side LLM router for confluence alert takes & in-app AI Q&A.
+    pub llm: Arc<llm::LlmRouter>,
     /// Event-driven multi-pillar confluence alert tracker & ring buffer.
     pub confluence_alerts: Arc<whale_alerts::ConfluenceAlerts>,
     /// Absent when no Telegram bot token was given.

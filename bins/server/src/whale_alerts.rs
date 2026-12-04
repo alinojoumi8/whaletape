@@ -30,7 +30,7 @@ use tradoor_store::now_ms;
 
 use crate::api::{owner, ApiError, ApiResult, AppState};
 use crate::limits::{self, AI_ASK, AI_GLOBAL};
-use crate::llm::ChatTurn;
+use crate::llm::{ChatTurn, LlmProvider};
 use crate::telegram;
 use crate::whale_brief::{build_coin_brief, build_confluence_scan, render_brief_markdown};
 use crate::whales::valid_coin;
@@ -317,12 +317,12 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
             .unwrap_or_default();
         let price = brief["price"].as_f64();
 
-        // Enrich with a short LLM interpretation when configured.
-        let ai_summary = if let Some(llm) = &state.llm {
+        // Enrich with a short LLM interpretation when any provider is configured (auto-failover enabled).
+        let ai_summary = if state.llm.is_configured() {
             let md = render_brief_markdown(&brief);
             let turns = [ChatTurn { role: "user".into(), content: md }];
-            match llm.complete(ALERT_LLM_SYSTEM, &turns, 240).await {
-                Ok(text) => Some(text),
+            match state.llm.complete(None, ALERT_LLM_SYSTEM, &turns, 240).await {
+                Ok((_, _, text)) => Some(text),
                 Err(e) => {
                     tracing::warn!(coin = %coin, error = %e, "llm confluence alert summary failed; sending deterministic alert");
                     None
@@ -433,10 +433,12 @@ pub async fn get_ai_status(State(state): State<AppState>, headers: HeaderMap) ->
         }
         _ => (false, false),
     };
+    let def = state.llm.default_config();
     Ok(Json(json!({
-        "llmConfigured": state.llm.is_some(),
-        "provider": state.llm.as_ref().map(|l| l.provider().as_str()),
-        "model": state.llm.as_ref().map(|l| l.model()),
+        "llmConfigured": state.llm.is_configured(),
+        "provider": def.map(|c| c.provider.as_str()),
+        "model": def.map(|c| c.model.as_str()),
+        "providers": state.llm.provider_statuses(),
         "telegramConfigured": state.telegram.is_some(),
         "telegramBot": state.telegram.as_ref().and_then(|t| t.bot()),
         "telegramLinked": telegram_linked,
@@ -454,6 +456,7 @@ pub async fn get_ai_status(State(state): State<AppState>, headers: HeaderMap) ->
 pub struct TestAlertBody {
     pub coin: Option<String>,
     pub window_min: Option<i64>,
+    pub provider: Option<String>,
 }
 
 /// `POST /api/whales/confluence-alerts/test` — sends a real `[TEST]` confluence brief to the caller's linked channels.
@@ -482,9 +485,15 @@ pub async fn post_test_confluence_alert(
     let bear: Vec<String> = conf["bearishFactors"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
     let now = now_ms();
 
-    let ai_summary = if let Some(llm) = &state.llm {
+    let preferred = body.provider.as_deref().and_then(LlmProvider::parse);
+    let ai_summary = if state.llm.is_configured() {
         let md = render_brief_markdown(&brief);
-        llm.complete(ALERT_LLM_SYSTEM, &[ChatTurn { role: "user".into(), content: md }], 220).await.ok()
+        state
+            .llm
+            .complete(preferred, ALERT_LLM_SYSTEM, &[ChatTurn { role: "user".into(), content: md }], 220)
+            .await
+            .ok()
+            .map(|(_, _, text)| text)
     } else {
         None
     };
@@ -549,6 +558,7 @@ pub struct AskAiBody {
     pub coin: Option<String>,
     pub window_min: Option<i64>,
     pub question: String,
+    pub provider: Option<String>,
     pub include_scan: Option<bool>,
     #[serde(default)]
     pub history: Vec<ChatTurn>,
@@ -608,7 +618,22 @@ pub async fn post_ai_ask(
     let anomaly_count = conf["anomalyCount"].as_u64().unwrap_or(0);
     let price = brief["price"].as_f64();
 
-    let Some(llm) = &state.llm else {
+    let preferred = body
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(|s| LlmProvider::parse(s).ok_or_else(|| ApiError::bad_request("unknown LLM provider")))
+        .transpose()?;
+
+    if !state.llm.is_configured() || preferred.is_some_and(|p| state.llm.get(p).is_none()) {
+        let hint = match preferred {
+            Some(p) => format!(
+                "{} API key is not configured yet. Add its key to .env (or deploy/.env) and restart, or pick another configured provider.",
+                p.label()
+            ),
+            None => "Add ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY, or VENICE_API_KEY in .env (or deploy/.env) and restart to enable live AI chat, or copy the live brief below into any LLM.".to_string(),
+        };
         return Ok(Json(json!({
             "configured": false,
             "coin": coin,
@@ -617,13 +642,13 @@ pub async fn post_ai_ask(
             "bias": bias,
             "score": score,
             "anomalyCount": anomaly_count,
-            "provider": null,
+            "provider": preferred.map(LlmProvider::as_str),
             "model": null,
             "answer": null,
             "briefMarkdown": brief_md,
-            "hint": "Set TRADOOR_LLM_API_KEY in .env.dev (local) or deploy/.env (production) and restart to enable live AI chat, or copy the live brief below into any LLM.",
+            "hint": hint,
         })));
-    };
+    }
 
     let mut context_block = brief_md.clone();
     if want_scan {
@@ -651,7 +676,7 @@ pub async fn post_ai_ask(
         ),
     });
 
-    let answer = llm.complete(CHAT_LLM_SYSTEM, &turns, 700).await.map_err(|e| {
+    let (used_provider, used_model, answer) = state.llm.complete(preferred, CHAT_LLM_SYSTEM, &turns, 700).await.map_err(|e| {
         tracing::warn!(coin = %coin, error = %e, "in-app AI ask failed");
         ApiError(StatusCode::BAD_GATEWAY, format!("LLM request failed: {e}"))
     })?;
@@ -664,8 +689,8 @@ pub async fn post_ai_ask(
         "bias": bias,
         "score": score,
         "anomalyCount": anomaly_count,
-        "provider": llm.provider().as_str(),
-        "model": llm.model(),
+        "provider": used_provider.as_str(),
+        "model": used_model,
         "answer": answer,
         "briefMarkdown": brief_md,
     })))

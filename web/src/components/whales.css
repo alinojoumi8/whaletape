@@ -898,6 +898,17 @@
   background: var(--surface);
   flex-wrap: wrap;
 }
+.wh-ai-select {
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: .58rem;
+  font-weight: 600;
+  cursor: pointer;
+}
 .wh-ai-note {
   padding: 4px 8px;
   font-size: .6rem;

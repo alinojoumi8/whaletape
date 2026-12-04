@@ -122,19 +122,51 @@ struct Cli {
     /// Without one the page has nothing to read.
     #[arg(long, env = "TRADOOR_ADMIN_KEY", default_value = "", hide_env_values = true)]
     admin_key: String,
-    /// Optional LLM provider for confluence alert summaries and the in-app AI drawer:
-    /// auto (infer from key) | anthropic | openai | openrouter | gemini | ollama.
+    /// Optional LLM provider default for confluence alert summaries and the in-app AI drawer:
+    /// auto | anthropic (claude) | openai | openrouter | venice | gemini | ollama.
     #[arg(long, env = "TRADOOR_LLM_PROVIDER", default_value = "auto")]
     llm_provider: String,
-    /// Optional LLM API key (never logged or returned to browsers).
+    /// Optional legacy single LLM API key (never logged or returned to browsers).
     #[arg(long, env = "TRADOOR_LLM_API_KEY", default_value = "", hide_env_values = true)]
     llm_api_key: String,
-    /// Optional LLM model override (e.g. claude-sonnet-4-20250514, gpt-4.1-mini, gemini-2.5-flash).
+    /// Optional legacy LLM model override.
     #[arg(long, env = "TRADOOR_LLM_MODEL", default_value = "")]
     llm_model: String,
-    /// Optional custom LLM base URL (OpenRouter, local Ollama, or OpenAI-compatible proxy).
+    /// Optional legacy custom LLM base URL.
     #[arg(long, env = "TRADOOR_LLM_BASE_URL", default_value = "")]
     llm_base_url: String,
+    /// Claude (Anthropic) API key & optional model override.
+    #[arg(long, env = "TRADOOR_ANTHROPIC_API_KEY", default_value = "", hide_env_values = true)]
+    anthropic_api_key: String,
+    #[arg(long, env = "TRADOOR_ANTHROPIC_MODEL", default_value = "")]
+    anthropic_model: String,
+    /// OpenAI API key, optional model & custom base URL override.
+    #[arg(long, env = "TRADOOR_OPENAI_API_KEY", default_value = "", hide_env_values = true)]
+    openai_api_key: String,
+    #[arg(long, env = "TRADOOR_OPENAI_MODEL", default_value = "")]
+    openai_model: String,
+    #[arg(long, env = "TRADOOR_OPENAI_BASE_URL", default_value = "")]
+    openai_base_url: String,
+    /// OpenRouter API key & optional model override.
+    #[arg(long, env = "TRADOOR_OPENROUTER_API_KEY", default_value = "", hide_env_values = true)]
+    openrouter_api_key: String,
+    #[arg(long, env = "TRADOOR_OPENROUTER_MODEL", default_value = "")]
+    openrouter_model: String,
+    /// Venice AI API key & optional model override.
+    #[arg(long, env = "TRADOOR_VENICE_API_KEY", default_value = "", hide_env_values = true)]
+    venice_api_key: String,
+    #[arg(long, env = "TRADOOR_VENICE_MODEL", default_value = "")]
+    venice_model: String,
+    /// Google Gemini API key & optional model override.
+    #[arg(long, env = "TRADOOR_GEMINI_API_KEY", default_value = "", hide_env_values = true)]
+    gemini_api_key: String,
+    #[arg(long, env = "TRADOOR_GEMINI_MODEL", default_value = "")]
+    gemini_model: String,
+    /// Optional local Ollama base URL & model override.
+    #[arg(long, env = "TRADOOR_OLLAMA_BASE_URL", default_value = "")]
+    ollama_base_url: String,
+    #[arg(long, env = "TRADOOR_OLLAMA_MODEL", default_value = "")]
+    ollama_model: String,
     /// Minimum minutes between automated confluence alerts per coin (bypassed on bias flip).
     #[arg(long, env = "TRADOOR_CONFLUENCE_COOLDOWN_MIN", default_value_t = whale_alerts::default_cooldown_min())]
     confluence_cooldown_min: u64,
@@ -309,10 +341,34 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
             let long_short = long_short::LongShort::new(doh.clone());
-            let llm = match llm::LlmConfig::resolve(&cli.llm_provider, &cli.llm_api_key, &cli.llm_model, &cli.llm_base_url) {
-                Some(cfg) => Some(llm::LlmClient::start(cfg, &doh)?),
-                None => None,
+            let env_or = |cli_val: &str, fallback_var: &str| -> String {
+                let v = cli_val.trim();
+                if !v.is_empty() {
+                    v.to_string()
+                } else {
+                    std::env::var(fallback_var).unwrap_or_default()
+                }
             };
+            let llm_inputs = llm::LlmEnvInputs {
+                default_provider: cli.llm_provider.clone(),
+                legacy_api_key: cli.llm_api_key.clone(),
+                legacy_model: cli.llm_model.clone(),
+                legacy_base_url: cli.llm_base_url.clone(),
+                anthropic_key: env_or(&cli.anthropic_api_key, "ANTHROPIC_API_KEY"),
+                anthropic_model: cli.anthropic_model.clone(),
+                openai_key: env_or(&cli.openai_api_key, "OPENAI_API_KEY"),
+                openai_model: cli.openai_model.clone(),
+                openai_base_url: cli.openai_base_url.clone(),
+                openrouter_key: env_or(&cli.openrouter_api_key, "OPENROUTER_API_KEY"),
+                openrouter_model: cli.openrouter_model.clone(),
+                venice_key: env_or(&cli.venice_api_key, "VENICE_API_KEY"),
+                venice_model: cli.venice_model.clone(),
+                gemini_key: env_or(&cli.gemini_api_key, "GEMINI_API_KEY"),
+                gemini_model: cli.gemini_model.clone(),
+                ollama_base_url: cli.ollama_base_url.clone(),
+                ollama_model: cli.ollama_model.clone(),
+            };
+            let llm = llm::LlmRouter::start(&llm_inputs, &doh)?;
             let confluence_alerts = whale_alerts::ConfluenceAlerts::new(cli.confluence_cooldown_min);
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let state = api::AppState {

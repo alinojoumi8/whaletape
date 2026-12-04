@@ -868,6 +868,7 @@ export function askWhaleAi(req: {
   coin: string;
   windowMin: number;
   question: string;
+  provider?: string;
   includeScan?: boolean;
   history?: Pick<WhaleAiTurn, 'role' | 'content'>[];
 }): Promise<WhaleAiAskResponse> {
@@ -877,9 +878,9 @@ export function askWhaleAi(req: {
   });
 }
 
-export function sendTestConfluenceAlert(coin: string, windowMin = 15): Promise<TestConfluenceAlertResponse> {
+export function sendTestConfluenceAlert(coin: string, windowMin = 15, provider?: string): Promise<TestConfluenceAlertResponse> {
   return apiJson<TestConfluenceAlertResponse>('/api/whales/confluence-alerts/test', {
     method: 'POST',
-    body: { coin, windowMin },
+    body: { coin, windowMin, ...(provider && provider !== 'auto' ? { provider } : {}) },
   });
 }

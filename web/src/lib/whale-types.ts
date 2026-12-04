@@ -317,10 +317,18 @@ export interface WhaleBriefSnapshot extends WhaleContextSnapshot {
   } | null;
 }
 
+export interface WhaleAiProviderStatus {
+  id: string;
+  label: string;
+  model: string;
+  configured: boolean;
+}
+
 export interface WhaleAiStatus {
   llmConfigured: boolean;
   provider: string | null;
   model: string | null;
+  providers: WhaleAiProviderStatus[];
   telegramConfigured: boolean;
   telegramBot: string | null;
   telegramLinked: boolean;

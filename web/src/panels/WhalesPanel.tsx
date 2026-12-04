@@ -143,6 +143,17 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
   const [copyState, setCopyState] = createSignal<'' | 'brief' | 'mcp'>('');
   const [activeSlicers, setActiveSlicers] = createSignal<ActiveSlicerSignal[]>([]);
   const [aiStatus, setAiStatus] = createSignal<WhaleAiStatus | null>(null);
+  const [aiProvider, setAiProvider] = createSignal<string>(
+    typeof localStorage !== 'undefined' ? localStorage.getItem('tradoor-ai-provider') || 'auto' : 'auto',
+  );
+  const pickAiProvider = (next: string) => {
+    setAiProvider(next);
+    try {
+      localStorage.setItem('tradoor-ai-provider', next);
+    } catch {
+      // ignore storage errors
+    }
+  };
   const [aiAlerts, setAiAlerts] = createSignal<ConfluenceAlertRecord[]>([]);
   const [aiTurns, setAiTurns] = createSignal<WhaleAiTurn[]>([]);
   const [aiInput, setAiInput] = createSignal('');
@@ -351,10 +362,12 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
     setAiTurns([...prevTurns, { role: 'user', content: q, at: Date.now() }]);
     setAiBusy(true);
     try {
+      const chosen = aiProvider();
       const res = await askWhaleAi({
         coin: coin(),
         windowMin: ctxWin(),
         question: q,
+        ...(chosen !== 'auto' ? { provider: chosen } : {}),
         includeScan,
         history,
       });
@@ -387,7 +400,7 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
     setTestAlertBusy(true);
     setTestAlertMsg('');
     try {
-      const res = await sendTestConfluenceAlert(coin(), ctxWin());
+      const res = await sendTestConfluenceAlert(coin(), ctxWin(), aiProvider());
       setTestAlertMsg(
         res.delivered
           ? `Sent ${res.coin} test alert (${res.bias.toUpperCase()}${res.aiIncluded ? ' + AI' : ''})`
@@ -1345,9 +1358,14 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
               <div class="wh-hl-htitle">
                 <strong>AI Microstructure · {coin()}</strong>
                 <span class="wh-hl-hmeta num">
-                  <Show when={aiStatus()?.llmConfigured} fallback={tl('Deterministic mode · add TRADOOR_LLM_API_KEY for live chat')}>
-                    {aiStatus()!.provider} · {aiStatus()!.model}
-                  </Show>
+                  {(() => {
+                    const st = aiStatus();
+                    const sel = aiProvider();
+                    const active = sel !== 'auto' ? st?.providers?.find((p) => p.id === sel) : st?.providers?.find((p) => p.id === st.provider);
+                    if (active?.configured) return `${active.label} · ${active.model}`;
+                    if (st?.llmConfigured && st.provider) return `${st.provider} · ${st.model ?? ''}`;
+                    return tl('Add Claude / OpenAI / OpenRouter / Venice keys in .env');
+                  })()}
                 </span>
               </div>
               <span class="wh-seg">
@@ -1370,9 +1388,33 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
             </div>
 
             <div class="wh-ai-status-bar">
-              <span class="wh-ctx-z" classList={{ bull: aiStatus()?.llmConfigured === true }}>
-                {aiStatus()?.llmConfigured ? 'LLM Ready' : 'LLM Key Unset'}
-              </span>
+              <select
+                class="wh-ai-select"
+                aria-label="LLM provider"
+                data-tip="Choose which configured LLM provider answers (Auto falls back across all configured keys)"
+                value={aiProvider()}
+                onChange={(e) => pickAiProvider(e.currentTarget.value)}
+              >
+                <option value="auto">
+                  Auto{aiStatus()?.provider ? ` (${aiStatus()!.providers?.find((p) => p.id === aiStatus()!.provider)?.label ?? aiStatus()!.provider})` : ''}
+                </option>
+                <For
+                  each={
+                    aiStatus()?.providers ?? [
+                      { id: 'anthropic', label: 'Claude', model: '', configured: false },
+                      { id: 'openai', label: 'OpenAI', model: '', configured: false },
+                      { id: 'openrouter', label: 'OpenRouter', model: '', configured: false },
+                      { id: 'venice', label: 'Venice AI', model: '', configured: false },
+                    ]
+                  }
+                >
+                  {(p) => (
+                    <option value={p.id}>
+                      {p.label} {p.configured ? '✓' : '(no key)'}
+                    </option>
+                  )}
+                </For>
+              </select>
               <span
                 class="wh-ctx-z"
                 classList={{ bull: aiStatus()?.notifyLinked === true }}
@@ -1383,10 +1425,10 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
                 }
               >
                 {aiStatus()?.telegramLinked
-                  ? `TG Alerts · ${aiStatus()?.cooldownMin ?? 15}m`
+                  ? `TG · ${aiStatus()?.cooldownMin ?? 15}m`
                   : aiStatus()?.notifyLinked
-                    ? 'Alerts Linked'
-                    : 'Alerts Unlinked'}
+                    ? 'Alerts ✓'
+                    : 'TG Unlinked'}
               </span>
               <button
                 class="wh-hl-tab"
