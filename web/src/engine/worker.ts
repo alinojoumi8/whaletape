@@ -284,6 +284,8 @@ class Slot {
   /** Formulas the engine holds a run of, so a hidden one keeps its legend. */
   private formulasRan = new Set<string>();
   private formulaBars: FormulaBars | null = null;
+  /** Per-minute executed whale USD triples `[time, buyUsd, sellUsd, ...]` for Frost Script. */
+  private whaleFlow: Float64Array | null = null;
   /** The forming bar as the engine last had it, which formulas run over too. */
   private liveBar: Bar | null = null;
   /** When formulas last ran and how long they took: a tick within a bar runs them again after the longer of FORMULA_MS and four times that. */
@@ -502,6 +504,7 @@ class Slot {
     const b = this.liveBar;
     const live = b !== null && (n === 0 || b.time > closed.time[n - 1]!);
     const bars = live ? withBar(closed, b) : closed;
+    bars.whaleFlow = this.whaleFlow ?? undefined;
     const start = performance.now();
     const others = this.others?.held.size ? this.others.columns(bars.time) : null;
     const [wanted, read] = [new Set<string>(), new Set<string>()];
@@ -547,6 +550,11 @@ class Slot {
       // Run again, given them: NaN until each is in.
       this.formulasDue();
     }
+  }
+
+  setWhales(flat?: Float64Array, flow?: Float64Array): void {
+    if (flat) this.engine.set_whales(flat);
+    if (flow) (this.whaleFlow = flow.length ? flow : null, this.formulasDue());
   }
 
   /** The forming bar moved: formulas run over it again, but no more often than they can afford. */
@@ -689,6 +697,7 @@ class Slot {
    * in life — and the price wanders a little around the last trade.
    */
   demoLiquidations(perMinute: number): void {
+    if (!import.meta.env.DEV) return;
     clearInterval(this.demo);
     this.demo = undefined;
     if (perMinute <= 0) return;
@@ -726,6 +735,7 @@ class Slot {
     this.detach();
     const gen = this.gen;
     this.reached = 0;
+    if (market !== this.market) this.whaleFlow = null;
     this.market = market;
     this.timeframe = timeframe;
     this.bars = bars;
@@ -1641,7 +1651,7 @@ function handle(msg: ToWorker): void {
       }
       break;
     case 'demoLiquidations':
-      slot.demoLiquidations(msg.perMinute);
+      if (import.meta.env.DEV) slot.demoLiquidations(msg.perMinute);
       break;
     case 'liquidationMarkets':
       slot.watchLiquidations(msg.markets);
@@ -1724,7 +1734,7 @@ function handle(msg: ToWorker): void {
       slot.engine.set_flow(Float64Array.from(msg.marks.flatMap((m) => [m.at, m.price, m.usd])));
       break;
     case 'whales':
-      slot.engine.set_whales(msg.flat);
+      slot.setWhales(msg.flat, msg.flow);
       break;
     case 'replayPick':
       slot.replayPick(msg.x);

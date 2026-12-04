@@ -210,8 +210,8 @@ fn drawing(out: &Output, n: usize) -> (String, Vec<f64>) {
     (t, values)
 }
 
-/// The columns a bar is given in, one after another.
-const COLUMNS: usize = 7;
+/// The columns a bar is given in, one after another (time, O, H, L, C, volume, buy, whale_buy, whale_sell).
+const COLUMNS: usize = 9;
 
 /// Run a script over `n` bars, laid out as seven columns one after another:
 /// time, open, high, low, close, volume and what market buyers took (below 0
@@ -233,7 +233,7 @@ pub unsafe extern "C" fn fx_run(src: *const u8, src_len: usize, inputs: *const f
     let column = |k: usize| all.get(k * n..(k + 1) * n).unwrap_or(&[]);
     let their = |m: usize, k: usize| theirs.get((m * 6 + k) * n..(m * 6 + k + 1) * n).unwrap_or(&[]);
     let others: Vec<Other> = names.iter().enumerate().map(|(m, market)| Other { market, open: their(m, 0), high: their(m, 1), low: their(m, 2), close: their(m, 3), volume: their(m, 4), buy: their(m, 5) }).collect();
-    let bars = Bars { time: column(0), open: column(1), high: column(2), low: column(3), close: column(4), volume: column(5), buy: column(6), others: &others };
+    let bars = Bars { time: column(0), open: column(1), high: column(2), low: column(3), close: column(4), volume: column(5), buy: column(6), whale_buy: column(7), whale_sell: column(8), others: &others };
     let (text, values, ok) = match run(src, inputs, &bars, decimals.min(12) as u8) {
         Ok(out) => {
             let (t, values) = drawing(&out, n);
@@ -333,7 +333,7 @@ pub unsafe extern "C" fn fx_backtest(src: *const u8, src_len: usize, inputs: *co
     let (src, inputs, all, set) = unsafe { (text(src, src_len), numbers(inputs, inputs_len), numbers(bars, n.saturating_mul(COLUMNS)), numbers(set, set_len)) };
     let (low, rates) = unsafe { (numbers(inner, inner_n.saturating_mul(5)), numbers(funding, funding_n.saturating_mul(2))) };
     let column = |k: usize| all.get(k * n..(k + 1) * n).unwrap_or(&[]);
-    let bars = Bars { time: column(0), open: column(1), high: column(2), low: column(3), close: column(4), volume: column(5), buy: column(6), others: &[] };
+    let bars = Bars { time: column(0), open: column(1), high: column(2), low: column(3), close: column(4), volume: column(5), buy: column(6), whale_buy: column(7), whale_sell: column(8), others: &[] };
     let lower = |k: usize| low.get(k * inner_n..(k + 1) * inner_n).unwrap_or(&[]);
     let inner = Inner { time: lower(0), open: lower(1), high: lower(2), low: lower(3), close: lower(4) };
     let paid = |k: usize| rates.get(k * funding_n..(k + 1) * funding_n).unwrap_or(&[]);

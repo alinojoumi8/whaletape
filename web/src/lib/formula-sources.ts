@@ -26,6 +26,7 @@ import swingmap from '../../../crates/frost-script/sources/swingmap.frost?raw';
 import volume from '../../../crates/frost-script/sources/volume.frost?raw';
 import volumedelta from '../../../crates/frost-script/sources/volumedelta.frost?raw';
 import vwap from '../../../crates/frost-script/sources/vwap.frost?raw';
+import whaleflow from '../../../crates/frost-script/sources/whaleflow.frost?raw';
 
 /** The built-in indicators' workings, by study kind or layer, as scripts: what their Source tab shows. */
 export const SOURCES: Record<string, { name: string; source: string }> = {
@@ -67,9 +68,15 @@ export const BUILT_IN: Record<string, { name: string; about: string; keywords: s
     about: 'A bar’s volume added when it closes up and taken away when it closes down, kept as a running total, with an SMA or EMA of it: in coins or dollars. A Frost Script.',
     keywords: 'obv on balance volume flow accumulation distribution frost script',
   },
+  'tradoor.whaleflow': {
+    name: 'Whale Flow & Signals',
+    where: 'own pane',
+    about: 'Per-bar net executed whale USD (whale_buy minus whale_sell) across tracked venues, cumulative whale delta, and surge markers when whale imbalance exceeds your threshold. A Frost Script.',
+    keywords: 'whale whales flow buy sell net cvd surge alert signal imbalance orderflow frost script',
+  },
 };
 
-export const SCRIPTS: Record<string, string> = { 'tradoor.cvdaggregated': cvdaggregated, 'tradoor.obv': obv };
+export const SCRIPTS: Record<string, string> = { 'tradoor.cvdaggregated': cvdaggregated, 'tradoor.obv': obv, 'tradoor.whaleflow': whaleflow };
 
 /** One of them, as the Community gives a script; not found, as it says so. */
 export function builtIn(id: string): CommunityScript & { source: string } {
@@ -88,7 +95,7 @@ export const UNWRITTEN: Record<string, string> = {
 };
 
 /** To start from in the editor: the built-ins, and one that is not. */
-export const EXAMPLES: { name: string; source: string }[] = [{ name: 'SuperTrend', source: supertrend }, ...Object.values(SOURCES), { name: 'CVD Aggregated', source: cvdaggregated }, { name: 'On-Balance Volume', source: obv }];
+export const EXAMPLES: { name: string; source: string }[] = [{ name: 'SuperTrend', source: supertrend }, { name: 'Whale Flow & Signals', source: whaleflow }, ...Object.values(SOURCES), { name: 'CVD Aggregated', source: cvdaggregated }, { name: 'On-Balance Volume', source: obv }];
 
 export const NEW_FORMULA = `// My indicator
 // Lines that start with // are notes. Each line below is worked out on every bar.

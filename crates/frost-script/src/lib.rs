@@ -169,6 +169,10 @@ pub struct Bars<'a> {
     pub volume: &'a [f64],
     /// What market buyers took, where the exchange says: below 0, NaN or past its end where it does not.
     pub buy: &'a [f64],
+    /// Executed buy-side whale USD per bar across tracked venues (0 where none or omitted).
+    pub whale_buy: &'a [f64],
+    /// Executed sell-side whale USD per bar across tracked venues (0 where none or omitted).
+    pub whale_sell: &'a [f64],
     /// Other markets the script reads, as it names them, their bars matched to these.
     pub others: &'a [Other<'a>],
 }

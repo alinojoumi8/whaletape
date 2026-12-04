@@ -15,7 +15,7 @@ import { formatPrice, formatTurnover } from '../lib/format';
 import { tl } from '../lib/i18n';
 import { tfMs } from '../lib/timeframes';
 import { formatClock } from '../lib/timezone';
-import { appendHlPositionLevels, clusterForChart, type ChartWhaleItem } from '../lib/whale-detector';
+import { appendHlPositionLevels, clusterForChart, packWhaleFlow, type ChartWhaleItem } from '../lib/whale-detector';
 import { fetchWhalePositions, holdWhaleBook, holdWhaleCoin, whaleCoinOf, whaleEvents } from '../lib/whale-kit';
 import {
   ALL_WHALE_KINDS,
@@ -52,21 +52,40 @@ export interface WhaleChartProps {
   box: HTMLDivElement;
   menu: boolean;
   onMenu(open: boolean): void;
+  /** Draw native whale marks, HL levels, and live ripples on the chart. */
+  marks: boolean;
+  /** Feed per-bar `whale_buy` / `whale_sell` USD series to Frost Script formulas. */
+  script: boolean;
 }
 
 export default function WhaleChart(props: WhaleChartProps) {
   const market = () => marketOf(props.panel);
   const timeframe = () => timeframeOf(props.panel);
   const [coin, setCoin] = createSignal(whaleCoinOf(market()));
+  const [liveSince, setLiveSince] = createSignal(Date.now());
+  const [reducedMotion, setReducedMotion] = createSignal(
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-reduced-motion: reduce)').matches : false,
+  );
   const [hlSnap, setHlSnap] = createSignal<HlWhaleSnapshot | null>(null);
   const [hlOpen, setHlOpen] = createSignal(false);
   const settings = createMemo(() => readChartWhales(props.panel.whalesSettings));
   useDismiss(() => props.menu, () => props.onMenu(false));
   useDismiss(hlOpen, () => setHlOpen(false));
 
-  // Resolve exact normalized coin from catalog whenever market changes.
+  // React to OS reduced-motion preference changes live without reload.
+  createEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onChange = () => setReducedMotion(mq.matches);
+    onChange();
+    mq.addEventListener('change', onChange);
+    onCleanup(() => mq.removeEventListener('change', onChange));
+  });
+
+  // Resolve exact normalized coin from catalog and reset live-ripple cutoff whenever market changes.
   createEffect(() => {
     const m = market();
+    setLiveSince(Date.now());
     setCoin(whaleCoinOf(m));
     let active = true;
     void catalog().then((c) => {
@@ -85,14 +104,14 @@ export default function WhaleChart(props: WhaleChartProps) {
 
   // Optionally attach L2 Book wall/absorption/spoof detection on the chart's own market.
   createEffect(() => {
-    if (!settings().walls) return;
+    if (!props.marks || !settings().walls) return;
     onCleanup(holdWhaleBook(market(), coin()));
   });
 
   // Best-effort poll of tracked Hyperliquid whale positions (every 45s while whale overlay is enabled).
   createEffect(() => {
     const c = coin();
-    if (!settings().hlLevels) {
+    if (!props.marks || !settings().hlLevels) {
       setHlSnap(null);
       return;
     }
@@ -121,6 +140,7 @@ export default function WhaleChart(props: WhaleChartProps) {
   });
 
   const packed = createMemo((): { items: ChartWhaleItem[]; flat: Float64Array } => {
+    if (!props.marks) return { items: [], flat: new Float64Array(0) };
     const s = settings();
     const anchorPrice = lastPrice(props.panel.id)?.price;
     const base = clusterForChart(whaleEvents(), {
@@ -132,6 +152,9 @@ export default function WhaleChart(props: WhaleChartProps) {
       barMs: tfMs(timeframe()),
       replayAt: props.replayAt,
       anchorPrice,
+      liveSince: liveSince(),
+      ripples: s.ripples,
+      reducedMotion: reducedMotion(),
     });
     if (!s.hlLevels || props.replayAt !== null) return base;
     const pos = coinHlPositions();
@@ -139,22 +162,40 @@ export default function WhaleChart(props: WhaleChartProps) {
     return appendHlPositionLevels(base, pos, { coin: coin(), minUsd: s.minUsd, anchorPrice });
   });
 
+  const scriptFlow = createMemo((): Float64Array | undefined => {
+    if (!props.script) return undefined;
+    const s = settings();
+    return packWhaleFlow(whaleEvents(), {
+      market: market(),
+      coin: coin(),
+      scope: s.scope,
+      minUsd: s.minUsd,
+      replayAt: props.replayAt,
+    });
+  });
+
   // Coalesce bursts so the engine worker receives at most ~8 updates/sec during volatility.
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let hadFlow = false;
   createEffect(() => {
     const flat = packed().flat;
+    const flow = scriptFlow();
+    const clearFlow = flow === undefined && hadFlow;
+    if (flow !== undefined) hadFlow = true;
+    else if (clearFlow) hadFlow = false;
     clearTimeout(timer);
     timer = setTimeout(() => {
-      send({ t: 'whales', id: props.sid, flat });
+      send({ t: 'whales', id: props.sid, flat, ...(flow !== undefined ? { flow } : clearFlow ? { flow: new Float64Array(0) } : {}) });
     }, 100);
   });
 
   onCleanup(() => {
     clearTimeout(timer);
-    send({ t: 'whales', id: props.sid, flat: new Float64Array(0) });
+    send({ t: 'whales', id: props.sid, flat: new Float64Array(0), flow: new Float64Array(0) });
   });
 
   const hoveredItem = createMemo(() => {
+    if (!props.marks) return null;
     const h = props.hovered;
     if (!h) return null;
     const item = packed().items[h.index];
@@ -168,6 +209,7 @@ export default function WhaleChart(props: WhaleChartProps) {
       scope: patch.scope ?? cur.scope,
       walls: patch.walls ?? cur.walls,
       hlLevels: patch.hlLevels ?? cur.hlLevels,
+      ripples: patch.ripples ?? cur.ripples,
       hiddenKinds: patch.hiddenKinds ?? cur.hiddenKinds,
     };
     patchPanel(props.panel.id, { whalesSettings: writeChartWhales(next) });
@@ -263,7 +305,7 @@ export default function WhaleChart(props: WhaleChartProps) {
         }}
       </Show>
 
-      <Show when={settings().hlLevels && props.replayAt === null && coinHlPositions().length > 0}>
+      <Show when={props.marks && settings().hlLevels && props.replayAt === null && coinHlPositions().length > 0}>
         <div class="wh-hl-anchor" onPointerDown={(e) => e.stopPropagation()}>
           <button
             class="wh-hl-chip"
@@ -366,6 +408,10 @@ export default function WhaleChart(props: WhaleChartProps) {
           <label class="wh-check">
             <input type="checkbox" checked={settings().hlLevels} onChange={(e) => updateSettings({ hlLevels: e.currentTarget.checked })} />
             <span>{tl('Hyperliquid whale entry & liq levels')}</span>
+          </label>
+          <label class="wh-check">
+            <input type="checkbox" checked={settings().ripples} onChange={(e) => updateSettings({ ripples: e.currentTarget.checked })} />
+            <span>{tl('Live mega-whale ripples')}</span>
           </label>
           <div class="dim" style={{ 'font-size': '.6rem' }}>
             {packed().items.length} marks plotted ({coin()})

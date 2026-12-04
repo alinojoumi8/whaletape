@@ -51,9 +51,12 @@ pub enum Series {
     /// Its position's entry price, and the bars since; na while flat.
     EntryPrice,
     BarsHeld,
+    /// Per-bar executed whale USD totals across tracked venues.
+    WhaleBuy,
+    WhaleSell,
 }
 
-const SERIES: [(&str, Series); 30] = [
+const SERIES: [(&str, Series); 32] = [
     ("open", Series::Open),
     ("high", Series::High),
     ("low", Series::Low),
@@ -84,6 +87,8 @@ const SERIES: [(&str, Series); 30] = [
     ("inshort", Series::InShort),
     ("entryprice", Series::EntryPrice),
     ("barsheld", Series::BarsHeld),
+    ("whale_buy", Series::WhaleBuy),
+    ("whale_sell", Series::WhaleSell),
 ];
 
 /// Worked out from its arguments alone, anywhere.

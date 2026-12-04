@@ -459,6 +459,60 @@ export interface ClusterOptions {
   replayAt: number | null;
   /** Current chart price used to anchor USDT/USDC stablecoin on-chain pins on BTC/ETH charts. */
   anchorPrice?: number;
+  /** Wall-clock ms when the chart opened this coin; only newer mega-whales trigger live ripples. */
+  liveSince?: number;
+  /** Enable 60fps mega-whale shockwave ripples on the feed overlay. */
+  ripples?: boolean;
+  /** Honor `prefers-reduced-motion: reduce` with a static opacity pulse. */
+  reducedMotion?: boolean;
+}
+
+/** Coin-aware USD floor for triggering a live mega-whale chart ripple. */
+export function megaRippleUsd(coin: string, minUsd: number): number {
+  const base = coin === 'BTC' ? 250_000 : coin === 'ETH' ? 200_000 : 150_000;
+  return Math.max(base, minUsd * 2.5);
+}
+
+/**
+ * Bucket executed whale flow (`print`, `sweep`, `absorption`, `liquidation`) into
+ * sorted 1-minute `[minTime, buyUsd, sellUsd, ...]` triples for Frost Script's
+ * `whale_buy` and `whale_sell` columns. Works cleanly on every chart timeframe.
+ */
+export function packWhaleFlow(
+  all: readonly WhaleEvent[],
+  opts: { market: string; coin: string; scope: 'market' | 'coin'; minUsd: number; replayAt: number | null },
+): Float64Array {
+  const buckets = new Map<number, [number, number]>();
+  for (const ev of all) {
+    if (ev.at <= 1 || !Number.isFinite(ev.usd) || ev.usd < opts.minUsd) continue;
+    if (ev.kind === 'wall' || ev.kind === 'spoof' || ev.kind === 'onchain_flow') continue;
+    if (opts.scope === 'market') {
+      if (ev.market !== opts.market) continue;
+    } else if (ev.coin !== opts.coin) {
+      continue;
+    }
+    if (opts.replayAt !== null && ev.at >= opts.replayAt) continue;
+    const minTime = Math.floor(ev.at / 60_000) * 60_000;
+    let pair = buckets.get(minTime);
+    if (!pair) {
+      pair = [0, 0];
+      buckets.set(minTime, pair);
+    }
+    if (ev.side === 'buy') pair[0] += ev.usd;
+    else pair[1] += ev.usd;
+  }
+  if (buckets.size === 0) return new Float64Array(0);
+  const times = [...buckets.keys()].sort((a, b) => a - b);
+  const out = new Float64Array(times.length * 3);
+  for (let i = 0; i < times.length; i++) {
+    const t = times[i]!;
+    const [b, s] = buckets.get(t)!;
+    const o = i * 3;
+    out[o] = t;
+    out[o + 1] = b;
+    out[o + 2] = s;
+  }
+  return out;
 }
 
 /**
@@ -559,16 +613,21 @@ export function clusterForChart(all: readonly WhaleEvent[], opts: ClusterOptions
   const capped = items.length > MAX_CHART_MARKS ? items.slice(items.length - MAX_CHART_MARKS) : items;
 
   const flat = new Float64Array(capped.length * 6);
+  const allowRipple = opts.ripples !== false && opts.replayAt === null && opts.liveSince !== undefined;
+  const megaFloor = allowRipple ? megaRippleUsd(opts.coin, opts.minUsd) : Infinity;
+  const rippleCutoff = (opts.liveSince ?? Infinity) - 3_000;
+  const reduced = opts.reducedMotion === true;
   for (let i = 0; i < capped.length; i++) {
     const { event: e, events } = capped[i]!;
     const count = events.length > 1 ? events.length : e.prints ?? 1;
     const o = i * 6;
     const plotPrice = isStablecoinFlowFor(e, opts.coin) && opts.anchorPrice && opts.anchorPrice > 0 ? opts.anchorPrice : e.price;
+    const ripple = allowRipple && e.at >= rippleCutoff && e.at > 1 && e.kind !== 'wall' && e.kind !== 'spoof' && e.usd >= megaFloor;
     flat[o] = e.at;
     flat[o + 1] = plotPrice;
     flat[o + 2] = e.endPrice ?? 0;
     flat[o + 3] = e.usd;
-    flat[o + 4] = packWhaleFlags(e.kind, e.side, e.venue, count);
+    flat[o + 4] = packWhaleFlags(e.kind, e.side, e.venue, count, ripple, reduced);
     flat[o + 5] = i;
   }
   return { items: capped, flat };

@@ -180,16 +180,19 @@ export interface ChartWhaleSettings {
   walls: boolean;
   /** Whether to overlay tracked Hyperliquid whale entry & liquidation price levels. */
   hlLevels: boolean;
+  /** Whether live mega-whales paint 60fps shockwave ripples on the chart overlay. */
+  ripples: boolean;
 }
 
-export const DEFAULT_CHART_WHALES: Readonly<{ minUsd: number; scope: 'market' | 'coin'; walls: boolean; hlLevels: boolean }> = {
+export const DEFAULT_CHART_WHALES: Readonly<{ minUsd: number; scope: 'market' | 'coin'; walls: boolean; hlLevels: boolean; ripples: boolean }> = {
   minUsd: 100_000,
   scope: 'coin',
   walls: true,
   hlLevels: true,
+  ripples: true,
 };
 
-/** Parse compact `min=100000;scope=coin;hide=spoof,wall;walls=1;hl=1` stored on `ChartPanelState.whalesSettings`. */
+/** Parse compact `min=100000;scope=coin;hide=spoof,wall;walls=1;hl=1;rip=1` stored on `ChartPanelState.whalesSettings`. */
 export function readChartWhales(raw: string | undefined): ChartWhaleSettings {
   const out: ChartWhaleSettings = {
     minUsd: DEFAULT_CHART_WHALES.minUsd,
@@ -197,6 +200,7 @@ export function readChartWhales(raw: string | undefined): ChartWhaleSettings {
     hiddenKinds: new Set(),
     walls: DEFAULT_CHART_WHALES.walls,
     hlLevels: DEFAULT_CHART_WHALES.hlLevels,
+    ripples: DEFAULT_CHART_WHALES.ripples,
   };
   if (!raw) return out;
   for (const part of raw.split(';')) {
@@ -213,6 +217,8 @@ export function readChartWhales(raw: string | undefined): ChartWhaleSettings {
       out.walls = v !== '0';
     } else if (k === 'hl') {
       out.hlLevels = v !== '0';
+    } else if (k === 'rip') {
+      out.ripples = v !== '0';
     } else if (k === 'hide' && v) {
       for (const item of v.split(',')) {
         if ((WHALE_KINDS as readonly string[]).includes(item)) out.hiddenKinds.add(item as WhaleKind);
@@ -228,6 +234,7 @@ export function writeChartWhales(s: ChartWhaleSettings): string {
   if (s.scope !== DEFAULT_CHART_WHALES.scope) parts.push(`scope=${s.scope}`);
   if (!s.walls) parts.push('walls=0');
   if (!s.hlLevels) parts.push('hl=0');
+  if (!s.ripples) parts.push('rip=0');
   if (s.hiddenKinds.size > 0) parts.push(`hide=${[...s.hiddenKinds].sort().join(',')}`);
   return parts.join(';');
 }
@@ -299,12 +306,14 @@ export function writeWhalePanel(c: WhalePanelConfig): string {
  * - bit 3: buy (1) / sell (0)
  * - bits 4..12: venue mark index in `MARK_ORDER` (or 255 for none)
  * - bits 12..28: merged count (1..65535)
+ * - bit 28: live mega-whale ripple on feed overlay
+ * - bit 29: prefers-reduced-motion static pulse mode
  */
-export function packWhaleFlags(kind: WhaleKind, side: WhaleSide, venue: string, count: number): number {
+export function packWhaleFlags(kind: WhaleKind, side: WhaleSide, venue: string, count: number, ripple = false, reduced = false): number {
   const k = KIND_CODE[kind] & 0x7;
   const b = side === 'buy' ? 1 : 0;
   const known = venue.includes('-') && (MARK_ORDER as readonly string[]).includes(venue.split('-')[0]!);
   const mark = known ? markIndex(venue) & 0xff : 255;
   const c = Math.max(1, Math.min(65_535, Math.round(count)));
-  return (k | (b << 3) | (mark << 4) | (c << 12)) >>> 0;
+  return (k | (b << 3) | (mark << 4) | (c << 12) | (ripple ? 1 << 28 : 0) | (reduced ? 1 << 29 : 0)) >>> 0;
 }

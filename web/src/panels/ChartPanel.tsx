@@ -359,6 +359,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   const heatOn = () => props.panel.heat === true && !props.training && !tpoShown() && !footprintOn() && !isRatio(market()) && !forceFlatRenderer();
   const [whaleMenu, setWhaleMenu] = createSignal(false);
   const whalesOn = () => props.panel.whales === true && !props.training && !isRatio(market());
+  const whaleScriptOn = () => !props.training && !isRatio(market()) && formulaRuns(props.panel.studies).some((f) => /\bwhale_(?:buy|sell)\b/.test(f.source));
   const lsAvail = () => !isRatio(market()) && !market().startsWith('index:');
   const lsOn = () => props.panel.lsRatio === true && !props.training && lsAvail();
   const [lsRange, setLsRange] = createSignal<{ from: number; to: number; axisX?: number } | null>(null);
@@ -2229,8 +2230,8 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
           <Show when={heatOn()}>
             <Heatmap sid={sid} panel={props.panel} gl={chart.gl} box={box} menu={heatMenu()} onMenu={setHeatMenu} />
           </Show>
-          <Show when={whalesOn()}>
-            <WhaleChart sid={sid} panel={props.panel} replayAt={replayAt()} hovered={legend()?.whale ?? null} box={box} menu={whaleMenu()} onMenu={setWhaleMenu} />
+          <Show when={whalesOn() || whaleScriptOn()}>
+            <WhaleChart sid={sid} panel={props.panel} replayAt={replayAt()} hovered={legend()?.whale ?? null} box={box} menu={whaleMenu()} onMenu={setWhaleMenu} marks={whalesOn()} script={whaleScriptOn()} />
           </Show>
           <Show when={hoveredCell()}>
             {(h) => (

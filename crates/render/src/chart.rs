@@ -163,6 +163,14 @@ const LIQUIDATION_FADE: i64 = 900;
 const LIQUIDATION_ROWS: usize = 10;
 /// Pings held at once; older ones drop off even before their time is up.
 const MAX_LIQUIDATIONS: usize = 400;
+/// Live mega-whale shockwave ripple duration on the feed overlay (ms).
+const WHALE_RIPPLE_TTL: i64 = 1_400;
+/// Reduced-motion static opacity pulse duration (ms, honors prefers-reduced-motion).
+const WHALE_RIPPLE_REDUCED_TTL: i64 = 480;
+/// Trailing concentric echo ring delay (ms).
+const WHALE_RIPPLE_ECHO_DELAY: i64 = 160;
+/// Maximum simultaneous mega-whale ripples so flash bursts stay 60fps.
+const MAX_WHALE_RIPPLES: usize = 12;
 /// Ask for older history once fewer than this many bars remain off the left edge.
 const HISTORY_MARGIN_BARS: f64 = 80.0;
 
@@ -243,6 +251,8 @@ pub struct WhaleMark {
     pub count: u16,
     /// Caller's index, returned verbatim on hover so sorting never breaks lookup.
     pub index: u32,
+    /// Live feed ripple mode: `0` none, `1` full shockwave, `2` reduced-motion pulse.
+    pub ripple: u8,
 }
 
 /// An active price alert, drawn as a level across the price pane.
@@ -707,6 +717,10 @@ pub struct Chart {
     whales: Vec<WhaleMark>,
     /// Whether `whales` contains any resting wall bands that may originate left of the viewport.
     has_whale_walls: bool,
+    /// Active 60fps mega-whale ripples on the `feed` canvas (`end_price` holds `born` ms).
+    ripples: Vec<WhaleMark>,
+    /// Highest event timestamp already rippled for this market (blocks repeat triggers).
+    ripple_floor: i64,
     /// Another market's candles are on the way; these are the last one's.
     loading: bool,
     drag: Drag,
@@ -803,6 +817,8 @@ impl Chart {
             flow: Vec::new(),
             whales: Vec::new(),
             has_whale_walls: false,
+            ripples: Vec::new(),
+            ripple_floor: 0,
             loading: false,
             drag: Drag::None,
             drawings: Vec::new(),
@@ -938,6 +954,9 @@ impl Chart {
             self.flow.clear();
             self.whales.clear();
             self.has_whale_walls = false;
+            self.ripples.clear();
+            self.ripple_floor = 0;
+            self.feed_dirty = true;
         }
         if let Some((from, to)) = self.span {
             self.frame_span(from, to);
@@ -1505,11 +1524,26 @@ impl Chart {
         }
     }
 
-    /// Whale marks to draw on the price pane; sorted oldest-first for O(log N) culling.
+    fn ripple_ttl(r: &WhaleMark) -> i64 {
+    if r.ripple == 2 { WHALE_RIPPLE_REDUCED_TTL } else { WHALE_RIPPLE_TTL }
+}
+
+/// Whale marks to draw on the price pane; sorted oldest-first for O(log N) culling.
     pub fn set_whales(&mut self, mut marks: Vec<WhaleMark>) {
         sort_by_at(&mut marks, |m| m.at);
         if self.whales != marks {
             self.has_whale_walls = marks.iter().any(|m| m.kind == WhaleKind::Wall);
+            if !self.replay {
+                for m in &marks {
+                    if m.ripple != 0 && m.at > self.ripple_floor && m.at > 1 {
+                        self.ripple_floor = m.at;
+                        if self.ripples.len() < MAX_WHALE_RIPPLES {
+                            self.ripples.push(WhaleMark { end_price: 0.0, ..*m });
+                            self.feed_dirty = true;
+                        }
+                    }
+                }
+            }
             self.whales = marks;
             self.touch();
         }
@@ -1651,7 +1685,7 @@ impl Chart {
         }
     }
 
-    fn visit_whales(&self, lo: usize, hi: usize, cutoff: i64, mut f: impl FnMut(&WhaleMark)) {
+    fn visit_whales(&self, lo: usize, hi: usize, cutoff: i64, f: &mut dyn FnMut(&WhaleMark)) {
         if self.has_whale_walls {
             for m in &self.whales[..lo] {
                 if m.kind == WhaleKind::Wall && m.at < cutoff {
@@ -1666,7 +1700,7 @@ impl Chart {
 
     fn whale_biggest(&self, lo: usize, hi: usize, cutoff: i64) -> f64 {
         let mut biggest = 1.0f64;
-        self.visit_whales(lo, hi, cutoff, |m| biggest = biggest.max(m.usd));
+        self.visit_whales(lo, hi, cutoff, &mut |m| biggest = biggest.max(m.usd));
         biggest
     }
 
@@ -1683,7 +1717,7 @@ impl Chart {
         let cutoff = self.mark_cutoff();
         let biggest = self.whale_biggest(lo, hi, cutoff);
         let mut best: Option<(f32, usize, f32, f32)> = None;
-        self.visit_whales(lo, hi, cutoff, |m| {
+        self.visit_whales(lo, hi, cutoff, &mut |m| {
             let Some((mx, my)) = self.event_xy(m.at, m.price, pane) else { return };
             let (dist, ax, ay) = match m.kind {
                 WhaleKind::Wall | WhaleKind::Absorption | WhaleKind::Spoof => {
@@ -1732,7 +1766,7 @@ impl Chart {
             f.triangle(top, right, bot, fill);
             f.triangle(top, bot, left, fill);
         };
-        self.visit_whales(lo, hi, cutoff, |m| {
+        self.visit_whales(lo, hi, cutoff, &mut |m| {
             let Some((x, y)) = self.event_xy(m.at, m.price, price) else { return };
             let on = hovered == Some(m.index as usize);
             let base = if m.buy { t.bull } else { t.bear };
@@ -1770,17 +1804,33 @@ impl Chart {
                     f.dashed_line(x0, y, x1, y, if on { 1.75 } else { 1.25 }, base.faded(if on { 235 } else { 165 }), 4.0, 3.0);
                     f.ring(x, y, (r * 0.55).within(3.5, 7.5), 1.25, base.faded(if on { 245 } else { 185 }));
                 }
-                WhaleKind::Liquidation => {
+                WhaleKind::Liquidation | WhaleKind::Print | WhaleKind::Sweep => {
                     if x < -WHALE_MAX_RADIUS || x > plot_w + WHALE_MAX_RADIUS {
                         return;
                     }
-                    let dr = r * 0.95;
-                    diamond(f, x, y, dr, base.faded(if on { 235 } else { 140 }));
-                    let stroke = base.faded(if on { 255 } else { 235 });
-                    let pts = [(x, y - dr), (x + dr, y), (x, y + dr), (x - dr, y), (x, y - dr)];
-                    f.polyline(&pts, if on { 1.6 } else { 1.1 }, stroke);
-                    if r >= 9.5 && m.mark != u8::MAX {
-                        f.icon(x, y, (r * 1.05).min(13.0), if on { 255 } else { 215 }, m.mark, Some(price.plot));
+                    if m.kind == WhaleKind::Liquidation {
+                        let dr = r * 0.95;
+                        diamond(f, x, y, dr, base.faded(if on { 235 } else { 140 }));
+                        let pts = [(x, y - dr), (x + dr, y), (x, y + dr), (x - dr, y), (x, y - dr)];
+                        f.polyline(&pts, if on { 1.6 } else { 1.1 }, base.faded(if on { 255 } else { 235 }));
+                    } else {
+                        if m.kind == WhaleKind::Sweep && m.end_price > 0.0 && m.end_price.is_finite() {
+                            let ey = price.scale.y(m.end_price) as f32;
+                            if ey.is_finite() && (ey - y).abs() > 2.0 {
+                                f.vline(x, y, ey, 2.0, base.faded(if on { 220 } else { 135 }));
+                            }
+                        }
+                        f.circle(x, y, r, base.faded(if on { 225 } else { 110 }));
+                        f.ring(x, y, r, if on { 1.5 } else { 1.1 }, base.faded(if on { 255 } else { 210 }));
+                        if m.kind == WhaleKind::Sweep || on {
+                            f.ring(x, y, r + 2.5, 1.15, base.faded(if on { 255 } else { 185 }));
+                        }
+                        if m.count > 1 && r >= 7.0 {
+                            f.text(x, y - r - 3.0, format!("×{}", m.count as usize), base.faded(if on { 255 } else { 215 }), Align::Center, Baseline::Bottom, (t.font_px - 2.0).max(8.0), None, Some(price.plot));
+                        }
+                    }
+                    if r >= 9.0 && m.mark != u8::MAX {
+                        f.icon(x, y, (r * 1.08).min(13.0), if on { 255 } else { 215 }, m.mark, Some(price.plot));
                     }
                 }
                 WhaleKind::OnchainFlow => {
@@ -1792,28 +1842,6 @@ impl Chart {
                     f.dashed_line(x, top, x, y, if on { 1.5 } else { 1.0 }, pin.faded(if on { 235 } else { 165 }), 3.0, 3.0);
                     f.triangle((x, top), (x + 10.0, top + 4.5), (x, top + 9.0), pin.faded(if on { 255 } else { 215 }));
                     f.circle(x, y, 3.5, pin.faded(if on { 255 } else { 210 }));
-                }
-                WhaleKind::Print | WhaleKind::Sweep => {
-                    if x < -WHALE_MAX_RADIUS || x > plot_w + WHALE_MAX_RADIUS {
-                        return;
-                    }
-                    if m.kind == WhaleKind::Sweep && m.end_price > 0.0 && m.end_price.is_finite() {
-                        let ey = price.scale.y(m.end_price) as f32;
-                        if ey.is_finite() && (ey - y).abs() > 2.0 {
-                            f.vline(x, y, ey, 2.0, base.faded(if on { 220 } else { 135 }));
-                        }
-                    }
-                    f.circle(x, y, r, base.faded(if on { 225 } else { 110 }));
-                    f.ring(x, y, r, if on { 1.5 } else { 1.1 }, base.faded(if on { 255 } else { 210 }));
-                    if m.kind == WhaleKind::Sweep || on {
-                        f.ring(x, y, r + 2.5, 1.15, base.faded(if on { 255 } else { 185 }));
-                    }
-                    if r >= 9.0 && m.mark != u8::MAX {
-                        f.icon(x, y, (r * 1.1).min(13.0), if on { 255 } else { 215 }, m.mark, Some(price.plot));
-                    }
-                    if m.count > 1 && r >= 7.0 {
-                        f.text(x, y - r - 3.0, format!("×{}", m.count as usize), base.faded(if on { 255 } else { 215 }), Align::Center, Baseline::Bottom, (t.font_px - 2.0).max(8.0), None, Some(price.plot));
-                    }
                 }
             }
         });
@@ -2041,6 +2069,10 @@ impl Chart {
     pub fn set_replay(&mut self, on: bool) {
         if self.replay != on {
             self.replay = on;
+            if on && !self.ripples.is_empty() {
+                self.ripples.clear();
+                self.feed_dirty = true;
+            }
             self.touch();
         }
     }
@@ -2161,7 +2193,12 @@ impl Chart {
             let passed = |at: i64| was < at && age >= at;
             age < LIQUIDATION_ENTER || (LIQUIDATION_TTL - LIQUIDATION_FADE..LIQUIDATION_TTL).contains(&age) || passed(LIQUIDATION_ENTER) || passed(LIQUIDATION_TTL)
         };
-        self.feed_dirty || self.liquidations.iter().any(moving)
+        let rippling = |r: &WhaleMark| {
+            let born = r.end_price as i64;
+            let ttl = Self::ripple_ttl(r);
+            born == 0 || now - born < ttl || self.feed_at - born < ttl
+        };
+        self.feed_dirty || self.liquidations.iter().any(moving) || (!self.replay && self.ripples.iter().any(rippling))
     }
 
     // ------------------------------------------------------------------ layout
@@ -2481,20 +2518,72 @@ impl Chart {
     pub fn render_feed(&mut self, now: i64) -> &Frame {
         self.feed_at = now;
         self.feed_dirty = false;
+        let ready = self.width >= 40.0 && self.height >= 60.0 && self.total_bars() > 0 && !self.loading && !self.panes.is_empty();
+        if ready {
+            for r in &mut self.ripples {
+                if r.end_price == 0.0 {
+                    r.end_price = now as f64;
+                }
+            }
+            self.ripples.retain(|r| now - (r.end_price as i64) < Self::ripple_ttl(r));
+        }
         let mut f = std::mem::take(&mut self.feed);
         f.begin(self.width, self.height, self.dpr, self.theme.background);
-        if self.width >= 40.0 && self.height >= 60.0 && self.total_bars() > 0 && !self.loading && !self.panes.is_empty() && !self.hidden.contains("liquidations") {
-            self.paint_feed(&mut f, now);
+        if ready {
+            let price = self.panes[0];
+            f.clip(Some(price.plot));
+            if !self.hidden.contains("liquidations") {
+                self.paint_feed(&mut f, price, now);
+            }
+            if !self.replay && !self.ripples.is_empty() {
+                self.paint_ripples(&mut f, price, now);
+            }
         }
         self.feed = f;
         &self.feed
     }
 
-    fn paint_feed(&self, f: &mut Frame, now: i64) {
+    /// 60fps mega-whale shockwave ripples (or static opacity pulses under reduced motion)
+    /// drawn on the lightweight `feed` overlay canvas without redrawing WebGL candles.
+    fn paint_ripples(&self, f: &mut Frame, price: PaneView, now: i64) {
         let t = &self.theme;
-        let price = self.panes[0];
+        let label_size = (t.font_px - 0.5).max(9.5);
+        for r in &self.ripples {
+            let age = (now - r.end_price as i64).max(0);
+            let reduced = r.ripple == 2;
+            let ttl = Self::ripple_ttl(r);
+            let Some((x, y)) = self.event_xy(r.at, r.price, &price) else { continue };
+            let base = if r.buy { t.bull } else { t.bear };
+            let fade = ((age as f32 + 30.0) / 140.0).min((ttl - age) as f32 / if reduced { 320.0 } else { 460.0 }).within(0.0, 1.0);
+            let reach = if r.usd >= 1_000_000.0 { 54.0 } else { 40.0 };
+            let mut dy = 20.0f32;
+            if reduced {
+                f.circle(x, y, 14.0, base.faded((72.0 * fade) as u8));
+                f.ring(x, y, 16.0, 1.5, base.faded((215.0 * fade) as u8));
+            } else {
+                for (delay, scale, a0, w0) in [(0, 1.0f32, 225.0f32, 2.3f32), (WHALE_RIPPLE_ECHO_DELAY, 0.72, 155.0, 1.6)] {
+                    if age >= delay {
+                        let p = ((age - delay) as f32 / (ttl - delay) as f32).within(0.0, 1.0);
+                        let inv = 1.0 - p;
+                        let ease = 1.0 - inv * inv * inv;
+                        if delay == 0 {
+                            dy = 16.0 + 12.0 * ease;
+                        }
+                        f.ring(x, y, 7.0 + reach * scale * ease, w0 * (1.0 - 0.55 * p), base.faded((a0 * inv * inv) as u8));
+                    }
+                }
+                if age < 380 {
+                    let pc = age as f32 / 380.0;
+                    f.circle(x, y, 10.0 + 10.0 * pc, base.faded((110.0 * (1.0 - pc)) as u8));
+                }
+            }
+            f.text(x, y - dy, format!("{} ${}", if r.buy { "▲" } else { "▼" }, format_turnover(r.usd)), base.faded((240.0 * fade) as u8), Align::Center, Baseline::Bottom, label_size, Some(t.background.with_alpha((175.0 * fade) as u8)), Some(price.plot));
+        }
+    }
+
+    fn paint_feed(&self, f: &mut Frame, price: PaneView, now: i64) {
+        let t = &self.theme;
         let plot_w = price.plot.w;
-        f.clip(Some(price.plot));
         let size = t.font_px + 1.0;
         let mark = (size + 4.0).round();
         let row = mark + 4.0;
@@ -7013,10 +7102,10 @@ mod tests {
         let b1 = c.candles()[402];
         let b2 = c.candles()[405];
         // Intentionally pass out of chronological order; caller indices must round-trip cleanly.
-        let sweep = WhaleMark { at: b2.open_time, price: b2.close, end_price: b2.high, usd: 2_500_000.0, buy: true, kind: WhaleKind::Sweep, mark: 0, count: 4, index: 11 };
-        let wall = WhaleMark { at: b0.open_time, price: b0.low, end_price: 0.0, usd: 1_200_000.0, buy: true, kind: WhaleKind::Wall, mark: 1, count: 1, index: 7 };
-        let liq = WhaleMark { at: b1.open_time, price: b1.high, end_price: 0.0, usd: 900_000.0, buy: false, kind: WhaleKind::Liquidation, mark: 2, count: 1, index: 3 };
-        let spoof = WhaleMark { at: b1.open_time + 5_000, price: b1.low, end_price: 0.0, usd: 600_000.0, buy: false, kind: WhaleKind::Spoof, mark: 0, count: 1, index: 5 };
+        let sweep = WhaleMark { at: b2.open_time, price: b2.close, end_price: b2.high, usd: 2_500_000.0, buy: true, kind: WhaleKind::Sweep, mark: 0, count: 4, index: 11, ripple: 0 };
+        let wall = WhaleMark { at: b0.open_time, price: b0.low, end_price: 0.0, usd: 1_200_000.0, buy: true, kind: WhaleKind::Wall, mark: 1, count: 1, index: 7, ripple: 0 };
+        let liq = WhaleMark { at: b1.open_time, price: b1.high, end_price: 0.0, usd: 900_000.0, buy: false, kind: WhaleKind::Liquidation, mark: 2, count: 1, index: 3, ripple: 0 };
+        let spoof = WhaleMark { at: b1.open_time + 5_000, price: b1.low, end_price: 0.0, usd: 600_000.0, buy: false, kind: WhaleKind::Spoof, mark: 0, count: 1, index: 5, ripple: 0 };
         c.set_whales(vec![sweep, wall, liq, spoof]);
 
         let frame = c.render(1_800_000_000_000).clone();
@@ -7045,6 +7134,64 @@ mod tests {
 
         c.set_candles(vec![]);
         assert!(c.whales.is_empty(), "clearing candles clears whale marks");
+    }
+
+    #[test]
+    fn mega_whale_ripples_animate_on_feed_layer_honor_reduced_motion_and_auto_idle() {
+        let mut c = chart();
+        let b = c.candles()[405];
+        let t0 = 1_800_000_000_000_i64;
+        // Even with the liquidation overlay hidden, mega-whale ripples still paint on the feed layer.
+        c.set_hidden("liquidations");
+        c.render(t0);
+
+        let mega = WhaleMark { at: b.open_time, price: b.close, end_price: b.high, usd: 1_800_000.0, buy: true, kind: WhaleKind::Sweep, mark: 0, count: 3, index: 0, ripple: 1 };
+        c.set_whales(vec![mega]);
+        assert!(c.needs_feed(t0), "pending mega-whale ripple wakes feed layer");
+
+        let f0 = c.render_feed(t0).clone();
+        assert!(!f0.positions.is_empty(), "initial frame paints shockwave ring and core flash");
+        assert!(f0.texts.iter().any(|t| t.text == "▲ $1.8M"), "callout label shows directional formatted USD");
+
+        // Mid-animation (echo ring active): needs_feed stays true while chart needs_render stays false.
+        c.render(t0); // clear chart dirty flag
+        let t_mid = t0 + 400;
+        assert!(!c.needs_render(t_mid), "ripple frames must not trigger WebGL chart redraws");
+        assert!(c.needs_feed(t_mid), "feed layer continues ticking at 60fps mid-ripple");
+        let f_mid = c.render_feed(t_mid).clone();
+        assert!(f_mid.positions.len() > f0.positions.len() / 2, "mid-flight frame draws dual rings");
+
+        // Re-sending the same mark does not re-trigger a duplicate ripple.
+        let mut again = mega;
+        again.index = 1;
+        c.set_whales(vec![again]);
+        assert_eq!(c.ripples.len(), 1, "dedup floor blocks repeat ripple for the same event");
+
+        // Past TTL: one final cleanup frame clears canvas, then feed goes completely idle.
+        let t_end = t0 + WHALE_RIPPLE_TTL + 16;
+        assert!(c.needs_feed(t_end), "expiry triggers one cleanup frame");
+        let f_end = c.render_feed(t_end).clone();
+        assert!(f_end.positions.is_empty() && f_end.texts.is_empty(), "expired ripple clears cleanly");
+        assert!(!c.needs_feed(t_end + 16), "feed rests at zero CPU once ripple completes");
+
+        // Reduced-motion path: shorter TTL, static halo + label, zero drift.
+        let reduced_mark = WhaleMark { at: b.open_time + 1_000, price: b.low, end_price: 0.0, usd: 950_000.0, buy: false, kind: WhaleKind::Print, mark: 1, count: 1, index: 2, ripple: 2 };
+        c.set_whales(vec![reduced_mark]);
+        let fr0 = c.render_feed(t_end + 100).clone();
+        let fr1 = c.render_feed(t_end + 300).clone();
+        let y0 = fr0.texts.iter().find(|t| t.text == "▼ $950K").unwrap().y;
+        let y1 = fr1.texts.iter().find(|t| t.text == "▼ $950K").unwrap().y;
+        assert_eq!(y0, y1, "reduced-motion label has zero vertical drift");
+        assert!(c.needs_feed(t_end + 100 + WHALE_RIPPLE_REDUCED_TTL + 10));
+        c.render_feed(t_end + 100 + WHALE_RIPPLE_REDUCED_TTL + 10);
+        assert!(!c.needs_feed(t_end + 100 + WHALE_RIPPLE_REDUCED_TTL + 30), "reduced-motion ripple finishes cleanly");
+
+        // Replay mode clears any active ripples immediately.
+        let live2 = WhaleMark { at: b.open_time + 2_000, price: b.high, end_price: 0.0, usd: 2_000_000.0, buy: true, kind: WhaleKind::Liquidation, mark: 0, count: 1, index: 3, ripple: 1 };
+        c.set_whales(vec![live2]);
+        assert_eq!(c.ripples.len(), 1);
+        c.set_replay(true);
+        assert!(c.ripples.is_empty(), "entering bar replay clears active live ripples");
     }
 
     #[test]

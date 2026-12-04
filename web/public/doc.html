@@ -151,6 +151,7 @@ mark(crossover(close, average), "Up", below, green)</code></pre>
       <tr><th>Name</th><th>On each bar</th></tr>
       <tr><td><code>open high low close</code></td><td>Its prices.</td></tr>
       <tr><td><code>volume</code></td><td>What traded in it.</td></tr>
+      <tr><td><code>whale_buy whale_sell</code></td><td>Total executed buy-side and sell-side whale USD in the bar across tracked venues (prints, sweeps, wall absorptions and liquidations; 0 where none). Supports lookbacks like <code>whale_buy[1]</code>, <code>ema</code>, <code>cum</code>, marks and strategies.</td></tr>
       <tr><td><code>hl2 hlc3 ohlc4</code></td><td>(high + low) / 2, (high + low + close) / 3, (open + high + low + close) / 4</td></tr>
       <tr><td><code>tr</code></td><td>True range: the larger of high − low and how far either reaches from the close before. On the first bar, high − low.</td></tr>
       <tr><td><code>bar</code></td><td>Its place: 0 for the first bar the chart holds, then 1, 2, … <code>lastbar</code> is the newest's.</td></tr>

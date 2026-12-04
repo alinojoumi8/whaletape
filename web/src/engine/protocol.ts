@@ -350,7 +350,7 @@ export type ToWorker =
   /** Minutes whose taker flow ran hard, marked on the candles. */
   | { t: 'flow'; id: string; marks: { at: number; price: number; usd: number }[] }
   /** Whale marks drawn natively on the price pane: stride-6 flat array `[at, price, endPrice, usd, flags, index, …]`. */
-  | { t: 'whales'; id: string; flat: Float64Array }
+  | { t: 'whales'; id: string; flat?: Float64Array; flow?: Float64Array }
   /** Volume by price: per bar, its time, how many levels follow, then each
    *  level as price, coins bought, coins sold. */
   | { t: 'footprint'; id: string; flat: Float64Array; grid: number; fitted: boolean; keep?: number }

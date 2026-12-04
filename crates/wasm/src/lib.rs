@@ -648,6 +648,7 @@ impl ChartEngine {
                     mark: ((flags >> 4) & 0xff) as u8,
                     count: ((flags >> 12) & 0xffff).max(1) as u16,
                     index: c[5] as u32,
+                    ripple: if ((flags >> 28) & 1) == 0 { 0 } else if ((flags >> 29) & 1) != 0 { 2 } else { 1 },
                 }
             })
             .collect();

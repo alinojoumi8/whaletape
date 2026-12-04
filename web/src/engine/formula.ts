@@ -33,6 +33,8 @@ export interface FormulaBars {
   volume: Float64Array;
   /** What market buyers took; -1, or no column at all, where the exchange does not say. */
   buy?: Float64Array;
+  /** Executed whale USD triples `[barOrMinTime, buyUsd, sellUsd, ...]` sorted ascending by time. */
+  whaleFlow?: Float64Array;
 }
 
 /**
@@ -46,15 +48,26 @@ export interface OtherBars {
 }
 
 /** The columns `fx_run` and `fx_backtest` read, one after another: crates/frost-script-wasm. */
-const COLUMNS = 7;
+const COLUMNS = 9;
 
 /** The bars into the module's memory at `ptr`, column by column. */
 function writeBars(x: Exports, ptr: number, bars: FormulaBars, n: number): void {
   const cols = new Float64Array(x.memory.buffer, ptr, n * COLUMNS);
   [bars.time, bars.open, bars.high, bars.low, bars.close, bars.volume].forEach((c, k) => cols.set(c.subarray(0, n), k * n));
-  const buy = cols.subarray(6 * n, 7 * n);
-  buy.fill(-1);
-  if (bars.buy) buy.set(bars.buy.subarray(0, n));
+  cols.subarray(6 * n, 7 * n).fill(-1);
+  if (bars.buy) cols.set(bars.buy.subarray(0, n), 6 * n);
+  cols.subarray(7 * n, 9 * n).fill(0);
+  const wf = bars.whaleFlow;
+  if (wf && n) {
+    for (let i = 0, j = 0; i < n; i++) {
+      for (const e = bars.time[i + 1] ?? 1e15; j < wf.length && wf[j]! < e; j += 3) {
+        if (wf[j]! >= bars.time[0]!) {
+          cols[7 * n + i] = cols[7 * n + i]! + wf[j + 1]!;
+          cols[8 * n + i] = cols[8 * n + i]! + wf[j + 2]!;
+        }
+      }
+    }
+  }
 }
 
 let module: Exports | null = null;

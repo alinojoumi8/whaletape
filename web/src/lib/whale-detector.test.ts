@@ -1,6 +1,6 @@
 /// <reference lib="deno.ns" />
 import { assert, assertEquals } from 'jsr:@std/assert@1';
-import { appendHlPositionLevels, BookWhaleTracker, clusterForChart, isNearDuplicate, SweepAggregator, type BookLike } from './whale-detector.ts';
+import { appendHlPositionLevels, BookWhaleTracker, clusterForChart, isNearDuplicate, megaRippleUsd, packWhaleFlow, SweepAggregator, type BookLike } from './whale-detector.ts';
 import { clearWhales, flushWhales, persistWhales, readWhales } from './whale-store.ts';
 import {
   ALL_WHALE_KINDS,
@@ -340,4 +340,69 @@ Deno.test('BookWhaleTracker applies coin-aware defaults, deep-book bucketing + m
   pullValue = -12;
   deepTracker.sample(deepBook, 69_000, (e) => out.push(e));
   assertEquals(out.filter((e) => e.kind === 'spoof').length, 2, 'spoof emits again after 60s cooldown');
+});
+
+Deno.test('packWhaleFlow buckets executed whales per minute and excludes walls/spoofs/onchain/future replay', () => {
+  const m0 = 1_700_000_040_000; // aligns to 1_700_000_040_000 (exact minute)
+  const mk = (id: string, at: number, kind: WhaleEvent['kind'], side: WhaleEvent['side'], usd: number, market = 'binance-perp:BTCUSDT', coin = 'BTC'): WhaleEvent => ({
+    id, at, coin, market, venue: market.split(':')[0]!, marketKind: 'perp', kind, side, price: 90_000, usd, qty: usd / 90_000,
+  });
+  const events: WhaleEvent[] = [
+    mk('1', m0 + 5_000, 'print', 'buy', 200_000),
+    mk('2', m0 + 25_000, 'sweep', 'buy', 350_000, 'bybit-perp:BTCUSDT'),
+    mk('3', m0 + 30_000, 'liquidation', 'sell', 150_000),
+    mk('4', m0 + 35_000, 'wall', 'buy', 2_000_000), // resting wall excluded
+    mk('5', m0 + 40_000, 'spoof', 'sell', 1_500_000), // spoof excluded
+    mk('6', m0 + 45_000, 'onchain_flow', 'buy', 50_000_000), // on-chain transfer excluded
+    mk('7', m0 + 70_000, 'absorption', 'sell', 400_000),
+    mk('8', m0 + 130_000, 'print', 'buy', 500_000), // future past replayAt
+  ];
+  const flow = packWhaleFlow(events, { market: 'binance-perp:BTCUSDT', coin: 'BTC', scope: 'coin', minUsd: 100_000, replayAt: m0 + 120_000 });
+  assertEquals([...flow], [m0, 550_000, 150_000, m0 + 60_000, 0, 400_000]);
+
+  const mktOnly = packWhaleFlow(events, { market: 'binance-perp:BTCUSDT', coin: 'BTC', scope: 'market', minUsd: 100_000, replayAt: null });
+  assertEquals([...mktOnly], [m0, 200_000, 150_000, m0 + 60_000, 0, 400_000, m0 + 120_000, 500_000, 0]);
+});
+
+Deno.test('clusterForChart packs live mega-whale ripple and reduced-motion flags cleanly', () => {
+  const liveSince = 1_700_000_100_000;
+  const mk = (id: string, at: number, kind: WhaleEvent['kind'], usd: number): WhaleEvent => ({
+    id, at, coin: 'BTC', market: 'binance-perp:BTCUSDT', venue: 'binance-perp', marketKind: 'perp', kind, side: 'buy', price: 90_000, usd, qty: usd / 90_000,
+  });
+  assertEquals(megaRippleUsd('BTC', 100_000), 250_000);
+  assertEquals(megaRippleUsd('SOL', 50_000), 150_000);
+
+  const events = [
+    mk('hist', liveSince - 20_000, 'sweep', 1_000_000), // historical -> no ripple
+    mk('small', liveSince + 1_000, 'print', 120_000), // under mega floor -> no ripple
+    mk('wall', liveSince + 2_000, 'wall', 2_000_000), // resting wall -> no ripple
+    mk('mega', liveSince + 3_000, 'sweep', 500_000), // live mega sweep -> ripple!
+  ];
+  const baseOpts = { market: 'binance-perp:BTCUSDT', coin: 'BTC', scope: 'coin' as const, minUsd: 100_000, hiddenKinds: new Set<WhaleEvent['kind']>(), barMs: 60_000, replayAt: null, liveSince };
+
+  const normal = clusterForChart(events, { ...baseOpts, ripples: true, reducedMotion: false });
+  const bits = normal.items.map((it, i) => {
+    const f = normal.flat[i * 6 + 4]! >>> 0;
+    return [it.event.id, (f >>> 28) & 1, (f >>> 29) & 1];
+  });
+  assertEquals(bits, [
+    ['hist', 0, 0],
+    ['small', 0, 0],
+    ['wall', 0, 0],
+    ['mega', 1, 0],
+  ]);
+
+  const reduced = clusterForChart(events, { ...baseOpts, ripples: true, reducedMotion: true });
+  const megaIdx = reduced.items.findIndex((it) => it.event.id === 'mega');
+  const rf = reduced.flat[megaIdx * 6 + 4]! >>> 0;
+  assertEquals([(rf >>> 28) & 1, (rf >>> 29) & 1], [1, 1], 'reduced motion sets both bit 28 and bit 29');
+
+  const off = clusterForChart(events, { ...baseOpts, ripples: false, reducedMotion: false });
+  assertEquals((off.flat[megaIdx * 6 + 4]! >>> 28) & 1, 0, 'ripples=false disables bit 28');
+
+  // Chart settings persistence for ripples toggle.
+  const cfg = readChartWhales('min=250000;rip=0');
+  assertEquals(cfg.ripples, false);
+  assert(writeChartWhales(cfg).includes('rip=0'));
+  assertEquals(readChartWhales(undefined).ripples, true);
 });

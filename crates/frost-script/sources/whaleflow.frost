@@ -1,0 +1,19 @@
+// Whale Flow & Signals
+// Per-bar net executed whale USD (whale_buy minus whale_sell) across tracked
+// venues, cumulative whale delta, and surge markers when a bar's net whale
+// imbalance crosses the chosen USD threshold.
+pane own
+input surge = 500000 min 50000 max 50000000 step 50000 "Surge USD"
+input showCum = true "Show cumulative flow"
+input emaLen = 14 min 2 max 200 "EMA length"
+
+net = whale_buy - whale_sell
+total = cum(net)
+avg = ema(total, emaLen)
+
+hline(0, "Zero", gray)
+histogram(net, "Net Whale USD", net >= 0 ? alpha(green, 0.55) : alpha(red, 0.55))
+plot(showCum ? total : na, "Whale CVD", aqua)
+plot(showCum ? avg : na, "EMA", orange)
+mark(net >= surge, "Whale Buy", above, green)
+mark(net <= -surge, "Whale Sell", below, red)

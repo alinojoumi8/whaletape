@@ -77,13 +77,14 @@ fn source(name: &str) -> &'static str {
         "volumedelta" => include_str!("../sources/volumedelta.frost"),
         "cvdaggregated" => include_str!("../sources/cvdaggregated.frost"),
         "obv" => include_str!("../sources/obv.frost"),
+        "whaleflow" => include_str!("../sources/whaleflow.frost"),
         _ => panic!("no source {name}"),
     }
 }
 
 fn run_source(name: &str, inputs: &[f64], c: &[Candle]) -> Output {
     let k = columns(c);
-    let bars = Bars { time: &k.time, open: &k.open, high: &k.high, low: &k.low, close: &k.close, volume: &k.volume, buy: &[], others: &[] };
+    let bars = Bars { time: &k.time, open: &k.open, high: &k.high, low: &k.low, close: &k.close, volume: &k.volume, buy: &[], whale_buy: &[], whale_sell: &[], others: &[] };
     run(source(name), inputs, &bars, 2).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
@@ -321,7 +322,7 @@ fn a_description_lists_the_settings_and_lines() {
 fn check(src: &str) -> Result<Output, Error> {
     let c = candles();
     let k = columns(&c[..300]);
-    run(src, &[], &Bars { time: &k.time, open: &k.open, high: &k.high, low: &k.low, close: &k.close, volume: &k.volume, buy: &[], others: &[] }, 2)
+    run(src, &[], &Bars { time: &k.time, open: &k.open, high: &k.high, low: &k.low, close: &k.close, volume: &k.volume, buy: &[], whale_buy: &[], whale_sell: &[], others: &[] }, 2)
 }
 
 fn fails(src: &str, line: u32, says: &str) {
@@ -470,7 +471,7 @@ fn a_function_that_remembers_hears_every_bar_even_on_the_side_not_taken() {
 fn run_with_buyers(src: &str, inputs: &[f64], c: &[Candle]) -> Output {
     let k = columns(c);
     let buy: Vec<f64> = c.iter().map(|c| c.taker_buy.unwrap_or(-1.0)).collect();
-    run(src, inputs, &Bars { time: &k.time, open: &k.open, high: &k.high, low: &k.low, close: &k.close, volume: &k.volume, buy: &buy, others: &[] }, 2).unwrap_or_else(|e| panic!("{e}"))
+    run(src, inputs, &Bars { time: &k.time, open: &k.open, high: &k.high, low: &k.low, close: &k.close, volume: &k.volume, buy: &buy, whale_buy: &[], whale_sell: &[], others: &[] }, 2).unwrap_or_else(|e| panic!("{e}"))
 }
 
 #[test]
@@ -505,7 +506,7 @@ fn cvd_starts_again_where_its_condition_holds_and_delta_is_still_a_name() {
     let time: Vec<f64> = (0..4).map(|i| t0 + f64::from(i) * 3_600_000.0).collect();
     let (open, high, low, close, volume) = (vec![100.0; 4], vec![110.0; 4], vec![90.0; 4], vec![100.0; 4], vec![10.0; 4]);
     let buy = [7.0, 2.0, 8.0, -1.0];
-    let bars = Bars { time: &time, open: &open, high: &high, low: &low, close: &close, volume: &volume, buy: &buy, others: &[] };
+    let bars = Bars { time: &time, open: &open, high: &high, low: &low, close: &close, volume: &volume, buy: &buy, whale_buy: &[], whale_sell: &[], others: &[] };
     let src = "pane own\ndelta = 1\nplot(delta(), \"D\")\nplot(cvd(), \"All\")\nplot(cvd(bar == 2), \"Again\")\nplot(delta, \"Name\")";
     let out = run(src, &[], &bars, 2).unwrap();
     assert_eq!(line(&out, "D"), [4.0, -6.0, 6.0, 0.0], "the last bar's close is mid-range: no buyers reported, none estimated");
@@ -529,7 +530,7 @@ fn two_markets() -> (Vec<f64>, [Vec<f64>; 5], [Vec<f64>; 6]) {
 fn another_market_is_asked_for_then_read_at_the_charts_bars() {
     let (time, [open, high, low, close, volume], t) = two_markets();
     let src = "pane own\nplot(cvd(\"bybit-perp\"), \"C\")\nplot(cvd(\"bybit-perp\", bar == 2), \"Again\")\nplot(delta(\"bybit-perp\"), \"D\")\nplot(close(\"okx-spot:\" + \"ETH\"), \"P\")\nplot(volume(\"\"), \"None\")\nplot(close, \"Own\")";
-    let bare = Bars { time: &time, open: &open, high: &high, low: &low, close: &close, volume: &volume, buy: &[], others: &[] };
+    let bare = Bars { time: &time, open: &open, high: &high, low: &low, close: &close, volume: &volume, buy: &[], whale_buy: &[], whale_sell: &[], others: &[] };
     let first = run(src, &[], &bare, 2).unwrap();
     assert_eq!(first.wanted, ["bybit-perp", "okx-spot:ETH"], "asked for once each, in order; an empty name is no market");
     assert!(line(&first, "C").iter().all(|v| *v == 0.0) && line(&first, "D").iter().all(|v| v.is_nan()));
@@ -558,7 +559,7 @@ fn another_market_is_asked_for_then_read_at_the_charts_bars() {
 #[test]
 fn cvd_aggregated_asks_for_each_ticked_exchange_and_adds_them_up() {
     let (time, [open, high, low, close, volume], t) = two_markets();
-    let bare = Bars { time: &time, open: &open, high: &high, low: &low, close: &close, volume: &volume, buy: &[], others: &[] };
+    let bare = Bars { time: &time, open: &open, high: &high, low: &low, close: &close, volume: &volume, buy: &[], whale_buy: &[], whale_sell: &[], others: &[] };
     let src = source("cvdaggregated");
     let out = run(src, &[], &bare, 2).unwrap();
     assert_eq!(out.wanted, ["binance-perp", "bybit-perp", "okx-perp", "bitget-perp", "coinbase-perp", "hyperliquid-perp"]);
@@ -590,7 +591,7 @@ fn cvd_aggregated_reads_thirty_markets_over_a_long_chart_within_its_steps() {
     let (high, low): (Vec<f64>, Vec<f64>) = (wave.iter().map(|v| v + 1.0).collect(), wave.iter().map(|v| v - 1.0).collect());
     let volume = vec![10.0; n];
     let buy: Vec<f64> = (0..n).map(|i| if i % 2 == 0 { 6.0 } else { -1.0 }).collect();
-    let bare = Bars { time: &time, open: &wave, high: &high, low: &low, close: &wave, volume: &volume, buy: &[], others: &[] };
+    let bare = Bars { time: &time, open: &wave, high: &high, low: &low, close: &wave, volume: &volume, buy: &[], whale_buy: &[], whale_sell: &[], others: &[] };
     let mut inputs = vec![2.0, 0.0, 1.0, 2.0, 1.0];
     inputs.extend([1.0; 15]);
     let src = source("cvdaggregated");
@@ -702,4 +703,38 @@ fn candles_and_ohlc_bars_draw_four_values_a_bar_in_the_colours_given() {
     fails("candles(open, high, low, close)\nohlc(open, high, low, close)", 2, "once a script");
     fails("candles(open, high, low)", 1, "candles(open, high, low, close");
     fails("if close > open {\n  candles(open, high, low, close)\n}", 2, "outside if");
+}
+
+#[test]
+fn whale_buy_and_whale_sell_columns_drive_indicators_lookbacks_and_whaleflow_script() {
+    let t0 = 1_700_000_000_000.0;
+    let time: Vec<f64> = (0..5).map(|i| t0 + f64::from(i) * 3_600_000.0).collect();
+    let (open, high, low, close, volume) = (vec![100.0; 5], vec![105.0; 5], vec![95.0; 5], vec![102.0; 5], vec![50.0; 5]);
+    let whale_buy = [0.0, 900_000.0, 150_000.0, f64::NAN, 400_000.0];
+    let whale_sell = [100_000.0, 100_000.0, 800_000.0, 0.0, 400_000.0];
+    let bars = Bars { time: &time, open: &open, high: &high, low: &low, close: &close, volume: &volume, buy: &[], whale_buy: &whale_buy, whale_sell: &whale_sell, others: &[] };
+
+    let out = run(source("whaleflow"), &[], &bars, 2).unwrap();
+    assert!(out.own_pane);
+    // Net per bar: [-100k, +800k, -650k, 0 (NaN clamped to 0), 0]
+    assert_eq!(line(&out, "Net Whale USD"), [-100_000.0, 800_000.0, -650_000.0, 0.0, 0.0]);
+    assert_eq!(line(&out, "Whale CVD"), [-100_000.0, 700_000.0, 50_000.0, 50_000.0, 50_000.0]);
+    let buy_mark = out.marks.iter().find(|m| m.text == "Whale Buy").unwrap();
+    let sell_mark = out.marks.iter().find(|m| m.text == "Whale Sell").unwrap();
+    assert_eq!(buy_mark.hits, [false, true, false, false, false]);
+    assert_eq!(sell_mark.hits, [false, false, true, false, false]);
+
+    // Lookback `[1]` works identically to OHLCV columns, and empty whale slices default cleanly to 0.
+    let lb = run("plot(whale_buy[1], \"PrevBuy\")\nplot(whale_sell[1], \"PrevSell\")", &[], &bars, 2).unwrap();
+    assert!(line(&lb, "PrevBuy")[0].is_nan());
+    assert_eq!(&line(&lb, "PrevBuy")[1..], [0.0, 900_000.0, 150_000.0, 0.0]);
+    assert_eq!(&line(&lb, "PrevSell")[1..], [100_000.0, 100_000.0, 800_000.0, 0.0]);
+
+    let empty = Bars { whale_buy: &[], whale_sell: &[], ..bars };
+    let zeroed = run("plot(whale_buy - whale_sell, \"Net\")", &[], &empty, 2).unwrap();
+    assert_eq!(line(&zeroed, "Net"), [0.0; 5]);
+
+    // Built-in script also describes cleanly without errors.
+    let desc = describe(source("whaleflow")).unwrap();
+    assert!(desc.own_pane && desc.inputs.len() == 3 && desc.marks.len() == 2);
 }

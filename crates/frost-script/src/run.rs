@@ -967,6 +967,10 @@ impl Machine<'_> {
     fn series(&self, s: Series, i: usize) -> f64 {
         let b = self.bars;
         let at = |xs: &[f64]| xs.get(i).copied().unwrap_or(NA);
+        let nz = |xs: &[f64]| {
+            let v = at(xs);
+            if v.is_finite() { v } else { 0.0 }
+        };
         let t = || at(b.time) as i64;
         match s {
             Series::Open => at(b.open),
@@ -1006,6 +1010,8 @@ impl Machine<'_> {
             Series::InShort => self.broker.as_ref().map_or(0.0, |b| flag(b.side_at(i) < 0.0)),
             Series::EntryPrice => self.broker.as_ref().map_or(NA, |b| b.entry_at(i)),
             Series::BarsHeld => self.broker.as_ref().map_or(NA, |b| b.held_at(i)),
+            Series::WhaleBuy => nz(b.whale_buy),
+            Series::WhaleSell => nz(b.whale_sell),
         }
     }
 
