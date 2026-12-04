@@ -38,6 +38,7 @@ import {
   KIND_SHORT,
   readWhalePanel,
   shortWallet,
+  whaleVenueLabel,
   whaleVenueName,
   writeWhalePanel,
   type HlWhalePosition,
@@ -62,6 +63,28 @@ function sizeTier(usd: number, minUsd: number): 0 | 1 | 2 | 3 {
   if (usd >= base * 4) return 2;
   if (usd >= base * 2) return 1;
   return 0;
+}
+
+const SHORT_VENUE_TAG: Record<string, string> = {
+  gmx: 'GMX',
+  drift: 'DRF',
+  bitcoin: 'BTC',
+  ethereum: 'ETH',
+  arbitrum: 'ARB',
+  base: 'BASE',
+  solana: 'SOL',
+};
+
+function shortVenueTag(venue: string): string {
+  const base = venue.split('-')[0]!.toLowerCase();
+  return SHORT_VENUE_TAG[base] ?? base.slice(0, 3).toUpperCase();
+}
+
+function hlDisplayName(label: string | undefined, wallet: string): string {
+  const short = shortWallet(wallet);
+  const trimmed = (label ?? '').trim();
+  if (!trimmed || trimmed === short || trimmed.startsWith('HL Whale ')) return short;
+  return trimmed;
 }
 
 export default function WhalesPanel(props: { panel: WhalesPanelState }) {
@@ -370,9 +393,8 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
         >
           <For each={MIN_PRESETS}>{(v) => <option value={v}>≥ ${formatTurnover(v)}</option>}</For>
         </select>
-        <span class="spacer" />
         <button
-          class="tb"
+          class="tb wh-chart-btn"
           classList={{ on: chartWhalesOn() }}
           data-tip="Toggle whale markers on the linked chart"
           onClick={toggleChartOverlay}
@@ -395,18 +417,20 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
       </div>
 
       <div class="wh-bar">
-        <span class="bull num">B ${formatTurnover(stats().buy)}</span>
+        <span class="wh-bs bull num">B${formatTurnover(stats().buy)}</span>
         <span class="wh-split" data-tip="Buy vs Sell whale volume in feed">
           <i class="buy" style={{ width: `${stats().buyPct}%` }} />
           <i class="sell" style={{ width: `${100 - stats().buyPct}%` }} />
         </span>
-        <span class="bear num">S ${formatTurnover(stats().sell)}</span>
+        <span class="wh-bs bear num">S${formatTurnover(stats().sell)}</span>
         <span
-          class="dim num"
+          class="wh-vstat dim num"
           data-tip={whaleServerLive() ? 'Connected print venues · Server 48h history & SSE active' : 'Connected print venues'}
         >
           {liveVenueCount()}/{venues().length || 1}
-          <Show when={whaleServerLive()}> · 48h</Show>
+          <Show when={whaleServerLive()}>
+            <span class="wh-48h">·48h</span>
+          </Show>
         </span>
         <Show when={hlPositions().length > 0}>
           <button
@@ -417,12 +441,6 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
           >
             HL <span class="num">{hlPositions().length}</span>
           </button>
-        </Show>
-        <Show when={paused() && !hlView()}>
-          <span class="wh-paused">
-            {tl('PAUSED')}
-            {bufferedCount() > 0 ? ` +${bufferedCount()}` : ''}
-          </span>
         </Show>
       </div>
 
@@ -520,148 +538,170 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
         </div>
       </Show>
 
-      <div class="scroll" onMouseEnter={pauseFeed} onMouseLeave={resumeFeed}>
-        <Show
-          when={hlView()}
-          fallback={
-            <Show
-              when={rows().length > 0}
-              fallback={
-                <div class="empty">
-                  {tl('Listening across reachable exchanges, DEXs & on-chain CEX flows for whale activity…')}
-                </div>
-              }
-            >
-              <table class="grid tape">
-                <thead>
-                  <tr>
-                    <th>{tl('Time')}</th>
-                    <th>{tl('Type')}</th>
-                    <th>{tl('Venue')}</th>
-                    <th class="num">{tl('Price')}</th>
-                    <th class="num">{tl('Size')}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <For each={rows()}>
-                    {(ev) => {
-                      const bull = ev.side === 'buy';
-                      const tier = sizeTier(ev.usd, cfg().minUsd);
-                      const d = parseMarket(ev.market)?.symbol === symbolOf(market()) ? tick() : priceDecimals(ev.price);
-                      const walletTag = ev.wallet ? shortWallet(ev.wallet) : '';
-                      const tipParts = [ev.label, walletTag ? `Wallet ${ev.wallet}` : '', 'Click to jump on chart'].filter(Boolean);
-                      const stableTag = isStablecoinFlowFor(ev, coin()) ? ev.coin : '';
-                      return (
-                        <tr
-                          classList={{ bull, bear: !bull, t1: tier === 1, t2: tier === 2, t3: tier === 3 }}
-                          data-tip={tipParts.join(' · ')}
-                          onClick={() => jumpToEvent(ev)}
-                        >
-                          <td class="num dim">{formatClock(ev.at)}</td>
-                          <td>
-                            <span class={`wh-badge k-${ev.kind}`} classList={{ bull, bear: !bull }}>
-                              {KIND_SHORT[ev.kind]}
-                              {(ev.prints ?? 1) > 1 ? `×${ev.prints}` : ''}
-                            </span>
-                          </td>
-                          <td>
-                            <div class="wh-cell-stack">
-                              <span class="wh-cell-venue">
-                                <Show when={hasExchangeLogo(ev.venue)}>
-                                  <ExchangeLogo exchange={exchangeOfVenue(ev.venue)} size={11} />
-                                </Show>
-                                <span>{cfg().scope === 'watchlist' ? ev.coin : whaleVenueName(ev.venue)}</span>
-                                <span class="wh-sub">{stableTag || (ev.marketKind === 'spot' ? 'S' : ev.marketKind === 'perp' ? 'P' : 'C')}</span>
+      <div class="wh-body">
+        <div class="scroll" onMouseEnter={pauseFeed} onMouseLeave={resumeFeed}>
+          <Show
+            when={hlView()}
+            fallback={
+              <Show
+                when={rows().length > 0}
+                fallback={
+                  <div class="empty">
+                    {tl('Listening across reachable exchanges, DEXs & on-chain CEX flows for whale activity…')}
+                  </div>
+                }
+              >
+                <table class="grid tape">
+                  <thead>
+                    <tr>
+                      <th class="wh-t">{tl('Time')}</th>
+                      <th class="wh-k">{tl('Type')}</th>
+                      <th class="wh-v">{tl('Venue')}</th>
+                      <th class="wh-p num">{tl('Price')}</th>
+                      <th class="wh-s num">{tl('Size')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <For each={rows()}>
+                      {(ev) => {
+                        const bull = ev.side === 'buy';
+                        const tier = sizeTier(ev.usd, cfg().minUsd);
+                        const d = parseMarket(ev.market)?.symbol === symbolOf(market()) ? tick() : priceDecimals(ev.price);
+                        const clk = formatClock(ev.at);
+                        const hasLogo = hasExchangeLogo(ev.venue);
+                        const walletTag = ev.wallet ? shortWallet(ev.wallet) : '';
+                        const tipParts = [
+                          clk,
+                          whaleVenueLabel(ev.venue),
+                          ev.label,
+                          walletTag ? `Wallet ${ev.wallet}` : '',
+                          'Click to jump on chart',
+                        ].filter(Boolean);
+                        const stableTag = isStablecoinFlowFor(ev, coin()) ? ev.coin : '';
+                        return (
+                          <tr
+                            classList={{ bull, bear: !bull, t1: tier === 1, t2: tier === 2, t3: tier === 3 }}
+                            data-tip={tipParts.join(' · ')}
+                            onClick={() => jumpToEvent(ev)}
+                          >
+                            <td class="wh-t num dim">
+                              {clk.slice(0, 5)}
+                              <span class="wh-sec">{clk.slice(5)}</span>
+                            </td>
+                            <td class="wh-k">
+                              <span class={`wh-badge k-${ev.kind}`} classList={{ bull, bear: !bull }}>
+                                {KIND_SHORT[ev.kind]}
+                                {(ev.prints ?? 1) > 1 ? `×${ev.prints}` : ''}
                               </span>
-                              <Show when={walletTag}>
-                                <span class="wh-wbadge num" title={ev.wallet}>
-                                  {walletTag}
+                            </td>
+                            <td class="wh-v">
+                              <div class="wh-cell-stack">
+                                <span class="wh-cell-venue">
+                                  <Show when={hasLogo}>
+                                    <ExchangeLogo exchange={exchangeOfVenue(ev.venue)} size={11} />
+                                  </Show>
+                                  <Show when={!hasLogo}>
+                                    <span class="wh-vshort">{shortVenueTag(ev.venue)}</span>
+                                  </Show>
+                                  <span class={cfg().scope === 'watchlist' ? 'wh-vcoin' : 'wh-vname'}>
+                                    {cfg().scope === 'watchlist' ? ev.coin : whaleVenueName(ev.venue)}
+                                  </span>
+                                  <span class="wh-sub">
+                                    {stableTag || (ev.marketKind === 'spot' ? 'S' : ev.marketKind === 'perp' ? 'P' : 'C')}
+                                  </span>
                                 </span>
-                              </Show>
-                            </div>
-                          </td>
-                          <td class="num" classList={{ bull, bear: !bull }}>
-                            {formatPrice(ev.price, d)}
-                          </td>
-                          <td class="num" style={{ 'font-weight': tier >= 2 ? '700' : undefined }}>
-                            ${formatTurnover(ev.usd)}
-                          </td>
-                        </tr>
-                      );
-                    }}
-                  </For>
-                </tbody>
-              </table>
-            </Show>
-          }
-        >
-          <div class="wh-hl-drawer">
-            <div class="wh-hl-head">
-              <strong>Hyperliquid Tracked Whales</strong>
-              <span class="dim num">
-                {hlSnap()?.trackedWallets ?? 0} wallets
-                <Show when={typeof hlSnap()?.hlp?.accountValue === 'number' && (hlSnap()!.hlp!.accountValue as number) > 0}>
-                  {' · HLP $'}{formatTurnover(hlSnap()!.hlp!.accountValue as number)}
-                </Show>
-              </span>
-              <button class="wh-hl-tab" onClick={() => setHlView(false)}>
-                {tl('Feed')}
-              </button>
-            </div>
-            <Show
-              when={hlPositions().length > 0}
-              fallback={<div class="empty">{tl('No tracked Hyperliquid whale positions above $50K for this scope.')}</div>}
-            >
-              <table class="grid tape">
-                <thead>
-                  <tr>
-                    <th>{tl('Wallet')}</th>
-                    <th>{tl('Pos')}</th>
-                    <th class="num">{tl('Entry')}</th>
-                    <th class="num">{tl('Liq')}</th>
-                    <th class="num">{tl('Size')}</th>
-                    <th class="num">{tl('uPnL')}</th>
-                  </tr>
-                </thead>
-                <tbody>
+                                <Show when={walletTag}>
+                                  <span class="wh-wbadge wh-wallet-sub num" title={ev.wallet}>
+                                    {walletTag}
+                                  </span>
+                                </Show>
+                              </div>
+                            </td>
+                            <td class="wh-p num" classList={{ bull, bear: !bull }}>
+                              {formatPrice(ev.price, d)}
+                            </td>
+                            <td class="wh-s num" style={{ 'font-weight': tier >= 2 ? '700' : undefined }}>
+                              ${formatTurnover(ev.usd)}
+                            </td>
+                          </tr>
+                        );
+                      }}
+                    </For>
+                  </tbody>
+                </table>
+              </Show>
+            }
+          >
+            <div class="wh-hl-drawer">
+              <div class="wh-hl-head">
+                <div class="wh-hl-htitle">
+                  <strong>Hyperliquid Tracked Whales</strong>
+                  <span class="wh-hl-hmeta num">
+                    {hlSnap()?.trackedWallets ?? 0} wallets
+                    <Show when={typeof hlSnap()?.hlp?.accountValue === 'number' && (hlSnap()!.hlp!.accountValue as number) > 0}>
+                      {' · HLP $'}
+                      {formatTurnover(hlSnap()!.hlp!.accountValue as number)}
+                    </Show>
+                  </span>
+                </div>
+                <button class="wh-hl-tab" onClick={() => setHlView(false)}>
+                  {tl('Feed')}
+                </button>
+              </div>
+              <Show
+                when={hlPositions().length > 0}
+                fallback={<div class="empty">{tl('No tracked Hyperliquid whale positions above $50K for this scope.')}</div>}
+              >
+                <div class="wh-hl-cards">
                   <For each={hlPositions()}>
                     {(p) => {
                       const isLong = p.side === 'long';
                       const pnlPos = p.unrealizedPnl >= 0;
                       const d = priceDecimals(p.entryPx);
+                      const name = hlDisplayName(p.label, p.wallet);
                       return (
-                        <tr
+                        <div
+                          class="wh-hl-card"
                           classList={{ bull: isLong, bear: !isLong }}
-                          data-tip={`${p.label || p.wallet} · Account $${formatTurnover(p.accountValue)} · Click to show on chart`}
+                          data-tip={`${name} (${p.wallet}) · Account $${formatTurnover(p.accountValue)} · Click to show on chart`}
                           onClick={() => jumpToHlPosition(p)}
                         >
-                          <td>
-                            <div class="wh-cell-stack">
-                              <span>{p.label || shortWallet(p.wallet)}</span>
-                              <Show when={p.label}>
-                                <span class="wh-wbadge num">{shortWallet(p.wallet)}</span>
-                              </Show>
-                            </div>
-                          </td>
-                          <td>
-                            <span class="wh-badge" classList={{ bull: isLong, bear: !isLong }}>
-                              {p.coin} {isLong ? 'L' : 'S'}
+                          <div class="wh-hl-top">
+                            <span class="wh-badge wh-hl-side" classList={{ bull: isLong, bear: !isLong }}>
+                              {isLong ? 'L' : 'S'}
                               {p.leverage != null && p.leverage > 0 ? ` ${p.leverage.toFixed(0)}x` : ''}
                             </span>
-                          </td>
-                          <td class="num">{formatPrice(p.entryPx, d)}</td>
-                          <td class="num dim">{p.liquidationPx && p.liquidationPx > 0 ? formatPrice(p.liquidationPx, d) : '—'}</td>
-                          <td class="num">${formatTurnover(p.notionalUsd)}</td>
-                          <td class="num" classList={{ bull: pnlPos, bear: !pnlPos }}>
-                            {pnlPos ? '+' : '-'}${formatTurnover(Math.abs(p.unrealizedPnl))}
-                          </td>
-                        </tr>
+                            <span class="wh-hl-coin">{p.coin}</span>
+                            <span class="wh-hl-name" title={p.wallet}>
+                              {name}
+                            </span>
+                            <span class="wh-hl-notional num">${formatTurnover(p.notionalUsd)}</span>
+                          </div>
+                          <div class="wh-hl-sub num">
+                            <span class="wh-hl-px">
+                              E {formatPrice(p.entryPx, d)}
+                              <Show when={p.liquidationPx !== null && p.liquidationPx > 0}>
+                                {' · Liq '}
+                                {formatPrice(p.liquidationPx!, d)}
+                              </Show>
+                            </span>
+                            <span class="wh-hl-pnl" classList={{ bull: pnlPos, bear: !pnlPos }}>
+                              {pnlPos ? '+' : '-'}${formatTurnover(Math.abs(p.unrealizedPnl))}
+                            </span>
+                          </div>
+                        </div>
                       );
                     }}
                   </For>
-                </tbody>
-              </table>
-            </Show>
+                </div>
+              </Show>
+            </div>
+          </Show>
+        </div>
+        <Show when={paused() && !hlView()}>
+          <div class="wh-paused">
+            {tl('PAUSED')}
+            {bufferedCount() > 0 ? ` +${bufferedCount()}` : ''}
           </div>
         </Show>
       </div>

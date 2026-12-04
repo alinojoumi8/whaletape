@@ -37,6 +37,13 @@ import './whales.css';
 
 const MIN_PRESETS = [25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000] as const;
 
+function hlDisplayName(label: string | undefined, wallet: string): string {
+  const short = shortWallet(wallet);
+  const trimmed = (label ?? '').trim();
+  if (!trimmed || trimmed === short || trimmed.startsWith('HL Whale ')) return short;
+  return trimmed;
+}
+
 export interface WhaleChartProps {
   sid: string;
   panel: ChartPanelState;
@@ -177,7 +184,7 @@ export default function WhaleChart(props: WhaleChartProps) {
 
   return (
     <>
-      <Show when={hoveredItem()}>
+      <Show when={!hlOpen() && !props.menu ? hoveredItem() : null}>
         {(h) => {
           const ev = () => h().item.event;
           const list = () => h().item.events;
@@ -271,13 +278,14 @@ export default function WhaleChart(props: WhaleChartProps) {
             <div class="wh-hl-pop">
               <div class="wh-menu-row">
                 <strong>HL Whales · {coin()}</strong>
-                <span class="dim num">{hlSnap()?.trackedWallets ?? 0} wallets</span>
+                <span class="wh-hl-sec num">{hlSnap()?.trackedWallets ?? 0} wallets</span>
               </div>
               <div class="wh-hl-list">
                 <For each={coinHlPositions().slice(0, 6)}>
                   {(p) => {
                     const isLong = p.side === 'long';
                     const pnlPos = p.unrealizedPnl >= 0;
+                    const name = hlDisplayName(p.label, p.wallet);
                     return (
                       <div class="wh-hl-item">
                         <div class="wh-hl-top">
@@ -285,16 +293,16 @@ export default function WhaleChart(props: WhaleChartProps) {
                             {isLong ? 'L' : 'S'} {p.leverage != null && p.leverage > 0 ? `${p.leverage.toFixed(0)}x` : ''}
                           </span>
                           <span class="wh-wallet" title={p.wallet}>
-                            {p.label || shortWallet(p.wallet)}
+                            {name}
                           </span>
                           <span class="num" style={{ 'margin-left': 'auto', 'font-weight': '600' }}>
                             ${formatTurnover(p.notionalUsd)}
                           </span>
                         </div>
                         <div class="wh-hl-sub num">
-                          <span class="dim">E {formatPrice(p.entryPx, digits(p.entryPx))}</span>
+                          <span class="wh-hl-sec">E {formatPrice(p.entryPx, digits(p.entryPx))}</span>
                           <Show when={p.liquidationPx !== null && p.liquidationPx > 0}>
-                            <span class="dim">· Liq {formatPrice(p.liquidationPx!, digits(p.liquidationPx!))}</span>
+                            <span class="wh-hl-sec">· Liq {formatPrice(p.liquidationPx!, digits(p.liquidationPx!))}</span>
                           </Show>
                           <span classList={{ bull: pnlPos, bear: !pnlPos }} style={{ 'margin-left': 'auto' }}>
                             {pnlPos ? '+' : '-'}${formatTurnover(Math.abs(p.unrealizedPnl))}

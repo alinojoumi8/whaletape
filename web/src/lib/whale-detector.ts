@@ -178,7 +178,7 @@ interface TrackedWall {
 }
 
 export interface BookWhaleOptions {
-  /** Minimum resting notional to track a level as a whale wall (default $150K). */
+  /** Minimum resting notional to track a level as a whale wall (coin-aware default: BTC $500K, ETH $250K, others $150K). */
   wallMinUsd?: number;
   /** Minimum dwell time before announcing a resting whale wall (default 4s). */
   dwellMs?: number;
@@ -190,13 +190,25 @@ export interface BookWhaleOptions {
   absorbMinUsd?: number;
 }
 
+const SPOOF_COOLDOWN_MS = 60_000;
+const WALL_COOLDOWN_MS = 60_000;
+
+function defaultWallMinUsd(coin: string): number {
+  const c = coin.toUpperCase();
+  if (c === 'BTC') return 500_000;
+  if (c === 'ETH') return 250_000;
+  return 150_000;
+}
+
 /**
  * Watches a live L2 `Book` and matching trade prints on one market to emit
  * discrete resting whale walls, absorption defenses, and pulled spoof events.
  */
 export class BookWhaleTracker {
   private readonly walls = new Map<string, TrackedWall>();
-  /** Recent aggressive trade USD by price bucket (kept for 2s for fill vs spoof correlation). */
+  private readonly wallCooldown = new Map<string, number>();
+  private readonly spoofCooldown = new Map<string, number>();
+  /** Recent aggressive trade USD by price bucket (kept for 2.5s for fill vs spoof correlation). */
   private readonly recentFills: { at: number; price: number; usd: number; buy: boolean }[] = [];
   private readonly wallMinUsd: number;
   private readonly dwellMs: number;
@@ -205,6 +217,7 @@ export class BookWhaleTracker {
   private readonly absorbMinUsd: number;
   private readonly venue: string;
   private readonly marketKind: 'spot' | 'perp';
+  private lastStep = 0;
 
   constructor(
     readonly market: string,
@@ -214,7 +227,7 @@ export class BookWhaleTracker {
     const ref = parseMarket(market);
     this.venue = ref?.venue ?? 'binance-perp';
     this.marketKind = this.venue.endsWith('-spot') ? 'spot' : 'perp';
-    this.wallMinUsd = options?.wallMinUsd ?? 150_000;
+    this.wallMinUsd = options?.wallMinUsd ?? defaultWallMinUsd(coin);
     this.dwellMs = options?.dwellMs ?? 4_000;
     this.reachPct = options?.reachPct ?? 0.02;
     this.spoofNearPct = options?.spoofNearPct ?? 0.0035;
@@ -232,7 +245,7 @@ export class BookWhaleTracker {
     const wallSide: WhaleSide = buy ? 'sell' : 'buy';
     for (const w of this.walls.values()) {
       if (w.side !== wallSide) continue;
-      if (Math.abs(price - w.price) <= Math.max(w.price * 0.0003, 1e-9)) {
+      if (Math.abs(price - w.price) <= Math.max(w.price * 0.0003, this.lastStep, 1e-9)) {
         w.absorbedUsd += usd;
       }
     }
@@ -254,88 +267,147 @@ export class BookWhaleTracker {
     const fillCutoff = now - 2_500;
     while (this.recentFills.length > 0 && this.recentFills[0]!.at < fillCutoff) this.recentFills.shift();
 
-    const seen = new Set<string>();
-    const scanSide = (levels: Map<number, number>, side: WhaleSide) => {
+    // Aggregate deep books into price buckets and apply an adaptive median multiplier
+    // so normal resting liquidity on deep majors doesn't spam walls/spoofs every second.
+    const useBuckets = book.bids.size + book.asks.size > 12;
+    const upperCoin = this.coin.toUpperCase();
+    const step = useBuckets
+      ? upperCoin === 'BTC'
+        ? 10
+        : upperCoin === 'ETH'
+          ? 1
+          : Math.max(tick, mid * 0.0005)
+      : 0;
+    this.lastStep = step;
+
+    const buckets = new Map<string, { side: WhaleSide; price: number; qty: number; usd: number; wp: number; idTag: string }>();
+    const collectSide = (levels: Map<number, number>, side: WhaleSide) => {
       for (const [price, qty] of levels) {
-        if (Math.abs(price - mid) > maxDist) continue;
+        if (!(qty > 0) || Math.abs(price - mid) > maxDist) continue;
         const usd = price * qty;
-        if (usd < this.wallMinUsd) continue;
-        const key = `${side}:${price}`;
-        seen.add(key);
-        let w = this.walls.get(key);
-        if (!w) {
-          w = { side, price, peakUsd: usd, lastUsd: usd, lastQty: qty, firstSeen: now, lastSeen: now, absorbedUsd: 0, wallEmittedAt: 0, absorbEmittedAt: 0 };
-          this.walls.set(key, w);
+        if (useBuckets) {
+          const b = Math.round(price / step);
+          const key = `${side}:b${b}`;
+          const cur = buckets.get(key);
+          if (cur) {
+            cur.usd += usd;
+            cur.qty += qty;
+            cur.wp += price * usd;
+          } else {
+            buckets.set(key, { side, price, qty, usd, wp: price * usd, idTag: String(b * step) });
+          }
         } else {
-          w.peakUsd = Math.max(w.peakUsd, usd);
-          w.lastUsd = usd;
-          w.lastQty = qty;
-          w.lastSeen = now;
-        }
-        const dwell = now - w.firstSeen;
-        if (dwell >= this.dwellMs && (w.wallEmittedAt === 0 || now - w.wallEmittedAt >= 60_000)) {
-          w.wallEmittedAt = now;
-          emit({
-            id: `wall:${this.market}:${side[0]}:${price}:${Math.floor(now / 60_000)}`,
-            at: now,
-            coin: this.coin,
-            market: this.market,
-            venue: this.venue,
-            marketKind: this.marketKind,
-            kind: 'wall',
-            side,
-            price,
-            usd,
-            qty,
-            label: `${side === 'buy' ? 'Bid' : 'Ask'} wall resting ${Math.round(dwell / 1_000)}s`,
-          });
-        }
-        // Absorption: heavy opposing fills hitting this wall while >= 40% of peak resting liquidity remains intact.
-        if (
-          w.absorbedUsd >= Math.max(this.absorbMinUsd, w.peakUsd * 0.45) &&
-          usd >= w.peakUsd * 0.4 &&
-          (w.absorbEmittedAt === 0 || now - w.absorbEmittedAt >= 30_000)
-        ) {
-          const absorbed = w.absorbedUsd;
-          w.absorbEmittedAt = now;
-          w.absorbedUsd = 0;
-          emit({
-            id: `abs:${this.market}:${side[0]}:${price}:${Math.floor(now / 30_000)}`,
-            at: now,
-            coin: this.coin,
-            market: this.market,
-            venue: this.venue,
-            marketKind: this.marketKind,
-            kind: 'absorption',
-            side,
-            price,
-            usd: absorbed,
-            qty: absorbed / price,
-            label: `Absorbed $${formatTurnover(absorbed)} into $${formatTurnover(usd)} ${side === 'buy' ? 'bid' : 'ask'} wall`,
-          });
+          buckets.set(`${side}:${price}`, { side, price, qty, usd, wp: price * usd, idTag: String(price) });
         }
       }
     };
+    collectSide(book.bids, 'buy');
+    collectSide(book.asks, 'sell');
 
-    scanSide(book.bids, 'buy');
-    scanSide(book.asks, 'sell');
+    let wallCutoff = this.wallMinUsd;
+    if (buckets.size >= 8) {
+      const sizes: number[] = [];
+      for (const b of buckets.values()) sizes.push(b.usd);
+      sizes.sort((a, b) => a - b);
+      const medianBucketUsd = sizes[Math.floor(sizes.length / 2)]!;
+      wallCutoff = Math.max(this.wallMinUsd, medianBucketUsd * 4);
+    }
+
+    const seen = new Set<string>();
+    for (const [key, b] of buckets) {
+      if (b.usd < wallCutoff) continue;
+      const price = b.usd > 0 ? b.wp / b.usd : b.price;
+      seen.add(key);
+      let w = this.walls.get(key);
+      if (!w) {
+        w = {
+          side: b.side,
+          price,
+          peakUsd: b.usd,
+          lastUsd: b.usd,
+          lastQty: b.qty,
+          firstSeen: now,
+          lastSeen: now,
+          absorbedUsd: 0,
+          wallEmittedAt: 0,
+          absorbEmittedAt: 0,
+        };
+        this.walls.set(key, w);
+      } else {
+        w.price = price;
+        w.peakUsd = Math.max(w.peakUsd, b.usd);
+        w.lastUsd = b.usd;
+        w.lastQty = b.qty;
+        w.lastSeen = now;
+      }
+      const dwell = now - w.firstSeen;
+      const lastWall = this.wallCooldown.get(key);
+      const wallReady = (w.wallEmittedAt === 0 || now - w.wallEmittedAt >= WALL_COOLDOWN_MS) && (lastWall === undefined || now - lastWall >= WALL_COOLDOWN_MS);
+      if (dwell >= this.dwellMs && wallReady) {
+        w.wallEmittedAt = now;
+        this.wallCooldown.set(key, now);
+        emit({
+          id: `wall:${this.market}:${b.side[0]}:${b.idTag}:${Math.floor(now / WALL_COOLDOWN_MS)}`,
+          at: now,
+          coin: this.coin,
+          market: this.market,
+          venue: this.venue,
+          marketKind: this.marketKind,
+          kind: 'wall',
+          side: b.side,
+          price,
+          usd: b.usd,
+          qty: b.qty,
+          label: `${b.side === 'buy' ? 'Bid' : 'Ask'} wall resting ${Math.round(dwell / 1_000)}s`,
+        });
+      }
+      // Absorption: heavy opposing fills hitting this wall while >= 40% of peak resting liquidity remains intact.
+      if (
+        w.absorbedUsd >= Math.max(this.absorbMinUsd, w.peakUsd * 0.45) &&
+        b.usd >= w.peakUsd * 0.4 &&
+        (w.absorbEmittedAt === 0 || now - w.absorbEmittedAt >= 30_000)
+      ) {
+        const absorbed = w.absorbedUsd;
+        w.absorbEmittedAt = now;
+        w.absorbedUsd = 0;
+        emit({
+          id: `abs:${this.market}:${b.side[0]}:${b.idTag}:${Math.floor(now / 30_000)}`,
+          at: now,
+          coin: this.coin,
+          market: this.market,
+          venue: this.venue,
+          marketKind: this.marketKind,
+          kind: 'absorption',
+          side: b.side,
+          price,
+          usd: absorbed,
+          qty: absorbed / price,
+          label: `Absorbed $${formatTurnover(absorbed)} into $${formatTurnover(b.usd)} ${b.side === 'buy' ? 'bid' : 'ask'} wall`,
+        });
+      }
+    }
 
     // Inspect previously tracked walls that shrank dramatically or disappeared -> check for spoofing / pull.
+    const fillTol = Math.max(tick * 1.5, step);
     for (const [key, w] of [...this.walls]) {
       if (seen.has(key)) continue;
-      const sideMap = w.side === 'buy' ? book.bids : book.asks;
-      const nowQty = sideMap.get(w.price) ?? 0;
-      const nowUsd = nowQty * w.price;
+      const curBucket = buckets.get(key);
+      const nowUsd = curBucket
+        ? curBucket.usd
+        : (w.side === 'buy' ? (book.bids.get(w.price) ?? 0) : (book.asks.get(w.price) ?? 0)) * w.price;
       const droppedUsd = w.peakUsd - nowUsd;
       const near = Math.abs(w.price - mid) <= mid * this.spoofNearPct;
-      if (nowUsd < w.peakUsd * 0.3 && droppedUsd >= this.wallMinUsd * 0.7 && now - w.firstSeen >= 2_000 && near) {
-        // Sum aggressive opposing fills at this level in the last 1.5s.
+      const lastSpoof = this.spoofCooldown.get(key);
+      const spoofReady = lastSpoof === undefined || now - lastSpoof >= SPOOF_COOLDOWN_MS;
+      if (spoofReady && nowUsd < w.peakUsd * 0.3 && droppedUsd >= wallCutoff * 0.7 && now - w.firstSeen >= 2_000 && near) {
+        // Sum aggressive opposing fills at this level in the last 1.6s.
         const matchedUsd = this.recentFills
-          .filter((f) => now - f.at <= 1_600 && (w.side === 'buy' ? !f.buy : f.buy) && Math.abs(f.price - w.price) <= Math.max(tick * 1.5, w.price * 0.0002))
+          .filter((f) => now - f.at <= 1_600 && (w.side === 'buy' ? !f.buy : f.buy) && Math.abs(f.price - w.price) <= Math.max(fillTol, w.price * 0.0002))
           .reduce((s, f) => s + f.usd, 0);
         const unfilledRatio = Math.max(0, Math.min(1, 1 - matchedUsd / droppedUsd));
         const pulledCoins = book.pulled(w.price, now);
         if (unfilledRatio >= 0.75 && (pulledCoins < 0 || matchedUsd < droppedUsd * 0.2)) {
+          this.spoofCooldown.set(key, now);
           emit({
             id: `spoof:${this.market}:${w.side[0]}:${w.price}:${now}`,
             at: now,
@@ -352,8 +424,19 @@ export class BookWhaleTracker {
           });
         }
       }
-      if (nowUsd < this.wallMinUsd * 0.5 || now - w.lastSeen > 15_000) {
+      if (nowUsd < wallCutoff * 0.5 || now - w.lastSeen > 15_000) {
         this.walls.delete(key);
+      }
+    }
+
+    if (this.spoofCooldown.size > 400) {
+      for (const [k, ts] of this.spoofCooldown) {
+        if (now - ts >= SPOOF_COOLDOWN_MS) this.spoofCooldown.delete(k);
+      }
+    }
+    if (this.wallCooldown.size > 400) {
+      for (const [k, ts] of this.wallCooldown) {
+        if (now - ts >= WALL_COOLDOWN_MS) this.wallCooldown.delete(k);
       }
     }
   }
@@ -510,7 +593,8 @@ export function appendHlPositionLevels(
 
   const extra: ChartWhaleItem[] = [];
   for (const pos of top) {
-    const who = pos.label || shortWallet(pos.wallet);
+    const short = shortWallet(pos.wallet);
+    const who = pos.label && pos.label !== short && !pos.label.startsWith('HL Whale ') ? pos.label : short;
     const dir = pos.side === 'long' ? 'Long' : 'Short';
     const pnlSign = pos.unrealizedPnl >= 0 ? '+' : '-';
     const pnlStr = `${pnlSign}$${formatTurnover(Math.abs(pos.unrealizedPnl))}`;

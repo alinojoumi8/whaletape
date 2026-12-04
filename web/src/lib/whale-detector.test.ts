@@ -265,3 +265,79 @@ Deno.test('Track 2: stablecoin onchain_flow anchors on BTC/ETH charts, HL levels
   assertEquals(withHl.items[2]!.event.id, 'hl-liq:0xdfc24b077bc1425ad1dea75bcb6f8158e10df303:BTC');
   assertEquals(withHl.flat[17], 2, 'appended flat index matches items index');
 });
+
+Deno.test('BookWhaleTracker applies coin-aware defaults, deep-book bucketing + median cutoff, and 60s spoof cooldown', () => {
+  // 1) Coin-aware default floors: BTC $500K, ETH $250K, SOL $150K.
+  const runSmall = (market: string, coin: string, price: number, usd: number): WhaleEvent[] => {
+    const out: WhaleEvent[] = [];
+    const book: BookLike = {
+      bids: new Map([[price - 1, usd / (price - 1)]]),
+      asks: new Map([[price + 1, 10_000 / (price + 1)]]),
+      pulled: () => 0,
+      tick: () => 0.1,
+    };
+    const tr = new BookWhaleTracker(market, coin, { dwellMs: 4_000 });
+    tr.sample(book, 0, (e) => out.push(e));
+    tr.sample(book, 4_500, (e) => out.push(e));
+    return out;
+  };
+  assertEquals(runSmall('binance-perp:BTCUSDT', 'BTC', 100_000, 350_000).length, 0, 'BTC ignores $350K under $500K default');
+  assertEquals(runSmall('binance-perp:ETHUSDT', 'ETH', 3_000, 300_000).length, 1, 'ETH detects $300K over $250K default');
+  assertEquals(runSmall('binance-perp:SOLUSDT', 'SOL', 200, 180_000).length, 1, 'SOL detects $180K over $150K default');
+
+  // 2) Deep book (>12 levels, >=8 buckets): aggregates into $10 BTC buckets with 4x median cutoff.
+  const bids = new Map<number, number>();
+  const asks = new Map<number, number>();
+  for (let i = 1; i <= 10; i++) {
+    // 2 levels per $10 bucket = $200K per bucket -> median = $200K -> cutoff = max($500K, 4 * $200K) = $800K.
+    bids.set(100_000 - i * 20, 1.0);
+    bids.set(100_000 - i * 20 + 2, 1.0);
+    asks.set(100_000 + i * 20, 1.0);
+    asks.set(100_000 + i * 20 + 2, 1.0);
+  }
+  // Sub-cutoff $600K bucket should be ignored; $1.2M split across two adjacent ticks in one $10 bucket should trigger.
+  bids.set(99_900, 6.0);
+  asks.set(100_100, 6.0);
+  asks.set(100_102, 6.0);
+  let pullValue = 0;
+  const deepBook: BookLike = { bids, asks, pulled: () => pullValue, tick: () => 0.1 };
+  const out: WhaleEvent[] = [];
+  const deepTracker = new BookWhaleTracker('binance-perp:BTCUSDT', 'BTC', { dwellMs: 4_000 });
+
+  deepTracker.sample(deepBook, 1_000, (e) => out.push(e));
+  deepTracker.sample(deepBook, 5_500, (e) => out.push(e));
+  const walls = out.filter((e) => e.kind === 'wall');
+  assertEquals(walls.length, 1, 'only the $1.2M aggregated ask bucket passes adaptive $800K cutoff');
+  assertEquals(walls[0]!.side, 'sell');
+
+  // 3) Pull the $1.2M bucket near mid -> 1st spoof emits; immediate repeat within 60s is suppressed; after 60s emits again.
+  asks.delete(100_100);
+  asks.delete(100_102);
+  pullValue = -12;
+  deepTracker.sample(deepBook, 6_500, (e) => out.push(e));
+  assertEquals(out.filter((e) => e.kind === 'spoof').length, 1);
+
+  // Flicker back and pull again 10s later (inside 60s spoofCooldown).
+  asks.set(100_100, 6.0);
+  asks.set(100_102, 6.0);
+  pullValue = 0;
+  deepTracker.sample(deepBook, 10_000, (e) => out.push(e));
+  deepTracker.sample(deepBook, 13_000, (e) => out.push(e));
+  asks.delete(100_100);
+  asks.delete(100_102);
+  pullValue = -12;
+  deepTracker.sample(deepBook, 15_000, (e) => out.push(e));
+  assertEquals(out.filter((e) => e.kind === 'spoof').length, 1, 'spoof cooldown suppresses repeat within 60s');
+
+  // Re-appear and pull again >= 60s after first spoof (t=6_500 + 60_000 = 66_500).
+  asks.set(100_100, 6.0);
+  asks.set(100_102, 6.0);
+  pullValue = 0;
+  deepTracker.sample(deepBook, 65_000, (e) => out.push(e));
+  deepTracker.sample(deepBook, 68_000, (e) => out.push(e));
+  asks.delete(100_100);
+  asks.delete(100_102);
+  pullValue = -12;
+  deepTracker.sample(deepBook, 69_000, (e) => out.push(e));
+  assertEquals(out.filter((e) => e.kind === 'spoof').length, 2, 'spoof emits again after 60s cooldown');
+});

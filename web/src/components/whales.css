@@ -177,8 +177,8 @@
   padding: 2px 6px;
   border: 1px solid var(--border);
   border-radius: 3px;
-  background: color-mix(in oklab, var(--surface) 88%, transparent);
-  color: var(--dim);
+  background: var(--bg2, var(--surface-2));
+  color: var(--muted);
   font-size: .6rem;
   font-weight: 600;
   cursor: pointer;
@@ -204,6 +204,18 @@
   flex-direction: column;
   gap: 6px;
 }
+.wh-hl-pop .wh-wallet {
+  color: var(--fg2, var(--text));
+  opacity: 0.9;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wh-hl-sec {
+  color: var(--fg2, var(--text));
+  opacity: 0.85;
+}
 .wh-hl-list {
   display: flex;
   flex-direction: column;
@@ -221,6 +233,7 @@
   display: flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
 }
 .wh-hl-sub {
   font-size: .6rem;
@@ -228,16 +241,18 @@
 
 /* WhalesPanel HL Whales tab button & drawer */
 .wh-hl-tab {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 1px 6px;
+  padding: 1px 5px;
   border: 1px solid var(--border);
   border-radius: 3px;
   background: var(--surface);
-  color: var(--dim);
+  color: var(--muted);
   font-size: .58rem;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
 }
 .wh-hl-tab:hover,
@@ -249,6 +264,7 @@
 .wh-hl-drawer {
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
 .wh-hl-head {
   display: flex;
@@ -260,22 +276,141 @@
   background: var(--surface);
   font-size: .64rem;
 }
+.wh-hl-htitle {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.wh-hl-htitle strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wh-hl-hmeta {
+  font-size: .58rem;
+  color: var(--fg2, var(--text));
+  opacity: 0.78;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wh-hl-cards {
+  display: flex;
+  flex-direction: column;
+}
+.wh-hl-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--grid);
+  cursor: pointer;
+  min-width: 0;
+}
+.wh-hl-card:hover {
+  background: color-mix(in oklab, var(--surface-2) 85%, transparent);
+}
+.wh-hl-side {
+  flex: none;
+}
+.wh-hl-coin {
+  flex: none;
+  font-weight: 600;
+  font-size: .66rem;
+  color: var(--text);
+}
+.wh-hl-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono, var(--font));
+  font-size: .62rem;
+  color: var(--fg2, var(--text));
+  opacity: 0.85;
+}
+.wh-hl-notional {
+  margin-left: auto;
+  flex: none;
+  font-size: .68rem;
+  font-weight: 700;
+  color: var(--text);
+}
+.wh-hl-px {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg2, var(--text));
+  opacity: 0.78;
+}
+.wh-hl-pnl {
+  margin-left: auto;
+  flex: none;
+  font-weight: 600;
+}
 
 /* Whales Panel */
-.whales { position: relative; }
+.panelcol.whales {
+  position: relative;
+  container-type: inline-size;
+}
+.panelcol.whales .toolbar {
+  gap: 3px;
+  padding: 0 5px;
+  overflow: hidden;
+}
+.panelcol.whales .toolbar .symbol {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 82px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0 3px 0 1px;
+  gap: 2px;
+}
+.panelcol.whales .toolbar .symbol > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.panelcol.whales .toolbar .symbol > svg {
+  flex: none;
+}
+.panelcol.whales .toolbar select {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.panelcol.whales .toolbar .wh-chart-btn {
+  margin-left: auto;
+}
+.panelcol.whales .toolbar .tb {
+  flex: none;
+}
+
 .wh-bar {
   flex: none;
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 8px;
-  padding: 4px 8px;
+  gap: 5px;
+  padding: 3px 6px;
   border-bottom: 1px solid var(--border);
   background: var(--surface-2);
-  font-size: .625rem;
+  font-size: 10px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.wh-bs,
+.wh-vstat {
+  flex: none;
 }
 .wh-split {
-  flex: 1;
-  min-width: 48px;
+  flex: 1 1 16px;
+  min-width: 14px;
   height: 4px;
   border-radius: 2px;
   overflow: hidden;
@@ -284,20 +419,41 @@
 }
 .wh-split .buy { background: var(--bull); height: 100%; }
 .wh-split .sell { background: var(--bear); height: 100%; }
+
+.wh-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
 .wh-paused {
-  padding: 1px 5px;
-  border-radius: 2px;
-  background: color-mix(in oklab, var(--primary) 18%, transparent);
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 6;
+  pointer-events: none;
+  padding: 2px 6px;
+  border-radius: 3px;
+  border: 1px solid color-mix(in oklab, var(--primary) 55%, var(--border));
+  background: var(--surface-2);
+  box-shadow: 0 2px 10px #0008;
   color: var(--text);
+  font-size: 10px;
   font-weight: 600;
+  letter-spacing: 0.03em;
 }
 
-.wh-pop {
+.panelcol.whales .wh-pop {
   position: absolute;
   top: 26px;
   right: 4px;
   left: 4px;
   max-width: 340px;
+  max-height: calc(100% - 36px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   margin-left: auto;
   z-index: 30;
   padding: 8px 10px;
@@ -337,26 +493,142 @@
 .wh-vdot.live { background: var(--bull); }
 .wh-vdot.retrying, .wh-vdot.stalled { background: var(--bear); }
 
-.whales table.tape tbody tr {
+.panelcol.whales table.tape {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10.5px;
+}
+.panelcol.whales table.tape thead th {
+  padding: 2px 3px;
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+.panelcol.whales table.tape thead th.wh-t,
+.panelcol.whales table.tape thead th.wh-k,
+.panelcol.whales table.tape thead th.wh-v {
+  text-align: left;
+}
+.panelcol.whales table.tape thead th.wh-p,
+.panelcol.whales table.tape thead th.wh-s {
+  text-align: right;
+}
+.panelcol.whales table.tape td {
+  padding: 2px 3px;
+  font-size: 10.5px;
+  letter-spacing: 0;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.panelcol.whales table.tape td:nth-child(2) {
+  display: table-cell;
+  font-size: 10.5px;
+  letter-spacing: 0;
+}
+.panelcol.whales table.tape td.wh-t {
+  font-size: 10px;
+  padding-left: 5px;
+}
+.panelcol.whales table.tape thead th.wh-t {
+  padding-left: 5px;
+}
+.panelcol.whales table.tape td.wh-v {
+  text-align: left;
+}
+.panelcol.whales table.tape td.wh-p,
+.panelcol.whales table.tape td.wh-s {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.panelcol.whales table.tape td.wh-s,
+.panelcol.whales table.tape thead th.wh-s {
+  padding-right: 5px;
+}
+.panelcol.whales .wh-badge {
+  font-size: 9px;
+  padding: 0 3px;
+  height: 14px;
+  letter-spacing: .02em;
+}
+.panelcol.whales table.tape tbody tr {
   cursor: pointer;
 }
-.whales table.tape tbody tr:hover {
+.panelcol.whales table.tape tbody tr:hover {
   background: color-mix(in oklab, var(--surface-2) 85%, transparent);
 }
-.whales table.tape tbody tr.t1.bull { background: color-mix(in oklab, var(--bull) 8%, transparent); }
-.whales table.tape tbody tr.t2.bull { background: color-mix(in oklab, var(--bull) 16%, transparent); }
-.whales table.tape tbody tr.t3.bull { background: color-mix(in oklab, var(--bull) 26%, transparent); }
-.whales table.tape tbody tr.t1.bear { background: color-mix(in oklab, var(--bear) 8%, transparent); }
-.whales table.tape tbody tr.t2.bear { background: color-mix(in oklab, var(--bear) 16%, transparent); }
-.whales table.tape tbody tr.t3.bear { background: color-mix(in oklab, var(--bear) 26%, transparent); }
+.panelcol.whales table.tape tbody tr.t1.bull { background: color-mix(in oklab, var(--bull) 8%, transparent); }
+.panelcol.whales table.tape tbody tr.t2.bull { background: color-mix(in oklab, var(--bull) 16%, transparent); }
+.panelcol.whales table.tape tbody tr.t3.bull { background: color-mix(in oklab, var(--bull) 26%, transparent); }
+.panelcol.whales table.tape tbody tr.t1.bear { background: color-mix(in oklab, var(--bear) 8%, transparent); }
+.panelcol.whales table.tape tbody tr.t2.bear { background: color-mix(in oklab, var(--bear) 16%, transparent); }
+.panelcol.whales table.tape tbody tr.t3.bear { background: color-mix(in oklab, var(--bear) 26%, transparent); }
 
 .wh-cell-venue {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   white-space: nowrap;
+}
+.wh-vshort {
+  display: none;
+  font-size: 9.5px;
+  color: var(--muted);
 }
 .wh-sub {
   font-size: .5625rem;
   color: var(--dim);
+}
+
+@container (max-width: 360px) {
+  .panelcol.whales .toolbar .symbol {
+    max-width: 72px;
+    font-size: .71875rem;
+  }
+  .panelcol.whales .toolbar select {
+    font-size: 10px;
+    padding: 1px 2px;
+    max-width: 66px;
+  }
+  .panelcol.whales .toolbar .tb {
+    padding: 2px 4px;
+  }
+  .panelcol.whales .toolbar .tb-word {
+    display: none;
+  }
+  .panelcol.whales table.tape td,
+  .panelcol.whales table.tape td:nth-child(2) {
+    font-size: 10px;
+    padding: 2px 2.5px;
+  }
+  .panelcol.whales table.tape thead th {
+    padding: 2px 2.5px;
+    font-size: 8.5px;
+    letter-spacing: 0.04em;
+  }
+  .panelcol.whales table.tape td.wh-t,
+  .panelcol.whales table.tape thead th.wh-t {
+    padding-left: 4px;
+  }
+  .panelcol.whales table.tape td.wh-s,
+  .panelcol.whales table.tape thead th.wh-s {
+    padding-right: 4px;
+  }
+  .panelcol.whales .wh-sec,
+  .panelcol.whales .wh-vname,
+  .panelcol.whales .wh-wallet-sub {
+    display: none;
+  }
+  .panelcol.whales .wh-vshort {
+    display: inline;
+  }
+  .panelcol.whales .wh-badge {
+    font-size: 8.5px;
+    padding: 0 2.5px;
+  }
+}
+
+@container (max-width: 252px) {
+  .panelcol.whales .wh-48h {
+    display: none;
+  }
 }

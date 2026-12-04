@@ -1812,7 +1812,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
               <span class="tb-word">{tl('Heatmap')}</span>
             </button>
           </Show>
-          <button class="tb" classList={{ on: whalesOn() }} onPointerDown={(e) => e.stopPropagation()} onClick={() => (whalesOn() ? setWhaleMenu((v) => !v) : patchPanel(id, { whales: true }))}>
+          <button class="tb" classList={{ on: whalesOn() }} data-tip="Whale Watcher overlay" onPointerDown={(e) => e.stopPropagation()} onClick={() => (whalesOn() ? setWhaleMenu((v) => !v) : patchPanel(id, { whales: true }))}>
             <Icon name="droplet" size={13} />
             <span class="tb-word">{tl('Whales')}</span>
           </button>

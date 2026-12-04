@@ -34,11 +34,18 @@ const AXIS_W = 50;
 const PAD_TOP = 8;
 const PAD_BOT = 10;
 
-const VENUE_COLORS: Record<string, string> = {
+const VENUE_COLORS_DARK: Record<string, string> = {
   okx: '#5ab6ff',
   bybit: '#ffc247',
   bitget: '#c58fff',
   binance: '#4ecdc4',
+};
+
+const VENUE_COLORS_LIGHT: Record<string, string> = {
+  okx: '#1d4ed8',
+  bybit: '#b45309',
+  bitget: '#6d28d9',
+  binance: '#0e7490',
 };
 
 const DEFAULT_VENUES: readonly LongShortVenue[] = [
@@ -48,8 +55,30 @@ const DEFAULT_VENUES: readonly LongShortVenue[] = [
   { id: 'binance', label: 'Binance', ok: false, error: null, latest: null, points: [] },
 ];
 
-function venueColor(id: string): string {
-  return VENUE_COLORS[id] ?? '#9aa4a0';
+function venueColor(id: string, light: boolean): string {
+  return (light ? VENUE_COLORS_LIGHT : VENUE_COLORS_DARK)[id] ?? (light ? '#4b5563' : '#9aa4a0');
+}
+
+function colorLuminance(color: string): number | null {
+  const c = color.trim();
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(c);
+  if (hex) {
+    const raw = hex[1]!;
+    const r = raw.length === 3 ? parseInt(raw[0]! + raw[0]!, 16) : parseInt(raw.slice(0, 2), 16);
+    const g = raw.length === 3 ? parseInt(raw[1]! + raw[1]!, 16) : parseInt(raw.slice(2, 4), 16);
+    const b = raw.length === 3 ? parseInt(raw[2]! + raw[2]!, 16) : parseInt(raw.slice(4, 6), 16);
+    return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  }
+  const rgb = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i.exec(c);
+  if (rgb) {
+    const r = Number(rgb[1]);
+    const g = Number(rgb[2]);
+    const b = Number(rgb[3]);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+      return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    }
+  }
+  return null;
 }
 
 function formatRatio(r: number): string {
@@ -73,9 +102,14 @@ function formatHoverTime(ms: number, period: LongShortPeriod): string {
 function readPalette(el: Element) {
   const style = getComputedStyle(el);
   const v = (name: string, fallback: string) => style.getPropertyValue(name).trim() || fallback;
+  const bg = v('--bg', '#070907');
+  const surface = v('--surface', '#0d100e');
+  const scheme = v('--scheme', '');
+  const lum = colorLuminance(surface) ?? colorLuminance(bg) ?? colorLuminance(style.backgroundColor);
+  const light = lum !== null ? lum > 0.55 : scheme === 'light';
   return {
-    bg: v('--bg', '#070907'),
-    surface: v('--surface', '#0d100e'),
+    bg,
+    surface,
     surface2: v('--surface-2', '#141815'),
     border: v('--border', '#232823'),
     text: v('--text', '#dfe6e0'),
@@ -84,6 +118,7 @@ function readPalette(el: Element) {
     bull: v('--bull', '#aafd35'),
     bear: v('--bear', '#ff4d5f'),
     font: v('--font', 'ui-monospace, monospace'),
+    light,
   };
 }
 
@@ -107,6 +142,11 @@ export default function LongShortPane(props: LongShortPaneProps) {
 
   let wrapEl: HTMLDivElement | undefined;
   let canvasEl: HTMLCanvasElement | undefined;
+
+  const isLight = createMemo(() => {
+    themeTick();
+    return readPalette(wrapEl ?? document.documentElement).light;
+  });
 
   const visibleVenues = createMemo(() => {
     const h = hidden();
@@ -301,13 +341,13 @@ export default function LongShortPane(props: LongShortPaneProps) {
       const y = Math.round(yOf(tick)) + 0.5;
       if (Math.abs(y - yEq) < 12) continue;
       ctx.strokeStyle = pal.border;
-      ctx.globalAlpha = 0.45;
+      ctx.globalAlpha = pal.light ? 0.65 : 0.45;
       ctx.beginPath();
       ctx.moveTo(plotLeft, y);
       ctx.lineTo(axisLeft, y);
       ctx.stroke();
-      ctx.globalAlpha = 0.75;
-      ctx.fillStyle = pal.dim;
+      ctx.globalAlpha = pal.light ? 0.9 : 0.75;
+      ctx.fillStyle = pal.light ? pal.muted : pal.dim;
       ctx.fillText(formatRatio(tick), axisLeft + 6, y);
     }
     ctx.globalAlpha = 1;
@@ -315,16 +355,18 @@ export default function LongShortPane(props: LongShortPaneProps) {
     // 1.0 equilibrium dashed line
     const yEqPx = Math.round(yEq) + 0.5;
     ctx.save();
-    ctx.strokeStyle = pal.muted;
-    ctx.globalAlpha = 0.6;
+    ctx.strokeStyle = pal.light ? pal.text : pal.muted;
+    ctx.globalAlpha = pal.light ? 0.45 : 0.6;
     ctx.setLineDash([4, 3]);
     ctx.beginPath();
     ctx.moveTo(plotLeft, yEqPx);
     ctx.lineTo(axisLeft, yEqPx);
     ctx.stroke();
     ctx.restore();
-    ctx.fillStyle = pal.muted;
+    ctx.fillStyle = pal.light ? pal.text : pal.muted;
+    ctx.globalAlpha = pal.light ? 0.8 : 1;
     ctx.fillText('1.00', axisLeft + 6, yEqPx);
+    ctx.globalAlpha = 1;
 
     // Clip curves to plot area
     ctx.save();
@@ -400,11 +442,11 @@ export default function LongShortPane(props: LongShortPaneProps) {
       if (!v.ok || !vis.has(v.id)) continue;
       const pts = venues[v.id];
       if (!pts || pts.length === 0) continue;
-      const color = venueColor(v.id);
+      const color = venueColor(v.id, pal.light);
       ctx.strokeStyle = color;
       ctx.fillStyle = color;
-      ctx.lineWidth = 1.15;
-      ctx.globalAlpha = 0.82;
+      ctx.lineWidth = pal.light ? 1.35 : 1.15;
+      ctx.globalAlpha = pal.light ? 0.92 : 0.82;
       if (pts.length === 1) {
         ctx.beginPath();
         ctx.arc(xOf(pts[0]!.at), yOf(pts[0]!.ratio), 2, 0, Math.PI * 2);
@@ -428,8 +470,8 @@ export default function LongShortPane(props: LongShortPaneProps) {
       const hx = Math.round(xOf(h.readout.at)) + 0.5;
       if (hx >= plotLeft && hx <= axisLeft) {
         ctx.save();
-        ctx.strokeStyle = pal.muted;
-        ctx.globalAlpha = 0.65;
+        ctx.strokeStyle = pal.light ? pal.text : pal.muted;
+        ctx.globalAlpha = pal.light ? 0.45 : 0.65;
         ctx.lineWidth = 1;
         ctx.setLineDash([2, 2]);
         ctx.beginPath();
@@ -448,7 +490,7 @@ export default function LongShortPane(props: LongShortPaneProps) {
 
         for (const v of h.readout.venues) {
           if (!v.point || !vis.has(v.id)) continue;
-          ctx.fillStyle = venueColor(v.id);
+          ctx.fillStyle = venueColor(v.id, pal.light);
           ctx.beginPath();
           ctx.arc(hx, yOf(v.point.ratio), 2.5, 0, Math.PI * 2);
           ctx.fill();
@@ -565,7 +607,7 @@ export default function LongShortPane(props: LongShortPaneProps) {
                   <span
                     class="ls-vdot"
                     classList={{ geoblock: isGeo(), down: !v.ok && !isGeo() }}
-                    style={{ background: v.ok ? venueColor(v.id) : undefined }}
+                    style={{ background: v.ok ? venueColor(v.id, isLight()) : undefined }}
                   />
                   <span>{v.label}</span>
                   <Show when={v.ok && pt()}>
@@ -615,7 +657,7 @@ export default function LongShortPane(props: LongShortPaneProps) {
               <For each={h().readout.venues.filter((v) => v.point !== null && visibleVenues().has(v.id))}>
                 {(v) => (
                   <span class="ls-tip-item">
-                    <span class="ls-tip-swatch" style={{ background: venueColor(v.id) }} />
+                    <span class="ls-tip-swatch" style={{ background: venueColor(v.id, isLight()) }} />
                     <span class="muted">{v.label}</span>
                     <span>{formatRatio(v.point!.ratio)}</span>
                   </span>

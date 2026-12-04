@@ -413,6 +413,12 @@ interface BookEntry {
   close(): void;
 }
 
+const SERVER_BOOK_MARKETS: ReadonlySet<string> = new Set([
+  'binance-perp:BTCUSDT',
+  'binance-perp:ETHUSDT',
+  'binance-perp:SOLUSDT',
+]);
+
 const bookTrackers = new Map<string, BookEntry>();
 
 /**
@@ -429,6 +435,8 @@ export function holdWhaleBook(market: string, coinHint?: string): () => void {
     const tracker = new BookWhaleTracker(market, coin);
     const timer = setInterval(() => {
       if (flow.state.book !== 'live') return;
+      // Server BookWallTracker streams 1000-level Binance Perp BTC/ETH/SOL books over SSE.
+      if (whaleServerLive() && SERVER_BOOK_MARKETS.has(market)) return;
       tracker.sample(flow.book, Date.now(), (ev) => ingest([ev], true));
     }, 1_000);
     entry = {
