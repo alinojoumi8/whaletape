@@ -530,7 +530,7 @@ export function clusterForChart(all: readonly WhaleEvent[], opts: ClusterOptions
     } else if (ev.coin !== opts.coin && !isStablecoinFlowFor(ev, opts.coin)) {
       continue;
     }
-    if (ev.usd < opts.minUsd) continue;
+    if (ev.usd < opts.minUsd && !ev.id.startsWith('agg:')) continue;
     if (opts.hiddenKinds.has(ev.kind)) continue;
     if (opts.replayAt !== null && ev.at >= opts.replayAt) continue;
     filtered.push(ev);
@@ -648,10 +648,10 @@ export function clusterForChart(all: readonly WhaleEvent[], opts: ClusterOptions
   const reduced = opts.reducedMotion === true;
   for (let i = 0; i < capped.length; i++) {
     const { event: e, events } = capped[i]!;
-    const count = events.length > 1 ? events.length : e.prints ?? 1;
+    const count = events.length > 1 ? Math.max(events.length, e.prints ?? events.length) : e.prints ?? 1;
     const o = i * 6;
     const plotPrice = isStablecoinFlowFor(e, opts.coin) && opts.anchorPrice && opts.anchorPrice > 0 ? opts.anchorPrice : e.price;
-    const ripple = allowRipple && e.at >= rippleCutoff && e.at > 1 && e.kind !== 'wall' && e.kind !== 'spoof' && e.usd >= megaFloor;
+    const ripple = allowRipple && !e.id.startsWith('agg:') && e.at >= rippleCutoff && e.at > 1 && e.kind !== 'wall' && e.kind !== 'spoof' && e.usd >= megaFloor;
     flat[o] = e.at;
     flat[o + 1] = plotPrice;
     flat[o + 2] = e.endPrice ?? 0;

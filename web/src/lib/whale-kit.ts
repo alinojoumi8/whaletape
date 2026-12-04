@@ -49,6 +49,7 @@ export interface CoinVenueInfo {
 
 const [events, setEvents] = createSignal<WhaleEvent[]>([]);
 const [historyEvents, setHistoryEvents] = createSignal<WhaleEvent[]>([]);
+const [bucketStore, setBucketStore] = createStore<Record<string, { events: WhaleEvent[]; snapshotAt: number }>>({});
 const [historyLoading, setHistoryLoading] = createSignal(false);
 const [historyOldestByKey, setHistoryOldestByKey] = createStore<Record<string, number>>({});
 const [venueStatus, setVenueStatus] = createStore<Record<string, SocketState>>({});
@@ -62,8 +63,10 @@ let lastAlertAt = 0;
 
 /** All live-captured whale events (newest first). */
 export const whaleEvents: Accessor<WhaleEvent[]> = events;
-/** Historical range-loaded whale events (preserved across live-tick churn, newest first). */
+/** Historical range-loaded raw whale events (fallback when unbucketed/standalone, newest first). */
 export const whaleHistoryEvents: Accessor<WhaleEvent[]> = historyEvents;
+/** Server-bucketed per-candle whale history keyed by `whaleBucketKey(...)`. */
+export const whaleBuckets = bucketStore;
 /** True while a past-candle whale history request or backfill is in flight. */
 export const whaleHistoryLoading: Accessor<boolean> = historyLoading;
 /** Earliest recorded timestamp (ms) known for a coin or market key. */
@@ -72,6 +75,12 @@ export const whaleHistoryOldest = historyOldestByKey;
 export const whaleVenueStatus = venueStatus;
 /** Whether the server 7d history / SSE stream is reachable and active. */
 export const whaleServerLive: Accessor<boolean> = serverLive;
+
+export function whaleBucketKey(scope: 'market' | 'coin', market: string, coin: string, minUsd: number, barMs: number): string {
+  const bms = Math.max(60_000, Math.min(86_400_000, Math.round(barMs)));
+  const qMin = Math.max(CAPTURE_MIN_USD, Math.round(minUsd));
+  return `${scope === 'market' ? `m:${market}` : `c:${coin}`}|${qMin}|${bms}`;
+}
 
 /** Set the global alert threshold for sound/desktop notifications (0 = muted). */
 export function setWhaleAlertThreshold(minUsd: number): void {
@@ -566,7 +575,10 @@ let activeRangeLoads = 0;
 function isRangeCovered(key: string, from: number, to: number, minUsd: number, now: number): boolean {
   const spans = fetchedRanges.get(key);
   if (!spans) return false;
-  return spans.some((s) => s.minUsd <= minUsd && s.from <= from && s.to >= to && now - s.at < 120_000);
+  // Re-check live right edge every 15s so newly closed candles get exact server SQL aggregates;
+  // historical left pans stay cached for 2m.
+  const ttl = to >= now - 120_000 ? 15_000 : 120_000;
+  return spans.some((s) => s.minUsd <= minUsd && s.from <= from && s.to >= to && now - s.at < ttl);
 }
 
 function recordRangeCovered(key: string, from: number, to: number, minUsd: number, now: number): void {
@@ -677,8 +689,9 @@ async function backfillRecentBinanceWhales(
 
 /**
  * Load historical whale events covering the chart's visible time range `[from, to]`.
- * Queries server 7d Postgres history first, then politely backfills recent Binance
- * `aggTrades` when server history is unavailable or starts after the visible window.
+ * Requests server-side SQL candle-bucketed history (`bucketMs`) so high-volume coins
+ * like BTC render every past candle across days in one fast query, falling back to
+ * polite Binance `aggTrades` backfill when server history is unavailable or has gaps.
  */
 export async function loadWhaleRange(opts: {
   coin: string;
@@ -687,26 +700,31 @@ export async function loadWhaleRange(opts: {
   minUsd: number;
   from: number;
   to: number;
+  barMs?: number;
 }): Promise<void> {
   if (!Number.isFinite(opts.from) || !Number.isFinite(opts.to) || opts.to <= opts.from) return;
   const now = Date.now();
+  const barMs = Math.max(60_000, Math.min(86_400_000, Math.round(opts.barMs ?? 60_000)));
   const span = opts.to - opts.from;
-  const pad = Math.min(Math.max(span * 0.35, 10 * 60_000), 12 * 3_600_000);
-  const since = Math.max(0, Math.floor(opts.from - pad));
+  const pad = Math.min(Math.max(span * 0.35, barMs * 4, 10 * 60_000), 24 * 3_600_000);
   const until = Math.min(now, Math.ceil(opts.to + pad));
+  // Cap per-query bar span (<= 350 bars) so switching 15m -> 1m never scans a stale 26h window.
+  const rawSince = Math.max(0, Math.floor((opts.from - pad) / barMs) * barMs);
+  const since = Math.max(rawSince, Math.floor(Math.max(0, until - barMs * 350) / barMs) * barMs);
   if (until <= since) return;
 
-  const key = opts.scope === 'market' ? `m:${opts.market}` : `c:${opts.coin}`;
-  const queryMin = Math.max(CAPTURE_MIN_USD, opts.minUsd);
-  if (isRangeCovered(key, opts.from, Math.min(opts.to, now), queryMin, now)) return;
+  const queryMin = Math.max(CAPTURE_MIN_USD, Math.round(opts.minUsd));
+  const bKey = whaleBucketKey(opts.scope, opts.market, opts.coin, queryMin, barMs);
+  if (isRangeCovered(bKey, opts.from, Math.min(opts.to, now), queryMin, now)) return;
 
   activeRangeLoads += 1;
   setHistoryLoading(true);
   try {
     const params = new URLSearchParams({
-      minUsd: String(Math.round(queryMin)),
+      minUsd: String(queryMin),
       since: String(since),
       until: String(until),
+      bucketMs: String(barMs),
       limit: '1500',
     });
     if (opts.scope === 'market') params.set('market', opts.market);
@@ -716,7 +734,13 @@ export async function loadWhaleRange(opts: {
     let tracked = false;
     let gotCount = 0;
     try {
-      const res = await apiJson<{ tracked?: boolean; oldestAt?: number | null; events?: unknown[] }>(`/api/whales?${params.toString()}`);
+      const res = await apiJson<{
+        tracked?: boolean;
+        bucketed?: boolean;
+        now?: number;
+        oldestAt?: number | null;
+        events?: unknown[];
+      }>(`/api/whales?${params.toString()}`);
       tracked = res.tracked === true;
       if (tracked) setServerLive(true);
       if (typeof res.oldestAt === 'number' && Number.isFinite(res.oldestAt)) {
@@ -725,11 +749,28 @@ export async function loadWhaleRange(opts: {
       }
       const valid = (res.events ?? []).filter(isValidEvent);
       gotCount = valid.length;
-      if (valid.length > 0) {
+      if (res.bucketed) {
+        const snapAt = typeof res.now === 'number' && Number.isFinite(res.now) ? res.now : Date.now();
+        const prev = bucketStore[bKey];
+        const byId = new Map<string, WhaleEvent>();
+        if (prev) {
+          for (const e of prev.events) {
+            // Drop stale non-agg resting walls on refresh; keep all prior candle buckets outside this window.
+            if (e.kind === 'wall' && until >= now - 10 * 60_000) continue;
+            byId.set(e.id, e);
+          }
+        }
+        for (const e of valid) byId.set(e.id, e);
+        const merged = [...byId.values()].sort((a, b) => b.at - a.at).slice(0, 2_500);
+        setBucketStore(bKey, {
+          events: merged,
+          snapshotAt: Math.max(prev?.snapshotAt ?? 0, snapAt),
+        });
+      } else if (valid.length > 0) {
         ingestHistory(valid, false);
         ingest(valid, false);
       }
-      recordRangeCovered(key, since, until, queryMin, Date.now());
+      recordRangeCovered(bKey, since, until, queryMin, Date.now());
     } catch {
       // Standalone / offline mode: fall through to polite recent aggTrades backfill.
     }

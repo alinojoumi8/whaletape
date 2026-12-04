@@ -457,4 +457,37 @@ Deno.test('clusterForChart preserves past-candle marks inside visibleRange even 
   assertEquals(clustered15m.items[0]!.event.at, pastOpen);
   assertEquals(clustered15m.items[0]!.event.usd, 1_000_000);
   assertEquals(clustered15m.items[0]!.event.kind, 'sweep');
+
+  // Server-bucketed multi-venue net-flow rows (`agg:`) keep balanced candles (< minUsd net)
+  // without single-exchange icon clutter or historical ripple flashes.
+  assertEquals(whaleVenueLabel('multi'), 'All Venues');
+  assertEquals(hasExchangeLogo('multi'), false);
+  const balancedBucket: WhaleEvent = {
+    id: `agg:BTC:flow:${pastOpen}:900000`,
+    at: pastOpen,
+    coin: 'BTC',
+    market: 'binance-perp:BTCUSDT',
+    venue: 'multi',
+    marketKind: 'perp',
+    kind: 'sweep',
+    side: 'buy',
+    price: 88_100,
+    usd: 25_000, // Net imbalance below $100k minUsd even though gross buy/sell were >= $100k
+    qty: 0.28,
+    prints: 14,
+  };
+  const bucketed = clusterForChart([balancedBucket], {
+    market: 'binance-perp:BTCUSDT',
+    coin: 'BTC',
+    scope: 'coin',
+    minUsd: 100_000,
+    hiddenKinds: new Set(),
+    barMs: 15 * 60_000,
+    replayAt: null,
+    liveSince: pastOpen - 1_000,
+    ripples: true,
+  });
+  assertEquals(bucketed.items.length, 1, 'balanced SQL-bucketed candle is never dropped');
+  assertEquals((bucketed.flat[4]! >> 4) & 0xff, 255, 'multi-venue bucket packs no single-exchange icon');
+  assertEquals((bucketed.flat[4]! >>> 28) & 1, 0, 'SQL-bucketed agg row never fires live ripple');
 });

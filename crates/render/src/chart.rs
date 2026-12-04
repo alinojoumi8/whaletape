@@ -103,11 +103,11 @@ const MAGNET_PX: f32 = 14.0;
 /// How large a flow mark is drawn, by how hard its minute ran.
 const FLOW_MIN_RADIUS: f32 = 4.0;
 const FLOW_MAX_RADIUS: f32 = 10.0;
-/// How large a whale bubble is drawn: doubling steps above the smallest visible
-/// executed mark (ignoring mega walls/on-chain outliers so prints never shrink to specks).
-const WHALE_MIN_RADIUS: f32 = 6.0;
-const WHALE_MAX_RADIUS: f32 = 16.0;
-const WHALE_BAND_PX: f32 = 88.0;
+/// How large a whale bubble is drawn: zoom-adaptive doubling steps above the visible
+/// executed floor so candles stay visible underneath while big spikes pop clearly.
+const WHALE_MIN_RADIUS: f32 = 3.5;
+const WHALE_MAX_RADIUS: f32 = 13.0;
+const WHALE_BAND_PX: f32 = 26.0;
 
 /// Insertion sort by timestamp — O(N) on already-sorted feeds and avoids pulling
 /// Rust's ~6 kB driftsort monomorphizations into WASM.
@@ -1693,9 +1693,10 @@ impl Chart {
     /// their negative logical x so wall lines span the full plot.
     fn whale_xy(&self, at: i64, price: f64, pane: &PaneView) -> Option<(f32, f32)> {
         let mut logical = time_to_logical(&self.times, at as f64)?;
-        if at > 1 && !self.times.is_empty() {
-            let max_i = (self.times.len() - 1) as f64;
-            if logical >= 0.0 && logical < max_i + 1.5 {
+        let n = self.total_bars();
+        if at > 1 && n > 0 {
+            let max_i = (n - 1) as f64;
+            if logical >= 0.0 && logical < max_i + 1.0 {
                 logical = logical.floor().min(max_i);
             }
         }
@@ -1704,21 +1705,37 @@ impl Chart {
         (x.is_finite() && y.is_finite()).then_some((x, y))
     }
 
-    /// Smallest visible executed whale USD (ignoring resting walls & on-chain outliers),
-    /// capped to `[25K, 250K]` so a single mega whale or $50M USDT flow never shrinks dots.
+    /// Smallest visible executed whale USD (ignoring resting walls & on-chain outliers).
+    /// When 3+ executed marks are in view, scales naturally across both 1m ($50K..$2M) and
+    /// bucketed 1h/4h ($2M..$80M) ranges; for 1–2 isolated whales caps floor at $250K so
+    /// lone mega-whales still render bold.
     fn whale_floor(&self, lo: usize, hi: usize, cutoff: i64) -> f64 {
         let mut least = f64::INFINITY;
+        let mut count = 0usize;
         self.visit_whales(lo, hi, cutoff, &mut |m| {
             if m.usd > 0.0 && !matches!(m.kind, WhaleKind::Wall | WhaleKind::OnchainFlow) {
                 least = least.min(m.usd);
+                count += 1;
             }
         });
-        if least.is_finite() { least.within(25_000.0, 250_000.0) } else { 50_000.0 }
+        if !least.is_finite() {
+            50_000.0
+        } else if count >= 3 {
+            least.max(25_000.0)
+        } else {
+            least.within(25_000.0, 250_000.0)
+        }
     }
 
-    /// Bubble radius via doubling steps above `floor` (+2.5 px per doubling, 6..16 px).
+    /// Zoom-aware bubble radius bounds so zoomed-out charts stay airy while zoomed-in charts pop.
+    fn whale_bounds(&self) -> (f32, f32) {
+        let max_r = (self.time.bar_spacing as f32 * 0.90).within(6.0, WHALE_MAX_RADIUS);
+        ((max_r * 0.38).within(WHALE_MIN_RADIUS, 5.0), max_r)
+    }
+
+    /// Bubble radius via doubling steps above `floor` (`min_r..max_r`).
     /// Halving avoids linking `log2`/`sqrt` into WASM.
-    fn whale_radius(usd: f64, floor: f64) -> f32 {
+    fn whale_radius(usd: f64, floor: f64, min_r: f32, max_r: f32) -> f32 {
         let (mut ratio, mut doublings) = (usd.abs() / floor.max(1.0), 0.0f32);
         while ratio >= 2.0 && doublings < 4.0 {
             ratio /= 2.0;
@@ -1727,7 +1744,7 @@ impl Chart {
         if ratio.is_finite() && doublings < 4.0 {
             doublings += (ratio as f32 - 1.0).max(0.0);
         }
-        (WHALE_MIN_RADIUS + 2.5 * doublings).within(WHALE_MIN_RADIUS, WHALE_MAX_RADIUS)
+        (min_r + (max_r - min_r) * (doublings * 0.25)).within(min_r, max_r)
     }
 
     fn whale_band_end(kind: WhaleKind, x: f32, plot_w: f32) -> f32 {
@@ -1763,6 +1780,7 @@ impl Chart {
         let (lo, hi) = self.whale_window();
         let cutoff = self.mark_cutoff();
         let floor = self.whale_floor(lo, hi, cutoff);
+        let (min_r, max_r) = self.whale_bounds();
         let mut best: Option<(f32, usize, f32, f32)> = None;
         self.visit_whales(lo, hi, cutoff, &mut |m| {
             let Some((mx, my)) = self.whale_xy(m.at, m.price, pane) else { return };
@@ -1778,14 +1796,14 @@ impl Chart {
                 }
                 WhaleKind::OnchainFlow => {
                     let pin_top = pane.plot.y + 14.0;
-                    if (mx - x).abs() > 7.0 || y < pin_top - 6.0 || y > my + 8.0 {
+                    if (mx - x).abs() > 8.0 || (y - pin_top).abs() > 14.0 {
                         return;
                     }
-                    ((mx - x).abs(), mx, my.min(pin_top + 12.0))
+                    ((mx - x).hypot(y - pin_top), mx, pin_top + 10.0)
                 }
                 WhaleKind::Print | WhaleKind::Sweep | WhaleKind::Liquidation => {
                     let d = (mx - x).hypot(my - y);
-                    if mx < -WHALE_MAX_RADIUS || mx > pane.plot.w + WHALE_MAX_RADIUS || d > Self::whale_radius(m.usd, floor) + 5.0 {
+                    if mx < -WHALE_MAX_RADIUS || mx > pane.plot.w + WHALE_MAX_RADIUS || d > Self::whale_radius(m.usd, floor, min_r, max_r) + 5.0 {
                         return;
                     }
                     (d, mx, my)
@@ -1807,20 +1825,28 @@ impl Chart {
         let (lo, hi) = self.whale_window();
         let cutoff = self.mark_cutoff();
         let floor = self.whale_floor(lo, hi, cutoff);
+        let (min_r, max_r) = self.whale_bounds();
+        let mid_r = min_r + (max_r - min_r) * 0.45;
         let hovered = self.crosshair.filter(|_| self.tool.is_none()).and_then(|(x, y)| self.whale_at(x, y)).map(|(i, _, _)| i);
-        let cutout = t.background.with_alpha(220);
-        let pill_bg = Some(t.background.with_alpha(215));
+        let outline = t.background.with_alpha(205);
+        let pill_bg = Some(outline);
         let label_px = (t.font_px - 1.5).max(8.5);
-        let mut placed = [(0.0f32, 0.0f32); 28];
-        let mut placed_n = 0usize;
-        let mut try_label = |f: &mut Frame, lx: f32, ly: f32, text: String, col: Color, align: Align, bl: Baseline, force: bool| {
-            if !force && placed[..placed_n].iter().any(|&(px, py)| (px - lx).abs() < 48.0 && (py - ly).abs() < 13.0) {
-                return;
+        let usd_lbl = |usd: f64| format!("${}", format_turnover(usd));
+        // Track placed labels with `(x, y, rank, text_idx)` so higher-USD or hovered bubbles
+        // replace colliding smaller labels in place — all texts render above circles in Frame.
+        let mut placed: Vec<(f32, f32, f64, usize)> = Vec::new();
+        let mut try_label = |f: &mut Frame, lx: f32, ly: f32, text: String, col: Color, align: Align, bl: Baseline, rank: f64| {
+            for p in &mut placed {
+                if (p.0 - lx).abs() < 60.0 && (p.1 - ly).abs() < 18.0 {
+                    if rank > p.2 {
+                        *p = (lx, ly, rank, p.3);
+                        let cmd = &mut f.texts[p.3];
+                        (cmd.x, cmd.y, cmd.text, cmd.color, cmd.align, cmd.baseline) = (lx, ly, text, col, align, bl);
+                    }
+                    return;
+                }
             }
-            if placed_n < placed.len() {
-                placed[placed_n] = (lx, ly);
-                placed_n += 1;
-            }
+            placed.push((lx, ly, rank, f.texts.len()));
             f.text(lx, ly, text, col, align, bl, label_px, pill_bg, Some(price.plot));
         };
         let diamond = |f: &mut Frame, x: f32, y: f32, r: f32, fill: Color| {
@@ -1832,7 +1858,8 @@ impl Chart {
             let Some((x, y)) = self.whale_xy(m.at, m.price, price) else { return };
             let on = hovered == Some(m.index as usize);
             let base = if m.buy { t.bull } else { t.bear };
-            let r = Self::whale_radius(m.usd, floor) + if on { 1.5 } else { 0.0 };
+            let r = Self::whale_radius(m.usd, floor, min_r, max_r) + if on { 1.5 } else { 0.0 };
+            let rank = if on { f64::INFINITY } else { m.usd };
             match m.kind {
                 WhaleKind::Wall => {
                     let x0 = x.max(0.0);
@@ -1840,98 +1867,91 @@ impl Chart {
                     if x > plot_w || w <= 0.0 {
                         return;
                     }
-                    let bh = if on { 7.0 } else { 4.5 };
-                    f.rect(x0, y - bh / 2.0, w, bh, base.faded(if on { 130 } else { 58 }));
-                    f.hline(x0, plot_w, y, if on { 2.0 } else { 1.35 }, base.faded(if on { 255 } else { 205 }));
+                    let bh = if on { 6.0 } else { 3.5 };
+                    f.rect(x0, y - bh / 2.0, w, bh, base.faded(if on { 120 } else { 42 }));
+                    f.hline(x0, plot_w, y, if on { 1.8 } else { 1.15 }, base.faded(if on { 255 } else { 180 }));
                     if x >= 0.0 {
-                        f.circle(x, y, if on { 5.5 } else { 4.5 }, cutout);
-                        f.circle(x, y, if on { 4.0 } else { 3.0 }, base.faded(255));
+                        f.circle(x, y, if on { 3.5 } else { 2.5 }, base.faded(255));
                     }
-                    try_label(f, plot_w - 4.0, y - 3.0, format!("${}", format_turnover(m.usd)), base.faded(if on { 255 } else { 225 }), Align::Right, Baseline::Bottom, on);
+                    try_label(f, (x0 + 6.0).min((plot_w - 56.0).max(4.0)), y - 3.0, usd_lbl(m.usd), base.faded(if on { 255 } else { 195 }), Align::Left, Baseline::Bottom, if on { f64::INFINITY } else { m.usd * 0.25 });
                 }
                 WhaleKind::Absorption => {
                     let (x0, x1) = (x.max(0.0), Self::whale_band_end(m.kind, x, plot_w));
                     if x1 <= x0 {
                         return;
                     }
-                    f.rect(x0, y - 3.5, x1 - x0, 7.0, base.faded(if on { 155 } else { 85 }));
-                    f.hline(x0, x1, y, 1.75, base.faded(255));
-                    let dr = (r * 0.7).within(5.5, 10.0);
-                    diamond(f, x, y, dr + 2.0, cutout);
-                    f.ring(x, y, dr + 3.0, 1.35, base.faded(240));
-                    diamond(f, x, y, dr, base.faded(if on { 255 } else { 220 }));
+                    f.rect(x0, y - 2.5, x1 - x0, 5.0, base.faded(if on { 130 } else { 65 }));
+                    f.hline(x0, x1, y, 1.5, base.faded(235));
+                    let dr = (r * 0.7).within(4.5, 8.0);
+                    f.ring(x, y, dr + 2.5, 1.2, base.faded(225));
+                    diamond(f, x, y, dr, base.faded(if on { 245 } else { 185 }));
                 }
                 WhaleKind::Spoof => {
                     let (x0, x1) = (x.max(0.0), Self::whale_band_end(m.kind, x, plot_w));
                     if x1 <= x0 {
                         return;
                     }
-                    f.dashed_line(x0, y, x1, y, if on { 1.85 } else { 1.35 }, base.faded(if on { 245 } else { 185 }), 4.0, 3.0);
-                    let sr = (r * 0.62).within(4.5, 8.5);
-                    f.circle(x, y, sr + 1.5, cutout);
-                    f.circle(x, y, sr, base.faded(45));
-                    f.ring(x, y, sr, 1.6, base.faded(if on { 255 } else { 215 }));
+                    if on {
+                        f.dashed_line(x0, y, x1, y, 1.5, base.faded(220), 4.0, 3.0);
+                    }
+                    f.ring(x, y, (r * 0.55).within(3.5, 6.5), 1.25, base.faded(if on { 245 } else { 165 }));
                 }
                 WhaleKind::Liquidation | WhaleKind::Print | WhaleKind::Sweep => {
                     if x < -WHALE_MAX_RADIUS || x > plot_w + WHALE_MAX_RADIUS {
                         return;
                     }
                     if m.kind == WhaleKind::Liquidation {
-                        let dr = r * 1.02;
-                        diamond(f, x, y, dr + 2.2, cutout);
-                        diamond(f, x, y, dr, base.faded(if on { 245 } else { 185 }));
-                        let pts = [(x, y - dr), (x + dr, y), (x, y + dr), (x - dr, y), (x, y - dr)];
-                        f.polyline(&pts, if on { 2.2 } else { 1.7 }, base.faded(255));
+                        let dr = r * 0.95;
+                        diamond(f, x, y, dr, base.faded(if on { 230 } else { 135 }));
+                        f.polyline(&[(x, y - dr), (x + dr, y), (x, y + dr), (x - dr, y), (x, y - dr)], if on { 2.0 } else { 1.5 }, base.faded(255));
                     } else {
                         if m.kind == WhaleKind::Sweep && m.end_price > 0.0 && m.end_price.is_finite() {
                             let ey = price.scale.y(m.end_price) as f32;
-                            if ey.is_finite() && (ey - y).abs() > 2.0 {
-                                f.vline(x, y, ey, 3.6, cutout);
-                                f.vline(x, y, ey, 2.0, base.faded(if on { 255 } else { 215 }));
-                                f.circle(x, ey, 2.8, base.faded(255));
+                            if ey.is_finite() && (ey - y).abs() > 3.0 {
+                                f.vline(x, y, ey, 1.75, base.faded(if on { 240 } else { 165 }));
                             }
                         }
-                        // Dark/paper cutout rim prevents green/red bubbles from blending muddily into candles.
-                        f.circle(x, y, r + 1.8, cutout);
-                        f.circle(x, y, r, base.faded(if on { 235 } else { 170 }));
-                        f.ring(x, y, r, if on { 2.2 } else { 1.6 }, base.faded(255));
+                        // Translucent glass core + thin dark contrast ring + bright rim keeps candles readable.
+                        f.circle(x, y, r, base.faded(if on { 200 } else { 95 }));
+                        f.ring(x, y, r + 1.0, 1.3, outline);
+                        f.ring(x, y, r, if on { 2.1 } else { 1.5 }, base.faded(255));
                         if m.kind == WhaleKind::Sweep {
-                            f.ring(x, y, r + 3.2, 1.25, base.faded(if on { 255 } else { 210 }));
+                            f.ring(x, y, r + 2.6, 1.0, base.faded(if on { 245 } else { 165 }));
                         } else {
-                            f.circle(x, y, 2.0, base.faded(255));
+                            f.circle(x, y, 1.6, base.faded(255));
                         }
                         if on {
-                            f.ring(x, y, r + 4.8, 1.5, base.faded(255));
+                            f.ring(x, y, r + 4.2, 1.4, base.faded(255));
                         }
                     }
-                    // Corner mini exchange badge keeps the full Buy/Sell core unmistakably visible.
-                    if r >= 9.5 && m.mark != u8::MAX {
-                        let (bx, by) = (x + r * 0.62, y + r * 0.62);
-                        f.circle(bx, by, 5.5, cutout);
-                        f.icon(bx, by, 9.5, if on { 255 } else { 235 }, m.mark, Some(price.plot));
+                    if r >= mid_r && m.mark != u8::MAX {
+                        f.icon(x + r * 0.65, y + r * 0.65, 9.0, if on { 255 } else { 230 }, m.mark, Some(price.plot));
                     }
-                    if on || r >= 8.5 || m.count > 1 {
-                        let text = if m.count > 1 {
-                            format!("${} ×{}", format_turnover(m.usd), m.count as usize)
+                    if on || r >= mid_r || m.count > 1 {
+                        let text = if m.count > 1 && (on || m.count <= 99) {
+                            format!("{} ×{}", usd_lbl(m.usd), m.count as usize)
                         } else {
-                            format!("${}", format_turnover(m.usd))
+                            usd_lbl(m.usd)
                         };
-                        let above = m.buy && y - r - 18.0 >= price.plot.y || !m.buy && y + r + 18.0 > price.plot.bottom();
+                        let above = m.buy && y - r - 16.0 >= price.plot.y || !m.buy && y + r + 16.0 > price.plot.bottom();
                         let (ly, bl) = if above { (y - r - 4.0, Baseline::Bottom) } else { (y + r + 4.0, Baseline::Top) };
-                        try_label(f, x, ly, text, base.faded(255), Align::Center, bl, on);
+                        let lx = x.within(32.0, (plot_w - 32.0).max(32.0));
+                        try_label(f, lx, ly, text, base.faded(255), Align::Center, bl, rank);
                     }
                 }
                 WhaleKind::OnchainFlow => {
                     if x < -12.0 || x > plot_w + 12.0 {
                         return;
                     }
-                    let top = price.plot.y + 10.0;
+                    // Clean top-edge pennant only; draw drop-line + USD on hover to avoid vertical curtains.
+                    let top = price.plot.y + 8.0;
                     let pin = if m.buy { t.bull } else { t.alert };
-                    f.dashed_line(x, top, x, y, if on { 1.75 } else { 1.15 }, pin.faded(if on { 250 } else { 185 }), 3.0, 3.0);
-                    f.triangle((x, top), (x + 10.0, top + 4.5), (x, top + 9.0), pin.faded(255));
-                    f.circle(x, y, 5.0, cutout);
-                    f.circle(x, y, 3.5, pin.faded(255));
-                    try_label(f, x + 12.0, top + 4.5, format!("${}", format_turnover(m.usd)), pin.faded(255), Align::Left, Baseline::Middle, on);
+                    f.triangle((x, top), (x + 8.0, top + 4.0), (x, top + 8.0), pin.faded(if on { 255 } else { 215 }));
+                    if on {
+                        f.dashed_line(x, top + 9.0, x, y, 1.25, pin.faded(210), 3.0, 3.0);
+                        f.circle(x, y, 3.5, pin.faded(255));
+                        try_label(f, x + 10.0, top + 4.0, usd_lbl(m.usd), pin.faded(255), Align::Left, Baseline::Middle, f64::INFINITY);
+                    }
                 }
             }
         });
@@ -7442,19 +7462,28 @@ mod tests {
         let (wx, wy) = c.whale_xy(wall.at, wall.price, &pane).unwrap();
         assert_eq!(c.whale_at((wx + 30.0).min(pane.plot.w - 4.0), wy).map(|(i, _, _)| i), Some(7), "horizontal wall band is hit-testable along its extension");
 
-        // Intra-candle timestamps snap onto their candle column rather than drifting onto the next bar.
+        // Intra-candle timestamps snap onto their candle column rather than drifting onto the next bar,
+        // and forming live-bar trades land squarely on the live bar rather than snapping backward.
         let (b1x, _) = c.whale_xy(b1.open_time, b1.close, &pane).unwrap();
         let (late_x, _) = c.whale_xy(b1.open_time + 55 * 60_000, b1.close, &pane).unwrap();
         assert!((late_x - b1x).abs() < 0.01, "late intra-candle trade stays centered on its candle");
+        let last_c = *c.candles().last().unwrap();
+        let live_open = last_c.open_time + 3_600_000;
+        c.set_live(Some(LiveBar { open_time: live_open, open: last_c.close, high: last_c.close + 5.0, low: last_c.close - 5.0, close: last_c.close + 2.0, volume: 10.0, closed: false }));
+        let (prev_x, _) = c.whale_xy(last_c.open_time, last_c.close, &pane).unwrap();
+        let (live_x, _) = c.whale_xy(live_open + 45 * 60_000, last_c.close, &pane).unwrap();
+        assert!(live_x > prev_x + 1.0, "forming live-bar whale maps onto the live candle, not the previous bar");
+        c.set_live(None);
 
         // Mega resting walls / on-chain outliers do not crush executed bubble radii.
+        let (min_r, max_r) = c.whale_bounds();
         let floor_before = c.whale_floor(0, c.whales.len(), i64::MAX);
-        let r_before = Chart::whale_radius(500_000.0, floor_before);
+        let r_before = Chart::whale_radius(2_500_000.0, floor_before, min_r, max_r);
         let giant_onchain = WhaleMark { at: b2.open_time, price: b2.close, end_price: 0.0, usd: 80_000_000.0, buy: true, kind: WhaleKind::OnchainFlow, mark: u8::MAX, count: 1, index: 99, ripple: 0 };
         c.set_whales(vec![sweep, wall, liq, spoof, giant_onchain]);
         let floor_after = c.whale_floor(0, c.whales.len(), i64::MAX);
-        assert_eq!(Chart::whale_radius(500_000.0, floor_after), r_before, "$80M on-chain flow never shrinks tape bubble sizes");
-        assert!(r_before >= 8.0, "500K whale stays large and legible: {r_before}");
+        assert_eq!(Chart::whale_radius(2_500_000.0, floor_after, min_r, max_r), r_before, "$80M on-chain flow never shrinks tape bubble sizes");
+        assert!(r_before > min_r, "2.5M whale scales cleanly above floor: {r_before} > {min_r}");
 
         // Replay at bar 401 hides bar 402 & 405 whale marks while keeping bar 400's wall.
         c.set_replay(true);

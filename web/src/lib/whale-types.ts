@@ -46,6 +46,7 @@ const EXTRA_VENUE_NAMES: Record<string, string> = {
   arbitrum: 'Arbitrum',
   base: 'Base',
   solana: 'Solana',
+  multi: 'All Venues',
 };
 
 export function hasExchangeLogo(venue: string): boolean {

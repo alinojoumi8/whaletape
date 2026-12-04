@@ -5,7 +5,7 @@
  *  - Renders the hover inspection tooltip driven by Rust `Legend.whale` hit-testing.
  *  - Renders the chart's compact Whale overlay settings popover.
  */
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from 'solid-js';
 import { lastPrice, send } from '../engine/client';
 import { digitsFor } from '../lib/alerts';
 import { catalog } from '../lib/api';
@@ -21,6 +21,8 @@ import {
   holdWhaleBook,
   holdWhaleCoin,
   loadWhaleRange,
+  whaleBucketKey,
+  whaleBuckets,
   whaleCoinOf,
   whaleEvents,
   whaleHistoryEvents,
@@ -151,12 +153,16 @@ export default function WhaleChart(props: WhaleChartProps) {
     return snap.positions.filter((p) => p.coin === c && p.notionalUsd >= min && p.entryPx > 0);
   });
 
-  // Load past-candle whale history whenever the visible chart range, coin, market, scope, or minUsd changes.
+  const barMs = () => tfMs(timeframe());
+  const bucketKey = createMemo(() => whaleBucketKey(settings().scope, market(), coin(), settings().minUsd, barMs()));
+
+  // Load past-candle SQL-bucketed whale history whenever range, coin, market, scope, timeframe, or minUsd changes.
   createEffect(() => {
     const r = props.range;
     const c = coin();
     const m = market();
     const s = settings();
+    const bms = barMs();
     if (!r || !Number.isFinite(r.from) || !Number.isFinite(r.to) || r.to <= r.from) return;
     const handle = setTimeout(() => {
       void loadWhaleRange({
@@ -166,14 +172,38 @@ export default function WhaleChart(props: WhaleChartProps) {
         minUsd: s.minUsd,
         from: r.from,
         to: r.to,
+        barMs: bms,
       });
-    }, 220);
+    }, 200);
     onCleanup(() => clearTimeout(handle));
   });
 
-  // Merge live events with range-loaded historical events (deduped by id) so live churn never erases past candles.
+  // Merge authoritative server-bucketed past-candle aggregates with live events strictly after
+  // `snapshotAt` (plus any live candle/kind not yet flushed to SQL) so zero marks blink on rollover.
   const allEvents = createMemo(() => {
     const live = whaleEvents();
+    const bucketed = whaleBuckets[bucketKey()];
+    if (bucketed && bucketed.events.length > 0) {
+      const snapAt = bucketed.snapshotAt;
+      const bms = Math.max(60_000, barMs());
+      const merged = [...bucketed.events];
+      const seen = new Set<string>();
+      const coveredBuckets = new Set<string>();
+      const bucketTag = (e: { at: number; kind: string }) =>
+        `${Math.floor(e.at / bms) * bms}:${e.kind === 'print' || e.kind === 'sweep' ? 'flow' : e.kind}`;
+      for (const e of merged) {
+        seen.add(e.id);
+        coveredBuckets.add(bucketTag(e));
+      }
+      for (const e of live) {
+        if (seen.has(e.id)) continue;
+        if (e.at > snapAt || !coveredBuckets.has(bucketTag(e))) {
+          seen.add(e.id);
+          merged.push(e);
+        }
+      }
+      return merged;
+    }
     const hist = whaleHistoryEvents();
     if (hist.length === 0) return live;
     if (live.length === 0) return hist;
@@ -195,7 +225,8 @@ export default function WhaleChart(props: WhaleChartProps) {
   const packed = createMemo((): { items: ChartWhaleItem[]; flat: Float64Array } => {
     if (!props.marks) return { items: [], flat: new Float64Array(0) };
     const s = settings();
-    const anchorPrice = lastPrice(props.panel.id)?.price;
+    // Read last price untracked so 30 Hz quote ticks never trigger full re-clustering or starve worker pushes.
+    const anchorPrice = untrack(() => lastPrice(props.panel.id)?.price);
     const base = clusterForChart(allEvents(), {
       market: market(),
       coin: coin(),
@@ -228,19 +259,36 @@ export default function WhaleChart(props: WhaleChartProps) {
     });
   });
 
-  // Coalesce bursts so the engine worker receives at most ~8 updates/sec during volatility.
+  // Leading + trailing throttle (<= 80ms) so live volatility never starves worker pushes on TF switch or candle rollover.
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let lastSentAt = 0;
+  let pendingPush: { flat: Float64Array; flow: Float64Array | undefined; clearFlow: boolean } | null = null;
   let hadFlow = false;
+  const flushPush = () => {
+    const p = pendingPush;
+    if (!p) return;
+    pendingPush = null;
+    lastSentAt = Date.now();
+    send({ t: 'whales', id: props.sid, flat: p.flat, ...(p.flow !== undefined ? { flow: p.flow } : p.clearFlow ? { flow: new Float64Array(0) } : {}) });
+  };
   createEffect(() => {
     const flat = packed().flat;
     const flow = scriptFlow();
     const clearFlow = flow === undefined && hadFlow;
     if (flow !== undefined) hadFlow = true;
     else if (clearFlow) hadFlow = false;
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      send({ t: 'whales', id: props.sid, flat, ...(flow !== undefined ? { flow } : clearFlow ? { flow: new Float64Array(0) } : {}) });
-    }, 100);
+    pendingPush = { flat, flow, clearFlow };
+    const elapsed = Date.now() - lastSentAt;
+    if (timer === undefined) {
+      if (elapsed >= 80) {
+        flushPush();
+      } else {
+        timer = setTimeout(() => {
+          timer = undefined;
+          flushPush();
+        }, 80 - elapsed);
+      }
+    }
   });
 
   onCleanup(() => {

@@ -54,9 +54,12 @@ const TRIM_INTERVAL: Duration = Duration::from_secs(3_600);
 const LIQ_MARKET_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 /// Pre-compressed query cache TTL for `GET /api/whales`.
 const QUERY_FRESH: Duration = Duration::from_secs(2);
+const BUCKET_QUERY_FRESH: Duration = Duration::from_secs(8);
 const MAX_CACHE_KEYS: usize = 64;
 const MAX_QUERY_LIMIT: i64 = 2_000;
 const DEFAULT_QUERY_LIMIT: i64 = 300;
+const MIN_BUCKET_MS: i64 = 60_000;
+const MAX_BUCKET_MS: i64 = 86_400_000;
 const MAX_PENDING_ROWS: usize = 4_096;
 
 /// Hard server-side Telegram whale alert safeguards.
@@ -727,9 +730,13 @@ impl Whales {
         }
     }
 
-    fn cached_answer(&self, key: &str) -> Option<Answer> {
+    fn cached_answer_ttl(&self, key: &str, ttl: Duration) -> Option<Answer> {
         let answers = self.answers.lock().ok()?;
-        answers.get(key).filter(|a| a.at.elapsed() < QUERY_FRESH).cloned()
+        answers.get(key).filter(|a| a.at.elapsed() < ttl).cloned()
+    }
+
+    fn cached_answer(&self, key: &str) -> Option<Answer> {
+        self.cached_answer_ttl(key, QUERY_FRESH)
     }
 
     fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1138,10 +1145,14 @@ pub struct WhalesQuery {
     pub limit: Option<i64>,
     pub since: Option<i64>,
     pub until: Option<i64>,
+    /// Optional candle bucket width in ms (`60_000..=86_400_000`). When set, aggregates
+    /// historical whale events per `(candle, kind_group, side)` in PostgreSQL so every
+    /// past candle across the full range renders even on high-volume coins like BTC.
+    pub bucket_ms: Option<i64>,
 }
 
-/// `GET /api/whales?coin=&market=&minUsd=&limit=&since=&until=`
-/// Pre-compressed and cached for `QUERY_FRESH` (2s) on default history loads.
+/// `GET /api/whales?coin=&market=&minUsd=&limit=&since=&until=&bucketMs=`
+/// Pre-compressed and cached on default & bucketed history loads.
 pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<WhalesQuery>) -> ApiResult<Response> {
     let Some(whales) = state.whales.as_ref() else {
         return Ok(Json(json!({ "tracked": false, "now": now_ms(), "coins": [], "venues": [], "events": [] })).into_response());
@@ -1167,7 +1178,42 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(q): Q
             return Err(ApiError::bad_request("since must be <= until"));
         }
     }
+    let bucket_ms = match q.bucket_ms {
+        Some(ms) if !(MIN_BUCKET_MS..=MAX_BUCKET_MS).contains(&ms) => {
+            return Err(ApiError::bad_request(format!("bucketMs must be between {MIN_BUCKET_MS} and {MAX_BUCKET_MS}")));
+        }
+        other => other,
+    };
     let limit = q.limit.unwrap_or(DEFAULT_QUERY_LIMIT).clamp(1, MAX_QUERY_LIMIT);
+
+    // Server-side candle-bucketed aggregation for chart history across wide time windows.
+    if let Some(bms) = bucket_ms {
+        let now = now_ms();
+        let since_at = q.since.unwrap_or(now - KEPT_MS);
+        let until_at = q.until.unwrap_or(now);
+        let cache_key = format!(
+            "b|{}|{}|{}|{}|{}|{}|{}",
+            coin.as_deref().unwrap_or(""),
+            market.as_deref().unwrap_or(""),
+            min_usd.round() as i64,
+            bms,
+            since_at / bms,
+            until_at / bms,
+            limit
+        );
+        if let Some(hit) = whales.cached_answer_ttl(&cache_key, BUCKET_QUERY_FRESH) {
+            return Ok(hit.send(&headers));
+        }
+        let gate = whales.key_lock(&cache_key);
+        let _guard = gate.lock().await;
+        if let Some(hit) = whales.cached_answer_ttl(&cache_key, BUCKET_QUERY_FRESH) {
+            return Ok(hit.send(&headers));
+        }
+        let body = query_bucketed_events(&state, whales, coin.as_deref(), market.as_deref(), min_usd, limit, since_at, q.until, bms).await?;
+        let ans = Answer::new(body.to_string().into_bytes());
+        whales.store_answer(cache_key, ans.clone());
+        return Ok(ans.send(&headers));
+    }
 
     // Cache requests without explicit `since`/`until` cursors using pre-compressed `Answer`
     // and per-key singleflight so misses on different coins execute concurrently.
@@ -1195,6 +1241,297 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(q): Q
 
     let body = query_events(&state, whales, coin.as_deref(), market.as_deref(), min_usd, limit, q.since, q.until).await?;
     Ok(Json(body).into_response())
+}
+
+fn parse_top_meta(raw: &str) -> (&str, &str, &str, Option<String>, Option<String>, Option<String>) {
+    let mut parts = raw.split('\x1f');
+    let _usd_key = parts.next();
+    let venue = parts.next().unwrap_or("");
+    let market = parts.next().unwrap_or("");
+    let market_kind = parts.next().unwrap_or("perp");
+    let ev_coin = parts.next().filter(|s| !s.is_empty()).map(str::to_string);
+    let wallet = parts.next().filter(|s| !s.is_empty()).map(str::to_string);
+    let label = parts.next().filter(|s| !s.is_empty()).map(str::to_string);
+    (venue, market, market_kind, ev_coin, wallet, label)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn query_bucketed_events(
+    state: &AppState,
+    whales: &Whales,
+    coin: Option<&str>,
+    market: Option<&str>,
+    min_usd: f64,
+    limit: i64,
+    since_at: i64,
+    until: Option<i64>,
+    bucket_ms: i64,
+) -> ApiResult<Value> {
+    let now = now_ms();
+    let client = state.pool.get().await?;
+    // 1) Aggregate executed tape flow (`print`, `sweep`) per candle as NET whale imbalance
+    // (`buy_usd - sell_usd`) so each past candle displays one unmistakable Buy or Sell bubble
+    // instead of stacking gross Buy and Sell circles on top of each other. Hover labels still
+    // carry full gross Buy/Sell totals and event counts.
+    let flow_rows = client
+        .query(
+            "SELECT
+                 (at / $7) * $7 AS bucket_at,
+                 COALESCE(SUM(usd) FILTER (WHERE side = 'buy'), 0.0) AS buy_usd,
+                 COALESCE(SUM(usd) FILTER (WHERE side = 'sell'), 0.0) AS sell_usd,
+                 COALESCE(SUM(qty) FILTER (WHERE side = 'buy'), 0.0) AS buy_qty,
+                 COALESCE(SUM(qty) FILTER (WHERE side = 'sell'), 0.0) AS sell_qty,
+                 SUM(price * usd) FILTER (WHERE side = 'buy') / NULLIF(SUM(usd) FILTER (WHERE side = 'buy'), 0.0) AS buy_vwap,
+                 SUM(price * usd) FILTER (WHERE side = 'sell') / NULLIF(SUM(usd) FILTER (WHERE side = 'sell'), 0.0) AS sell_vwap,
+                 MIN(price) AS min_price,
+                 MAX(COALESCE(end_price, price)) AS max_price,
+                 SUM(prints)::bigint AS total_prints,
+                 COUNT(*)::bigint AS ev_count,
+                 BOOL_OR(kind = 'sweep') AS has_sweep,
+                 COUNT(DISTINCT venue)::bigint AS venue_count,
+                 MAX(
+                     to_char(LEAST(GREATEST(usd, 0.0), 999999999999999.0), 'FM000000000000000')
+                     || chr(31) || venue
+                     || chr(31) || market
+                     || chr(31) || market_kind
+                     || chr(31) || coin
+                     || chr(31) || COALESCE(wallet, '')
+                     || chr(31) || COALESCE(label, '')
+                 ) AS top_meta
+             FROM whale_event
+             WHERE at >= $1
+               AND ($6::bigint IS NULL OR at <= $6)
+               AND usd >= $2
+               AND kind IN ('print', 'sweep')
+               AND ($3::text IS NULL OR coin = $3)
+               AND ($4::text IS NULL OR market = $4)
+             GROUP BY 1
+             ORDER BY 1 DESC
+             LIMIT $5",
+            &[&since_at, &min_usd, &coin, &market, &limit, &until, &bucket_ms],
+        )
+        .await?;
+
+    // 2) Aggregate discrete structural events (`liquidation`, `absorption`, `onchain_flow`, plus recent 15m `spoof`)
+    // per `(candle_bucket, kind, side)` without mixing them into tape net-delta.
+    let other_limit = (limit / 2).max(120);
+    let spoof_since = now - 15 * 60_000;
+    let other_rows = client
+        .query(
+            "SELECT
+                 (at / $7) * $7 AS bucket_at,
+                 kind,
+                 side,
+                 SUM(usd) AS total_usd,
+                 SUM(qty) AS total_qty,
+                 SUM(price * usd) / NULLIF(SUM(usd), 0) AS vwap_price,
+                 MIN(price) AS min_price,
+                 SUM(prints)::bigint AS total_prints,
+                 COUNT(*)::bigint AS ev_count,
+                 COUNT(DISTINCT venue)::bigint AS venue_count,
+                 MAX(
+                     to_char(LEAST(GREATEST(usd, 0.0), 999999999999999.0), 'FM000000000000000')
+                     || chr(31) || venue
+                     || chr(31) || market
+                     || chr(31) || market_kind
+                     || chr(31) || coin
+                     || chr(31) || COALESCE(wallet, '')
+                     || chr(31) || COALESCE(label, '')
+                 ) AS top_meta
+             FROM whale_event
+             WHERE at >= $1
+               AND ($6::bigint IS NULL OR at <= $6)
+               AND usd >= $2
+               AND kind IN ('liquidation', 'absorption', 'spoof', 'onchain_flow')
+               AND (kind != 'spoof' OR at >= $8)
+               AND ($3::text IS NULL OR coin = $3 OR ($3 IN ('BTC', 'ETH') AND kind = 'onchain_flow' AND coin IN ('USDT', 'USDC')))
+               AND ($4::text IS NULL OR market = $4)
+             GROUP BY 1, 2, 3
+             ORDER BY 1 DESC
+             LIMIT $5",
+            &[&since_at, &min_usd, &coin, &market, &other_limit, &until, &bucket_ms, &spoof_since],
+        )
+        .await?;
+
+    let mut events: Vec<WhaleEventRow> = Vec::with_capacity(flow_rows.len() + other_rows.len() + 12);
+    for r in &flow_rows {
+        let bucket_at: i64 = r.get(0);
+        let buy_usd: f64 = r.get(1);
+        let sell_usd: f64 = r.get(2);
+        let buy_qty: f64 = r.get(3);
+        let sell_qty: f64 = r.get(4);
+        let buy_vwap: Option<f64> = r.get(5);
+        let sell_vwap: Option<f64> = r.get(6);
+        let min_price: f64 = r.get(7);
+        let max_price: f64 = r.get(8);
+        let total_prints: i64 = r.get(9);
+        let ev_count: i64 = r.get(10);
+        let has_sweep: bool = r.get(11);
+        let venue_count: i64 = r.get(12);
+        let top_meta: String = r.get(13);
+        let (top_venue, top_market, market_kind, ev_coin, wallet, _top_label) = parse_top_meta(&top_meta);
+        let venue = if venue_count > 1 { "multi" } else { top_venue };
+        let net = buy_usd - sell_usd;
+        let net_abs = net.abs();
+        let is_buy = net >= 0.0;
+        let side = if is_buy { "buy" } else { "sell" };
+        let plot_usd = if net_abs >= 1.0 { net_abs } else { buy_usd.max(sell_usd) };
+        let price = (if is_buy { buy_vwap.or(sell_vwap) } else { sell_vwap.or(buy_vwap) })
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(min_price);
+        if !(price.is_finite() && price > 0.0 && plot_usd.is_finite() && plot_usd > 0.0) {
+            continue;
+        }
+        let kind = if has_sweep { "sweep" } else { "print" };
+        let end_price = (kind == "sweep" && max_price > min_price).then(|| if is_buy { max_price } else { min_price });
+        let qty = (buy_qty - sell_qty).abs().max(plot_usd / price);
+        let label = if net_abs >= 1.0 {
+            format!(
+                "Net {}${} · Buy ${} / Sell ${} ({ev_count} events, {total_prints} fills)",
+                if is_buy { "+" } else { "-" },
+                format_turnover(net_abs),
+                format_turnover(buy_usd),
+                format_turnover(sell_usd),
+            )
+        } else {
+            format!(
+                "Balanced · Buy ${} / Sell ${} ({ev_count} events, {total_prints} fills)",
+                format_turnover(buy_usd),
+                format_turnover(sell_usd),
+            )
+        };
+        let resolved_coin = ev_coin.or_else(|| coin.map(str::to_string)).unwrap_or_default();
+        events.push(WhaleEventRow {
+            id: format!("agg:{}:flow:{}:{}", resolved_coin, bucket_at, bucket_ms),
+            at: bucket_at,
+            coin: resolved_coin,
+            market: top_market.to_string(),
+            venue: venue.to_string(),
+            market_kind: market_kind.to_string(),
+            kind: kind.to_string(),
+            side: side.to_string(),
+            price,
+            end_price,
+            qty,
+            usd: plot_usd,
+            prints: (ev_count > 1).then_some(ev_count.clamp(1, i32::MAX as i64) as i32),
+            label: Some(label),
+            wallet,
+        });
+    }
+
+    for r in &other_rows {
+        let bucket_at: i64 = r.get(0);
+        let kind: String = r.get(1);
+        let side: String = r.get(2);
+        let total_usd: f64 = r.get(3);
+        let total_qty: f64 = r.get(4);
+        let vwap_price: Option<f64> = r.get(5);
+        let min_price: f64 = r.get(6);
+        let total_prints: i64 = r.get(7);
+        let ev_count: i64 = r.get(8);
+        let venue_count: i64 = r.get(9);
+        let top_meta: String = r.get(10);
+        let (top_venue, top_market, market_kind, ev_coin, wallet, top_label) = parse_top_meta(&top_meta);
+        let venue = if venue_count > 1 { "multi" } else { top_venue };
+        let price = vwap_price.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(min_price);
+        if !(price.is_finite() && price > 0.0 && total_usd.is_finite() && total_usd > 0.0) {
+            continue;
+        }
+        let label = if ev_count > 1 {
+            let mut s = format!("{ev_count} {kind} events");
+            if let Some(l) = top_label {
+                s.push_str(" · ");
+                s.push_str(&l);
+            }
+            Some(s)
+        } else {
+            top_label
+        };
+        let resolved_coin = ev_coin.or_else(|| coin.map(str::to_string)).unwrap_or_default();
+        events.push(WhaleEventRow {
+            id: format!("agg:{}:{}:{}:{}:{}", resolved_coin, kind, side, bucket_at, bucket_ms),
+            at: bucket_at,
+            coin: resolved_coin,
+            market: top_market.to_string(),
+            venue: venue.to_string(),
+            market_kind: market_kind.to_string(),
+            kind,
+            side,
+            price,
+            end_price: None,
+            qty: total_qty,
+            usd: total_usd,
+            prints: (ev_count > 1).then_some(ev_count.clamp(1, i32::MAX as i64) as i32).or((total_prints > 1).then_some(total_prints.clamp(1, i32::MAX as i64) as i32)),
+            label,
+            wallet,
+        });
+    }
+
+    // Include only currently active resting walls (last 10m) when viewing near-live time,
+    // so historical candles are never cluttered by dozens of expired horizontal lines.
+    if until.is_none_or(|u| u >= now - 10 * 60_000) {
+        let wall_since = (now - 10 * 60_000).max(since_at);
+        let wall_rows = client
+            .query(
+                "SELECT DISTINCT ON (side, round(price))
+                     event_key, at, coin, market, venue, market_kind, kind, side, price, end_price, qty, usd, prints, label, wallet
+                 FROM whale_event
+                 WHERE at >= $1
+                   AND usd >= $2
+                   AND kind = 'wall'
+                   AND ($3::text IS NULL OR coin = $3)
+                   AND ($4::text IS NULL OR market = $4)
+                 ORDER BY side, round(price), at DESC
+                 LIMIT 12",
+                &[&wall_since, &min_usd, &coin, &market],
+            )
+            .await
+            .unwrap_or_default();
+        for r in &wall_rows {
+            let prints: i32 = r.get(12);
+            events.push(WhaleEventRow {
+                id: r.get(0),
+                at: r.get(1),
+                coin: r.get(2),
+                market: r.get(3),
+                venue: r.get(4),
+                market_kind: r.get(5),
+                kind: r.get(6),
+                side: r.get(7),
+                price: r.get(8),
+                end_price: r.get(9),
+                qty: r.get(10),
+                usd: r.get(11),
+                prints: (prints > 1).then_some(prints),
+                label: r.get(13),
+                wallet: r.get(14),
+            });
+        }
+    }
+
+    let oldest_at: Option<i64> = client
+        .query_opt(
+            "SELECT min(at) FROM whale_event
+             WHERE ($1::text IS NULL OR coin = $1 OR ($1 IN ('BTC', 'ETH') AND kind = 'onchain_flow' AND coin IN ('USDT', 'USDC')))
+               AND ($2::text IS NULL OR market = $2)",
+            &[&coin, &market],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r.get::<_, Option<i64>>(0));
+
+    Ok(json!({
+        "tracked": true,
+        "bucketed": true,
+        "bucketMs": bucket_ms,
+        "now": now,
+        "oldestAt": oldest_at,
+        "coins": whales.tracked_coins(),
+        "venues": whales.hub.venue_states(),
+        "events": events,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1689,9 +2026,9 @@ mod tests {
     }
 
     #[test]
-    fn whales_query_supports_until_range_and_7d_retention() {
+    fn whales_query_supports_until_range_bucket_ms_and_7d_retention() {
         let q: WhalesQuery = serde_json::from_str(
-            r#"{"coin":"BTC","minUsd":250000,"limit":1500,"since":1700000000000,"until":1700086400000}"#,
+            r#"{"coin":"BTC","minUsd":250000,"limit":1500,"since":1700000000000,"until":1700086400000,"bucketMs":900000}"#,
         )
         .unwrap();
         assert_eq!(q.coin.as_deref(), Some("BTC"));
@@ -1699,7 +2036,10 @@ mod tests {
         assert_eq!(q.limit, Some(1_500));
         assert_eq!(q.since, Some(1_700_000_000_000));
         assert_eq!(q.until, Some(1_700_086_400_000));
+        assert_eq!(q.bucket_ms, Some(900_000));
         assert_eq!(KEPT_MS, 7 * 24 * 3_600_000);
         assert!(MAX_QUERY_LIMIT >= 1_500);
+        let meta = "000000001250000\x1fbinance-perp\x1fbinance-perp:BTCUSDT\x1fperp\x1fBTC\x1f\x1f12 fills";
+        assert_eq!(parse_top_meta(meta), ("binance-perp", "binance-perp:BTCUSDT", "perp", Some("BTC".into()), None, Some("12 fills".into())));
     }
 }
