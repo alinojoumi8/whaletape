@@ -406,3 +406,55 @@ Deno.test('clusterForChart packs live mega-whale ripple and reduced-motion flags
   assert(writeChartWhales(cfg).includes('rip=0'));
   assertEquals(readChartWhales(undefined).ripples, true);
 });
+
+Deno.test('clusterForChart preserves past-candle marks inside visibleRange even past cap and snaps 3m+ clusters to candle open', () => {
+  const t0 = 1_700_000_000_000; // base timestamp
+  const pastOpen = Math.floor((t0 - 12 * 3_600_000) / (15 * 60_000)) * (15 * 60_000);
+  const events: WhaleEvent[] = [
+    // Two prints in a past 15m candle 12 hours ago:
+    {
+      id: 'past-1', at: pastOpen + 2 * 60_000, coin: 'BTC', market: 'binance-perp:BTCUSDT',
+      venue: 'binance-perp', marketKind: 'perp', kind: 'print', side: 'buy', price: 88_000, usd: 400_000, qty: 4.5,
+    },
+    {
+      id: 'past-2', at: pastOpen + 11 * 60_000, coin: 'BTC', market: 'bybit-perp:BTCUSDT',
+      venue: 'bybit-perp', marketKind: 'perp', kind: 'sweep', side: 'buy', price: 88_200, usd: 600_000, qty: 6.8,
+    },
+  ];
+  // Add 1,000 newer 1m events to exceed MAX_CHART_MARKS (900).
+  for (let i = 0; i < 1_000; i++) {
+    events.push({
+      id: `new-${i}`, at: t0 + i * 2_000, coin: 'BTC', market: 'binance-perp:BTCUSDT',
+      venue: 'binance-perp', marketKind: 'perp', kind: 'print', side: 'sell', price: 90_000, usd: 120_000, qty: 1.3,
+    });
+  }
+
+  // On 1m chart panned back to `pastOpen`, visibleRange must retain both past-candle marks!
+  const panned1m = clusterForChart(events, {
+    market: 'binance-perp:BTCUSDT',
+    coin: 'BTC',
+    scope: 'coin',
+    minUsd: 100_000,
+    hiddenKinds: new Set(),
+    barMs: 60_000,
+    replayAt: null,
+    visibleRange: { from: pastOpen - 30 * 60_000, to: pastOpen + 30 * 60_000 },
+  });
+  const ids = new Set(panned1m.items.map((it) => it.event.id));
+  assert(ids.has('past-1') && ids.has('past-2'), 'panned visibleRange retains past-candle whales even with 1000 newer events');
+
+  // On 15m chart, the two buys inside the same 15m candle merge into one $1M sweep snapped to `pastOpen`.
+  const clustered15m = clusterForChart(events.slice(0, 2), {
+    market: 'binance-perp:BTCUSDT',
+    coin: 'BTC',
+    scope: 'coin',
+    minUsd: 100_000,
+    hiddenKinds: new Set(),
+    barMs: 15 * 60_000,
+    replayAt: null,
+  });
+  assertEquals(clustered15m.items.length, 1);
+  assertEquals(clustered15m.items[0]!.event.at, pastOpen);
+  assertEquals(clustered15m.items[0]!.event.usd, 1_000_000);
+  assertEquals(clustered15m.items[0]!.event.kind, 'sweep');
+});

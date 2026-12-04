@@ -18,7 +18,7 @@ import {
 
 export const DEFAULT_SWEEP_WINDOW_MS = 220;
 export const CAPTURE_MIN_USD = 25_000;
-const MAX_CHART_MARKS = 600;
+const MAX_CHART_MARKS = 900;
 
 /**
  * Fuzzy deduplication between direct browser trade/book/liq streams and server
@@ -465,6 +465,8 @@ export interface ClusterOptions {
   ripples?: boolean;
   /** Honor `prefers-reduced-motion: reduce` with a static opacity pulse. */
   reducedMotion?: boolean;
+  /** Optional visible chart time range `[from, to]` (ms) so past-candle marks are never sliced away. */
+  visibleRange?: { from: number; to: number } | null;
 }
 
 /** Coin-aware USD floor for triggering a live mega-whale chart ripple. */
@@ -550,28 +552,27 @@ export function clusterForChart(all: readonly WhaleEvent[], opts: ClusterOptions
   }
 
   const items: ChartWhaleItem[] = [];
-  const shouldCluster = opts.barMs >= 5 * 60_000;
-  const bucketMs = shouldCluster ? Math.max(60_000, Math.round(opts.barMs * 0.5)) : 0;
+  const barCluster = opts.barMs >= 3 * 60_000;
 
-  if (!shouldCluster) {
+  if (!barCluster) {
     for (const ev of nonWalls) items.push({ event: ev, events: [ev] });
   } else {
-    const clusters = new Map<string, WhaleEvent[]>();
+    const clusters = new Map<string, { bucketStart: number; list: WhaleEvent[] }>();
     const standalone: WhaleEvent[] = [];
     for (const ev of nonWalls) {
       if (ev.kind === 'print' || ev.kind === 'sweep' || ev.kind === 'liquidation') {
         const group = ev.kind === 'liquidation' ? 'liq' : 'flow';
-        const bucket = Math.floor(ev.at / bucketMs);
+        const bucket = Math.floor(ev.at / opts.barMs);
         const key = `${group}:${ev.side}:${bucket}`;
-        const arr = clusters.get(key);
-        if (arr) arr.push(ev);
-        else clusters.set(key, [ev]);
+        const cur = clusters.get(key);
+        if (cur) cur.list.push(ev);
+        else clusters.set(key, { bucketStart: bucket * opts.barMs, list: [ev] });
       } else {
         standalone.push(ev);
       }
     }
     for (const ev of standalone) items.push({ event: ev, events: [ev] });
-    for (const group of clusters.values()) {
+    for (const { bucketStart, list: group } of clusters.values()) {
       if (group.length === 1) {
         items.push({ event: group[0]!, events: group });
         continue;
@@ -596,7 +597,8 @@ export function clusterForChart(all: readonly WhaleEvent[], opts: ClusterOptions
       }
       const rep: WhaleEvent = {
         ...biggest,
-        at: group[group.length - 1]!.at,
+        // Snap clustered higher-TF marks to candle open so Buy/Sell bubbles sit squarely on their candle.
+        at: bucketStart,
         kind: biggest.kind === 'liquidation' ? 'liquidation' : hasSweep ? 'sweep' : 'print',
         price: usd > 0 ? vwapNum / usd : biggest.price,
         endPrice: hasSweep && maxP > minP ? (biggest.side === 'buy' ? maxP : minP) : undefined,
@@ -608,9 +610,36 @@ export function clusterForChart(all: readonly WhaleEvent[], opts: ClusterOptions
     }
   }
 
-  for (const w of latestWall.values()) items.push({ event: w, events: [w] });
-  items.sort((a, b) => a.event.at - b.event.at);
-  const capped = items.length > MAX_CHART_MARKS ? items.slice(items.length - MAX_CHART_MARKS) : items;
+  const wallItems: ChartWhaleItem[] = [];
+  for (const w of latestWall.values()) wallItems.push({ event: w, events: [w] });
+
+  let capped: ChartWhaleItem[];
+  const range = opts.visibleRange;
+  const nonWallCap = Math.max(64, MAX_CHART_MARKS - wallItems.length);
+  if (range && Number.isFinite(range.from) && Number.isFinite(range.to) && range.to > range.from && items.length > nonWallCap) {
+    const pad = Math.max(opts.barMs * 10, 15 * 60_000);
+    const lo = range.from - pad;
+    const hi = range.to + pad;
+    const inView: ChartWhaleItem[] = [];
+    const outside: ChartWhaleItem[] = [];
+    for (const item of items) {
+      if (item.event.at >= lo && item.event.at <= hi) inView.push(item);
+      else outside.push(item);
+    }
+    let kept: ChartWhaleItem[];
+    if (inView.length >= nonWallCap) {
+      // Keep the most significant whales across the entire visible range instead of dropping older candles.
+      kept = inView.sort((a, b) => b.event.usd - a.event.usd).slice(0, nonWallCap);
+    } else {
+      const center = (range.from + range.to) / 2;
+      outside.sort((a, b) => Math.abs(a.event.at - center) - Math.abs(b.event.at - center));
+      kept = [...inView, ...outside.slice(0, nonWallCap - inView.length)];
+    }
+    capped = [...kept, ...wallItems].sort((a, b) => a.event.at - b.event.at);
+  } else {
+    const combined = [...items, ...wallItems].sort((a, b) => a.event.at - b.event.at);
+    capped = combined.length > MAX_CHART_MARKS ? combined.slice(combined.length - MAX_CHART_MARKS) : combined;
+  }
 
   const flat = new Float64Array(capped.length * 6);
   const allowRipple = opts.ripples !== false && opts.replayAt === null && opts.liveSince !== undefined;

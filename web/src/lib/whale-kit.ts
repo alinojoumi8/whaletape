@@ -16,17 +16,21 @@ import { holdTape, releaseTape, type TapeHit } from './liquidation-tape';
 import { parseMarket, VENUES } from './markets';
 import { holdFlow, listenPrints, releaseFlow } from './orderflow';
 import { resolveOther } from './other-markets';
+import { quietUntil, throttled } from './binance-quiet';
+import { readAggTrades } from './fp-minutes';
 import { formatPrice, formatTurnover } from './format';
 import { BookWhaleTracker, CAPTURE_MIN_USD, isNearDuplicate, SweepAggregator } from './whale-detector';
 import { onRemoteWhales, persistWhales, readWhales } from './whale-store';
 import { WHALE_KINDS, whaleVenueLabel, type HlWhaleSnapshot, type WhaleEvent, type WhaleKind } from './whale-types';
 
-const MAX_IN_MEMORY = 2_500;
-const MAX_SEEN_IDS = 6_000;
+const MAX_IN_MEMORY = 6_000;
+const MAX_HISTORY_MEMORY = 8_000;
+const MAX_SEEN_IDS = 14_000;
 const MAX_SEEN_LIQ = 2_000;
 const LINGER_MS = 5 * 60_000;
 const MAX_COIN_VENUES = 14;
 const ALERT_COOLDOWN_MS = 10_000;
+const BACKFILL_MAX_CALLS = 6;
 
 /** Perpetual venues whose canonical Tradoor symbols are USD-quoted (`BTCUSD`) rather than USDT (`BTCUSDT`). */
 const USD_QUOTED_PERP_VENUES: ReadonlySet<string> = new Set([
@@ -44,19 +48,29 @@ export interface CoinVenueInfo {
 }
 
 const [events, setEvents] = createSignal<WhaleEvent[]>([]);
+const [historyEvents, setHistoryEvents] = createSignal<WhaleEvent[]>([]);
+const [historyLoading, setHistoryLoading] = createSignal(false);
+const [historyOldestByKey, setHistoryOldestByKey] = createStore<Record<string, number>>({});
 const [venueStatus, setVenueStatus] = createStore<Record<string, SocketState>>({});
 const [serverLive, setServerLive] = createSignal(false);
 const seenIds = new Set<string>();
+const historyIds = new Set<string>();
 let hydrated = false;
 let hydrating: Promise<void> | null = null;
 let alertMinUsd = 0;
 let lastAlertAt = 0;
 
-/** All captured whale events (newest first). */
+/** All live-captured whale events (newest first). */
 export const whaleEvents: Accessor<WhaleEvent[]> = events;
+/** Historical range-loaded whale events (preserved across live-tick churn, newest first). */
+export const whaleHistoryEvents: Accessor<WhaleEvent[]> = historyEvents;
+/** True while a past-candle whale history request or backfill is in flight. */
+export const whaleHistoryLoading: Accessor<boolean> = historyLoading;
+/** Earliest recorded timestamp (ms) known for a coin or market key. */
+export const whaleHistoryOldest = historyOldestByKey;
 /** Live socket status by market id (`binance-perp:BTCUSDT`). */
 export const whaleVenueStatus = venueStatus;
-/** Whether the server 48h history / SSE stream is reachable and active. */
+/** Whether the server 7d history / SSE stream is reachable and active. */
 export const whaleServerLive: Accessor<boolean> = serverLive;
 
 /** Set the global alert threshold for sound/desktop notifications (0 = muted). */
@@ -155,6 +169,60 @@ function ingest(incoming: readonly WhaleEvent[], persist: boolean): void {
   }
 }
 
+function ingestHistory(incoming: readonly WhaleEvent[], persist: boolean): void {
+  if (incoming.length === 0) return;
+  const existing = historyEvents();
+  const live = events();
+  const liveOldest = live.length > 0 ? live[live.length - 1]!.at : Infinity;
+  const fresh: WhaleEvent[] = [];
+  for (const ev of incoming) {
+    if (historyIds.has(ev.id)) continue;
+    let dup = false;
+    for (const prev of existing) {
+      if (Math.abs(prev.at - ev.at) > 15_000) {
+        if (prev.at < ev.at - 15_000) break;
+        continue;
+      }
+      if (isNearDuplicate(prev, ev)) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup && ev.at >= liveOldest - 15_000) {
+      for (const prev of live) {
+        if (Math.abs(prev.at - ev.at) > 15_000) {
+          if (prev.at < ev.at - 15_000) break;
+          continue;
+        }
+        if (isNearDuplicate(prev, ev)) {
+          dup = true;
+          break;
+        }
+      }
+    }
+    if (!dup) {
+      for (const prev of fresh) {
+        if (isNearDuplicate(prev, ev)) {
+          dup = true;
+          break;
+        }
+      }
+    }
+    historyIds.add(ev.id);
+    if (!dup) fresh.push(ev);
+  }
+  if (fresh.length === 0) return;
+  setHistoryEvents((prev) => {
+    const merged = [...fresh, ...prev].sort((a, b) => b.at - a.at);
+    if (merged.length > MAX_HISTORY_MEMORY) {
+      const dropped = merged.splice(MAX_HISTORY_MEMORY);
+      for (const d of dropped) historyIds.delete(d.id);
+    }
+    return merged;
+  });
+  if (persist) persistWhales(fresh);
+}
+
 onRemoteWhales((list) => ingest(list, false));
 
 export function hydrateWhales(): Promise<void> {
@@ -163,6 +231,7 @@ export function hydrateWhales(): Promise<void> {
     .then((rows) => {
       hydrated = true;
       ingest(rows, false);
+      ingestHistory(rows, false);
     })
     .catch(() => {
       hydrated = true;
@@ -330,13 +399,19 @@ function openCoinWatcher(coin: string, anchorMarket: string): CoinWatcher {
     releaseTape(tape);
   });
 
-  // 3) Server 48h history backfill (best-effort; silently skipped if standalone/offline).
-  void apiJson<{ tracked?: boolean; events?: unknown[] }>(`/api/whales?coin=${encodeURIComponent(coin)}&limit=300`)
+  // 3) Server 7d history backfill (best-effort; silently skipped if standalone/offline).
+  void apiJson<{ tracked?: boolean; oldestAt?: number | null; events?: unknown[] }>(`/api/whales?coin=${encodeURIComponent(coin)}&limit=1000`)
     .then((res) => {
       if (closed || !res.tracked) return;
       setServerLive(true);
+      if (typeof res.oldestAt === 'number' && Number.isFinite(res.oldestAt)) {
+        setHistoryOldestByKey(coin, res.oldestAt);
+      }
       const valid = (res.events ?? []).filter(isValidEvent);
-      if (valid.length > 0) ingest(valid, false);
+      if (valid.length > 0) {
+        ingest(valid, false);
+        ingestHistory(valid, false);
+      }
     })
     .catch(() => {});
 
@@ -473,6 +548,203 @@ export function holdWhaleBook(market: string, coinHint?: string): () => void {
  */
 export function publishWhaleEvents(list: readonly WhaleEvent[]): void {
   ingest(list, true);
+}
+
+// ---------------------------------------------------------------- Past-candle range history loader & polite aggTrades backfill
+
+interface RangeCoverage {
+  from: number;
+  to: number;
+  minUsd: number;
+  at: number;
+}
+
+const fetchedRanges = new Map<string, RangeCoverage[]>();
+const backfilledTargets = new Set<string>();
+let activeRangeLoads = 0;
+
+function isRangeCovered(key: string, from: number, to: number, minUsd: number, now: number): boolean {
+  const spans = fetchedRanges.get(key);
+  if (!spans) return false;
+  return spans.some((s) => s.minUsd <= minUsd && s.from <= from && s.to >= to && now - s.at < 120_000);
+}
+
+function recordRangeCovered(key: string, from: number, to: number, minUsd: number, now: number): void {
+  const spans = fetchedRanges.get(key) ?? [];
+  spans.push({ from, to, minUsd, at: now });
+  if (spans.length > 24) spans.splice(0, spans.length - 24);
+  fetchedRanges.set(key, spans);
+}
+
+/**
+ * Polite, capped backward backfill of recent Binance `aggTrades` when server history
+ * is absent or starts after the user's visible candles (fresh server or standalone mode).
+ * Respects `binance-quiet.ts` backoff and runs trades through `SweepAggregator`.
+ */
+async function backfillRecentBinanceWhales(
+  market: string,
+  coin: string,
+  minUsd: number,
+  from: number,
+  to: number,
+): Promise<void> {
+  const ref = parseMarket(market);
+  if (!ref) return;
+  let venue: 'binance-perp' | 'binance-spot';
+  let symbol: string;
+  if (ref.venue === 'binance-perp' || ref.venue === 'binance-spot') {
+    venue = ref.venue;
+    symbol = ref.symbol;
+  } else {
+    venue = 'binance-perp';
+    symbol = `${coin}USDT`;
+  }
+  const targetMarket = `${venue}:${symbol}`;
+  const bucketKey = `${targetMarket}:${Math.floor(to / (15 * 60_000))}`;
+  if (backfilledTargets.has(bucketKey)) return;
+  backfilledTargets.add(bucketKey);
+  if (backfilledTargets.size > 48) {
+    const first = backfilledTargets.values().next().value;
+    if (first !== undefined) backfilledTargets.delete(first);
+  }
+
+  const hosts =
+    venue === 'binance-perp'
+      ? ['https://fapi.binance.com/fapi/v1/aggTrades']
+      : ['https://data-api.binance.vision/api/v3/aggTrades', 'https://api.binance.com/api/v3/aggTrades'];
+  const paceMs = venue === 'binance-perp' ? 650 : 300;
+  const collected: WhaleEvent[] = [];
+  const floor = Math.max(CAPTURE_MIN_USD, Math.min(minUsd, 50_000));
+
+  let cursorEnd = Math.min(to, Date.now());
+  let nextFromId: number | null = null;
+  let calls = 0;
+
+  while (calls < BACKFILL_MAX_CALLS && cursorEnd > from) {
+    let page: ReturnType<typeof readAggTrades> | null = null;
+    for (const host of hosts) {
+      const hostName = new URL(host).host;
+      if (quietUntil(hostName)) return;
+      const qs =
+        nextFromId !== null
+          ? `symbol=${encodeURIComponent(symbol)}&fromId=${nextFromId}&limit=1000`
+          : `symbol=${encodeURIComponent(symbol)}&endTime=${Math.floor(cursorEnd)}&limit=1000`;
+      const directUrl = `${host}?${qs}`;
+      const urls = [directUrl, `/api/relay?url=${encodeURIComponent(directUrl)}`];
+      for (const reqUrl of urls) {
+        try {
+          const res = await fetch(reqUrl, { signal: AbortSignal.timeout(6_000) });
+          calls += 1;
+          if (res.status === 418 || res.status === 429) {
+            throttled(hostName, res.status);
+            return;
+          }
+          if (res.ok) {
+            page = readAggTrades(await res.json());
+            break;
+          }
+        } catch {
+          // try relay / alternate host
+        }
+      }
+      if (page) break;
+    }
+    if (!page || page.length === 0) break;
+
+    const agg = new SweepAggregator((ev) => collected.push(ev), { minUsd: floor });
+    for (const t of page) {
+      if (t.time >= from && t.time <= to) {
+        agg.push(targetMarket, coin, t.time, t.price, t.qty, t.buy, t.time);
+      }
+    }
+    agg.flushAll();
+
+    const first = page[0]!;
+    if (first.time <= from || page.length < 1000 || first.id <= 1000) break;
+    cursorEnd = first.time - 1;
+    nextFromId = Math.max(0, first.id - 1000);
+    await new Promise((r) => setTimeout(r, paceMs));
+  }
+
+  if (collected.length > 0) {
+    ingestHistory(collected, true);
+    let earliest = collected[0]!.at;
+    for (const e of collected) if (e.at < earliest) earliest = e.at;
+    const prev = historyOldestByKey[coin];
+    if (prev === undefined || earliest < prev) setHistoryOldestByKey(coin, earliest);
+  }
+}
+
+/**
+ * Load historical whale events covering the chart's visible time range `[from, to]`.
+ * Queries server 7d Postgres history first, then politely backfills recent Binance
+ * `aggTrades` when server history is unavailable or starts after the visible window.
+ */
+export async function loadWhaleRange(opts: {
+  coin: string;
+  market: string;
+  scope: 'market' | 'coin';
+  minUsd: number;
+  from: number;
+  to: number;
+}): Promise<void> {
+  if (!Number.isFinite(opts.from) || !Number.isFinite(opts.to) || opts.to <= opts.from) return;
+  const now = Date.now();
+  const span = opts.to - opts.from;
+  const pad = Math.min(Math.max(span * 0.35, 10 * 60_000), 12 * 3_600_000);
+  const since = Math.max(0, Math.floor(opts.from - pad));
+  const until = Math.min(now, Math.ceil(opts.to + pad));
+  if (until <= since) return;
+
+  const key = opts.scope === 'market' ? `m:${opts.market}` : `c:${opts.coin}`;
+  const queryMin = Math.max(CAPTURE_MIN_USD, opts.minUsd);
+  if (isRangeCovered(key, opts.from, Math.min(opts.to, now), queryMin, now)) return;
+
+  activeRangeLoads += 1;
+  setHistoryLoading(true);
+  try {
+    const params = new URLSearchParams({
+      minUsd: String(Math.round(queryMin)),
+      since: String(since),
+      until: String(until),
+      limit: '1500',
+    });
+    if (opts.scope === 'market') params.set('market', opts.market);
+    else params.set('coin', opts.coin);
+
+    let serverOldest: number | null = null;
+    let tracked = false;
+    let gotCount = 0;
+    try {
+      const res = await apiJson<{ tracked?: boolean; oldestAt?: number | null; events?: unknown[] }>(`/api/whales?${params.toString()}`);
+      tracked = res.tracked === true;
+      if (tracked) setServerLive(true);
+      if (typeof res.oldestAt === 'number' && Number.isFinite(res.oldestAt)) {
+        serverOldest = res.oldestAt;
+        setHistoryOldestByKey(opts.coin, res.oldestAt);
+      }
+      const valid = (res.events ?? []).filter(isValidEvent);
+      gotCount = valid.length;
+      if (valid.length > 0) {
+        ingestHistory(valid, false);
+        ingest(valid, false);
+      }
+      recordRangeCovered(key, since, until, queryMin, Date.now());
+    } catch {
+      // Standalone / offline mode: fall through to polite recent aggTrades backfill.
+    }
+
+    // If standalone or fresh server has no stored events for the recent portion of the view, backfill recent aggTrades.
+    const needsBackfill = (!tracked || serverOldest === null || opts.from < serverOldest - 60_000) && gotCount < 30;
+    const recentEnough = until >= now - 6 * 3_600_000;
+    if (needsBackfill && recentEnough) {
+      const backfillEnd = serverOldest !== null && serverOldest < until ? serverOldest : until;
+      await backfillRecentBinanceWhales(opts.market, opts.coin, queryMin, Math.max(since, backfillEnd - 2 * 3_600_000), backfillEnd);
+    }
+  } finally {
+    activeRangeLoads = Math.max(0, activeRangeLoads - 1);
+    if (activeRangeLoads === 0) setHistoryLoading(false);
+  }
 }
 
 export interface WhaleWatchEntry {

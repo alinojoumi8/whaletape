@@ -16,7 +16,17 @@ import { tl } from '../lib/i18n';
 import { tfMs } from '../lib/timeframes';
 import { formatClock } from '../lib/timezone';
 import { appendHlPositionLevels, clusterForChart, packWhaleFlow, type ChartWhaleItem } from '../lib/whale-detector';
-import { fetchWhalePositions, holdWhaleBook, holdWhaleCoin, whaleCoinOf, whaleEvents } from '../lib/whale-kit';
+import {
+  fetchWhalePositions,
+  holdWhaleBook,
+  holdWhaleCoin,
+  loadWhaleRange,
+  whaleCoinOf,
+  whaleEvents,
+  whaleHistoryEvents,
+  whaleHistoryLoading,
+  whaleHistoryOldest,
+} from '../lib/whale-kit';
 import {
   ALL_WHALE_KINDS,
   hasExchangeLogo,
@@ -49,6 +59,8 @@ export interface WhaleChartProps {
   panel: ChartPanelState;
   replayAt: number | null;
   hovered: { index: number; x: number; y: number } | null;
+  /** Visible chart time range `[from, to]` (ms) from worker `viewPort` for past-candle history loading & clustering. */
+  range?: { from: number; to: number; axisX?: number } | null;
   box: HTMLDivElement;
   menu: boolean;
   onMenu(open: boolean): void;
@@ -139,11 +151,52 @@ export default function WhaleChart(props: WhaleChartProps) {
     return snap.positions.filter((p) => p.coin === c && p.notionalUsd >= min && p.entryPx > 0);
   });
 
+  // Load past-candle whale history whenever the visible chart range, coin, market, scope, or minUsd changes.
+  createEffect(() => {
+    const r = props.range;
+    const c = coin();
+    const m = market();
+    const s = settings();
+    if (!r || !Number.isFinite(r.from) || !Number.isFinite(r.to) || r.to <= r.from) return;
+    const handle = setTimeout(() => {
+      void loadWhaleRange({
+        coin: c,
+        market: m,
+        scope: s.scope,
+        minUsd: s.minUsd,
+        from: r.from,
+        to: r.to,
+      });
+    }, 220);
+    onCleanup(() => clearTimeout(handle));
+  });
+
+  // Merge live events with range-loaded historical events (deduped by id) so live churn never erases past candles.
+  const allEvents = createMemo(() => {
+    const live = whaleEvents();
+    const hist = whaleHistoryEvents();
+    if (hist.length === 0) return live;
+    if (live.length === 0) return hist;
+    const seen = new Set<string>();
+    const merged = [];
+    for (const e of live) {
+      seen.add(e.id);
+      merged.push(e);
+    }
+    for (const e of hist) {
+      if (!seen.has(e.id)) {
+        seen.add(e.id);
+        merged.push(e);
+      }
+    }
+    return merged;
+  });
+
   const packed = createMemo((): { items: ChartWhaleItem[]; flat: Float64Array } => {
     if (!props.marks) return { items: [], flat: new Float64Array(0) };
     const s = settings();
     const anchorPrice = lastPrice(props.panel.id)?.price;
-    const base = clusterForChart(whaleEvents(), {
+    const base = clusterForChart(allEvents(), {
       market: market(),
       coin: coin(),
       scope: s.scope,
@@ -155,6 +208,7 @@ export default function WhaleChart(props: WhaleChartProps) {
       liveSince: liveSince(),
       ripples: s.ripples,
       reducedMotion: reducedMotion(),
+      visibleRange: props.range ?? null,
     });
     if (!s.hlLevels || props.replayAt !== null) return base;
     const pos = coinHlPositions();
@@ -165,7 +219,7 @@ export default function WhaleChart(props: WhaleChartProps) {
   const scriptFlow = createMemo((): Float64Array | undefined => {
     if (!props.script) return undefined;
     const s = settings();
-    return packWhaleFlow(whaleEvents(), {
+    return packWhaleFlow(allEvents(), {
       market: market(),
       coin: coin(),
       scope: s.scope,
@@ -415,6 +469,10 @@ export default function WhaleChart(props: WhaleChartProps) {
           </label>
           <div class="dim" style={{ 'font-size': '.6rem' }}>
             {packed().items.length} marks plotted ({coin()})
+            <Show when={whaleHistoryLoading()}> · {tl('loading history…')}</Show>
+            <Show when={!whaleHistoryLoading() && whaleHistoryOldest[coin()]}>
+              {(oldest) => <> · {tl('since')} {formatClock(oldest())}</>}
+            </Show>
           </div>
         </div>
       </Show>

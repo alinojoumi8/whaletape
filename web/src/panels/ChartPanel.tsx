@@ -1081,7 +1081,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   const tpoOn = (key: string) => tpoValue(props.panel.tpoSettings, key) === '1';
   createEffect(() => send({ t: 'paneWeights', id: sid, value: paneWeightsSent() }));
   createEffect(() => {
-    if (!lsOn()) return void setLsRange(null);
+    if (!lsOn() && !whalesOn() && !whaleScriptOn()) return void setLsRange(null);
     const ch = new MessageChannel();
     ch.port2.onmessage = (e: MessageEvent<{ from: number; to: number; axisX?: number } | null>) => setLsRange(e.data);
     send({ t: 'viewPort', id: sid, port: ch.port1 }, [ch.port1]);
@@ -2362,7 +2362,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
             <Heatmap sid={sid} panel={props.panel} gl={chart.gl} box={box} menu={heatMenu()} onMenu={setHeatMenu} finger={fingerCursor()} />
           </Show>
           <Show when={whalesOn() || whaleScriptOn()}>
-            <WhaleChart sid={sid} panel={props.panel} replayAt={replayAt()} hovered={legend()?.whale ?? null} box={box} menu={whaleMenu()} onMenu={setWhaleMenu} marks={whalesOn()} script={whaleScriptOn()} />
+            <WhaleChart sid={sid} panel={props.panel} replayAt={replayAt()} hovered={legend()?.whale ?? null} range={lsRange()} box={box} menu={whaleMenu()} onMenu={setWhaleMenu} marks={whalesOn()} script={whaleScriptOn()} />
           </Show>
           <Show when={hoveredCell()}>
             {(h) => (

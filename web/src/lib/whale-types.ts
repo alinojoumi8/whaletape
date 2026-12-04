@@ -18,7 +18,7 @@ export const ALL_WHALE_KINDS: readonly WhaleKind[] = WHALE_KINDS;
 const KNOWN_EXCHANGES = new Set<string>([
   'binance', 'bybit', 'okx', 'bitget', 'hyperliquid', 'kraken', 'lighter',
   'index', 'gate', 'htx', 'bitfinex', 'aster', 'deribit', 'coinbase',
-  'bitstamp', 'bingx', 'blofin',
+  'bitstamp', 'bingx', 'blofin', 'bitunix',
 ]);
 
 const EXTRA_VENUE_NAMES: Record<string, string> = {
@@ -38,6 +38,7 @@ const EXTRA_VENUE_NAMES: Record<string, string> = {
   bitstamp: 'Bitstamp',
   bingx: 'BingX',
   blofin: 'BloFin',
+  bitunix: 'Bitunix',
   gmx: 'GMX v2',
   drift: 'Drift',
   bitcoin: 'Bitcoin',

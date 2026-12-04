@@ -31,9 +31,9 @@ use crate::dns::Doh;
 const REST: [(&str, &[&str]); 21] = [
     // `depth`: the order book a DOM lays the stream's changes over. `fundingRate` and the
     // others' funding histories: what a backtest pays on a perpetual.
-    ("api.binance.com", &["/api/v3/klines", "/api/v3/ping", "/api/v3/depth"]),
-    ("data-api.binance.vision", &["/api/v3/klines", "/api/v3/ping", "/api/v3/depth"]),
-    ("fapi.binance.com", &["/fapi/v1/klines", "/fapi/v1/ping", "/fapi/v1/depth", "/fapi/v1/fundingRate"]),
+    ("api.binance.com", &["/api/v3/klines", "/api/v3/ping", "/api/v3/depth", "/api/v3/aggTrades"]),
+    ("data-api.binance.vision", &["/api/v3/klines", "/api/v3/ping", "/api/v3/depth", "/api/v3/aggTrades"]),
+    ("fapi.binance.com", &["/fapi/v1/klines", "/fapi/v1/ping", "/fapi/v1/depth", "/fapi/v1/fundingRate", "/fapi/v1/aggTrades"]),
     ("api.bybit.com", &["/v5/market/kline", "/v5/market/time", "/v5/market/funding/history"]),
     // `instruments`: the coins in a swap contract, which its sizes count.
     ("www.okx.com", &["/api/v5/market/candles", "/api/v5/market/history-candles", "/api/v5/public/instruments", "/api/v5/public/funding-rate-history"]),
@@ -300,6 +300,8 @@ mod tests {
         assert!(ok("https://www.okx.com/api/v5/market/history-candles?instId=BTC-USDT&bar=1H"));
         assert!(!ok("https://www.okx.com/api/v5/trade/order"));
         assert!(ok("https://fapi.binance.com/fapi/v1/depth?symbol=BTCUSDT&limit=1000"));
+        assert!(ok("https://fapi.binance.com/fapi/v1/aggTrades?symbol=BTCUSDT&limit=1000"));
+        assert!(ok("https://data-api.binance.vision/api/v3/aggTrades?symbol=BTCUSDT&limit=1000"));
         assert!(ok("https://open-api.bingx.com/openApi/swap/v3/quote/klines?symbol=BTC-USDT&interval=1h&limit=1000"));
         assert!(ok("https://openapi.blofin.com/api/v1/market/candles?instId=BTC-USDT&bar=1H&limit=1440"));
         assert!(!ok("https://openapi.blofin.com/api/v1/account/balance"), "nothing of an account's");

@@ -7,8 +7,8 @@ import type { WhaleEvent } from './whale-types';
 
 const DB_NAME = 'tradoor-whales';
 const STORE = 'events';
-const MAX_EVENTS = 5_000;
-const RETENTION_MS = 24 * 60 * 60_000;
+const MAX_EVENTS = 15_000;
+const RETENTION_MS = 7 * 24 * 60 * 60_000;
 const FLUSH_MS = 750;
 const BATCH_LIMIT = 24;
 

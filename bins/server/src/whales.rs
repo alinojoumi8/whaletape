@@ -43,8 +43,8 @@ const DEFAULT_COINS: [&str; 3] = ["BTC", "ETH", "SOL"];
 pub const CAPTURE_MIN_USD: f64 = 50_000.0;
 const SWEEP_WINDOW_MS: i64 = 220;
 const SWEEP_MAX_WINDOW_MS: i64 = 1_500;
-/// Rolling history retention: 48 hours.
-const KEPT_MS: i64 = 48 * 3_600_000;
+/// Rolling history retention: 7 days.
+const KEPT_MS: i64 = 7 * 24 * 3_600_000;
 /// Batched DB write cadence: at most one `UNNEST` insert per second.
 const WRITE_FLUSH: Duration = Duration::from_secs(1);
 const SWEEP_TICK: Duration = Duration::from_millis(150);
@@ -55,8 +55,8 @@ const LIQ_MARKET_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 /// Pre-compressed query cache TTL for `GET /api/whales`.
 const QUERY_FRESH: Duration = Duration::from_secs(2);
 const MAX_CACHE_KEYS: usize = 64;
-const MAX_QUERY_LIMIT: i64 = 500;
-const DEFAULT_QUERY_LIMIT: i64 = 200;
+const MAX_QUERY_LIMIT: i64 = 2_000;
+const DEFAULT_QUERY_LIMIT: i64 = 300;
 const MAX_PENDING_ROWS: usize = 4_096;
 
 /// Hard server-side Telegram whale alert safeguards.
@@ -917,7 +917,7 @@ async fn trim_old(pool: &deadpool_postgres::Pool) -> anyhow::Result<()> {
     let cutoff = now_ms() - KEPT_MS;
     let gone = client.execute("DELETE FROM whale_event WHERE at < $1", &[&cutoff]).await?;
     if gone > 0 {
-        tracing::debug!(rows = gone, "trimmed whale events older than 48h");
+        tracing::debug!(rows = gone, "trimmed whale events older than 7d");
     }
     Ok(())
 }
@@ -1137,9 +1137,10 @@ pub struct WhalesQuery {
     pub min_usd: Option<f64>,
     pub limit: Option<i64>,
     pub since: Option<i64>,
+    pub until: Option<i64>,
 }
 
-/// `GET /api/whales?coin=&market=&minUsd=&limit=&since=`
+/// `GET /api/whales?coin=&market=&minUsd=&limit=&since=&until=`
 /// Pre-compressed and cached for `QUERY_FRESH` (2s) on default history loads.
 pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<WhalesQuery>) -> ApiResult<Response> {
     let Some(whales) = state.whales.as_ref() else {
@@ -1161,11 +1162,16 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(q): Q
     if !(min_usd.is_finite() && min_usd >= 0.0) {
         return Err(ApiError::bad_request("minUsd must be a non-negative number"));
     }
+    if let (Some(since), Some(until)) = (q.since, q.until) {
+        if since > until {
+            return Err(ApiError::bad_request("since must be <= until"));
+        }
+    }
     let limit = q.limit.unwrap_or(DEFAULT_QUERY_LIMIT).clamp(1, MAX_QUERY_LIMIT);
 
-    // Cache requests without an explicit `since` cursor using pre-compressed `Answer`
+    // Cache requests without explicit `since`/`until` cursors using pre-compressed `Answer`
     // and per-key singleflight so misses on different coins execute concurrently.
-    if q.since.is_none() {
+    if q.since.is_none() && q.until.is_none() {
         let cache_key = format!(
             "{}|{}|{}|{}",
             coin.as_deref().unwrap_or(""),
@@ -1181,16 +1187,17 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(q): Q
         if let Some(hit) = whales.cached_answer(&cache_key) {
             return Ok(hit.send(&headers));
         }
-        let body = query_events(&state, whales, coin.as_deref(), market.as_deref(), min_usd, limit, None).await?;
+        let body = query_events(&state, whales, coin.as_deref(), market.as_deref(), min_usd, limit, None, None).await?;
         let ans = Answer::new(body.to_string().into_bytes());
         whales.store_answer(cache_key, ans.clone());
         return Ok(ans.send(&headers));
     }
 
-    let body = query_events(&state, whales, coin.as_deref(), market.as_deref(), min_usd, limit, q.since).await?;
+    let body = query_events(&state, whales, coin.as_deref(), market.as_deref(), min_usd, limit, q.since, q.until).await?;
     Ok(Json(body).into_response())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn query_events(
     state: &AppState,
     whales: &Whales,
@@ -1199,6 +1206,7 @@ async fn query_events(
     min_usd: f64,
     limit: i64,
     since: Option<i64>,
+    until: Option<i64>,
 ) -> ApiResult<Value> {
     let now = now_ms();
     let since_at = since.unwrap_or(now - KEPT_MS);
@@ -1208,14 +1216,26 @@ async fn query_events(
             "SELECT event_key, at, coin, market, venue, market_kind, kind, side, price, end_price, qty, usd, prints, label, wallet
              FROM whale_event
              WHERE at >= $1
+               AND ($6::bigint IS NULL OR at <= $6)
                AND usd >= $2
                AND ($3::text IS NULL OR coin = $3 OR ($3 IN ('BTC', 'ETH') AND kind = 'onchain_flow' AND coin IN ('USDT', 'USDC')))
                AND ($4::text IS NULL OR market = $4)
              ORDER BY at DESC, id DESC
              LIMIT $5",
-            &[&since_at, &min_usd, &coin, &market, &limit],
+            &[&since_at, &min_usd, &coin, &market, &limit, &until],
         )
         .await?;
+    let oldest_at: Option<i64> = client
+        .query_opt(
+            "SELECT min(at) FROM whale_event
+             WHERE ($1::text IS NULL OR coin = $1 OR ($1 IN ('BTC', 'ETH') AND kind = 'onchain_flow' AND coin IN ('USDT', 'USDC')))
+               AND ($2::text IS NULL OR market = $2)",
+            &[&coin, &market],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r.get::<_, Option<i64>>(0));
     let events: Vec<WhaleEventRow> = rows
         .iter()
         .map(|r| {
@@ -1242,6 +1262,7 @@ async fn query_events(
     Ok(json!({
         "tracked": true,
         "now": now,
+        "oldestAt": oldest_at,
         "coins": whales.tracked_coins(),
         "venues": whales.hub.venue_states(),
         "events": events,
@@ -1665,5 +1686,20 @@ mod tests {
         // With 7 slots: defaults (3) + watched (DOGE, SUI, ZCOIN) + remaining flow slot (AVAX).
         let picked_with_flow = select_watched_coins(&flow, &watches, 7);
         assert_eq!(picked_with_flow, vec!["BTC", "ETH", "SOL", "DOGE", "SUI", "ZCOIN", "AVAX"]);
+    }
+
+    #[test]
+    fn whales_query_supports_until_range_and_7d_retention() {
+        let q: WhalesQuery = serde_json::from_str(
+            r#"{"coin":"BTC","minUsd":250000,"limit":1500,"since":1700000000000,"until":1700086400000}"#,
+        )
+        .unwrap();
+        assert_eq!(q.coin.as_deref(), Some("BTC"));
+        assert_eq!(q.min_usd, Some(250_000.0));
+        assert_eq!(q.limit, Some(1_500));
+        assert_eq!(q.since, Some(1_700_000_000_000));
+        assert_eq!(q.until, Some(1_700_086_400_000));
+        assert_eq!(KEPT_MS, 7 * 24 * 3_600_000);
+        assert!(MAX_QUERY_LIMIT >= 1_500);
     }
 }
