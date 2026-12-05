@@ -193,6 +193,9 @@ struct Cli {
     /// Minimum consensus trap_risk probability (0..1) that triggers a trap warning alert.
     #[arg(long, env = "TRADOOR_DECISION_TRAP_MIN_P")]
     decision_trap_min_p: Option<f64>,
+    /// Optional bearer/admin token required to change System-1 decision mode via HTTP PATCH (never logged).
+    #[arg(long, env = "TRADOOR_DECISION_ADMIN_TOKEN", default_value = "", hide_env_values = true)]
+    decision_admin_token: String,
 }
 
 #[derive(Subcommand)]
@@ -404,6 +407,7 @@ async fn main() -> anyhow::Result<()> {
                 openai_base_url: cli.openai_base_url.clone(),
                 alert_min_p: cli.decision_alert_min_p,
                 trap_min_p: cli.decision_trap_min_p,
+                admin_token: cli.decision_admin_token.clone(),
             };
             let decisions = decisions::DecisionRouter::start(&decision_inputs, &doh)?;
             let confluence_alerts = whale_alerts::ConfluenceAlerts::new(cli.confluence_cooldown_min);

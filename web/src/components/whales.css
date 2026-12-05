@@ -1014,3 +1014,48 @@
   outline: none;
   border-color: var(--primary);
 }
+.wh-eval-note {
+  padding: 3px 5px;
+  border-radius: 2px;
+  font-size: .58rem;
+  line-height: 1.35;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.wh-eval-tbl {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: .58rem;
+  table-layout: fixed;
+}
+.wh-eval-tbl th,
+.wh-eval-tbl td {
+  padding: 2px 3px;
+  text-align: right;
+  border-bottom: 1px solid color-mix(in oklab, var(--border) 60%, transparent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wh-eval-tbl th {
+  color: var(--dim);
+  font-weight: 600;
+  font-size: .54rem;
+  text-transform: uppercase;
+}
+.wh-eval-tbl th:first-child,
+.wh-eval-tbl td:first-child {
+  text-align: left;
+  width: 20%;
+}
+.wh-eval-tbl th:last-child,
+.wh-eval-tbl td:last-child {
+  width: 28%;
+}
+.wh-eval-eng {
+  font-weight: 700;
+  color: var(--text);
+}
+.wh-eval-tbl td.bull { color: var(--bull); font-weight: 600; }
+.wh-eval-tbl td.bear { color: var(--bear); font-weight: 600; }

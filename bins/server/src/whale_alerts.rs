@@ -1111,7 +1111,7 @@ fn telegram_help_text(state: &AppState, chat_provider: Option<LlmProvider>) -> S
          /scan [15m|1h|4h] — Rank all watched coins\n\
          /levels [COIN] — Whale VWAPs, walls, OI buildup & standing liq magnets\n\
          /watch [COIN] [250k|500k|1m|off] — View or edit alert coins\n\
-         /eval [24h|72h|test COIN|mode shadow|gate] — System-1 Jev vs OpenAI bake-off\n\
+         /eval [24h|72h|test COIN|mode shadow|gate] — System-1 scorecard & bake-off (alias: /stats)\n\
          /model [auto|claude|openai|openrouter|venice] — Switch AI model\n\
          /clear — Reset chat memory\n\
          /help — Show this menu\n\
@@ -1267,6 +1267,7 @@ pub fn format_telegram_brief(brief: &Value) -> String {
     lines.join("\n")
 }
 
+#[cfg(test)]
 pub fn format_telegram_scan(scan: &Value) -> String {
     format_telegram_scan_with_tags(scan, None)
 }
@@ -1708,7 +1709,7 @@ pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, r
             }
             "/model" | "/provider" => handle_telegram_model(state, chat_id, args),
             "/watch" | "/watches" => handle_telegram_watch(state, owner, args).await,
-            "/eval" | "/decisions" => handle_telegram_eval(state, chat_id, &snap.last_coin, args).await,
+            "/eval" | "/decisions" | "/stats" => handle_telegram_eval(state, chat_id, &snap.last_coin, args).await,
             "/scan" => {
                 let w_min = args
                     .split_whitespace()

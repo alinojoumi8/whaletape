@@ -116,6 +116,7 @@ pub struct DecisionEnvInputs {
     pub openai_base_url: String,
     pub alert_min_p: Option<f64>,
     pub trap_min_p: Option<f64>,
+    pub admin_token: String,
 }
 
 #[derive(Clone, Debug)]
@@ -187,7 +188,15 @@ pub struct DecisionRouter {
     mode: RwLock<DecisionMode>,
     alert_min_p: f64,
     trap_min_p: f64,
+    admin_token: Option<String>,
     latest: Mutex<HashMap<String, DecisionBundle>>,
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn non_empty<'a>(primary: &'a str, fallback: &'a str) -> &'a str {
@@ -269,6 +278,11 @@ impl DecisionRouter {
             tracing::info!("system-1 decision router inactive (no Jev or OpenAI key)");
         }
 
+        let admin_token = {
+            let t = inp.admin_token.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
+
         Ok(Arc::new(Self {
             http,
             jev,
@@ -276,6 +290,7 @@ impl DecisionRouter {
             mode: RwLock::new(mode),
             alert_min_p,
             trap_min_p,
+            admin_token,
             latest: Mutex::new(HashMap::new()),
         }))
     }
@@ -307,12 +322,25 @@ impl DecisionRouter {
         effective
     }
 
+    pub fn has_admin_token(&self) -> bool {
+        self.admin_token.is_some()
+    }
+
+    pub fn verify_admin_token(&self, provided: Option<&str>) -> bool {
+        match (&self.admin_token, provided) {
+            (Some(expected), Some(got)) => ct_eq(expected, got.trim()),
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+    }
+
     pub fn status_json(&self) -> Value {
         json!({
             "configured": self.is_configured(),
             "mode": self.mode().as_str(),
             "alertMinP": self.alert_min_p,
             "trapMinP": self.trap_min_p,
+            "adminTokenProtected": self.admin_token.is_some(),
             "jev": {
                 "configured": self.jev.is_some(),
                 "model": self.jev.as_ref().map(|c| c.model.as_str()).unwrap_or(DEFAULT_JEV_MODEL),
@@ -986,30 +1014,34 @@ pub async fn record_decision_eval(
     }
 }
 
-/// Backfill realized +15m, +1h, and +4h outcomes for ungraded rows using live mark prices.
+/// Backfill realized +15m, +1h, +4h, +24h outcomes and rolling 24h MFE/MAE price extremes.
 pub async fn grade_pending_outcomes(state: &AppState) -> usize {
     let Ok(client) = state.work.get().await else { return 0 };
     let now = now_ms();
     let cut_15m = now - 15 * 60_000;
     let cut_1h = now - 60 * 60_000;
     let cut_4h = now - 4 * 60 * 60_000;
-    // Ignore rows older than 36h so stale gaps don't distort returns with far-future prices.
-    let min_at = now - 36 * 60 * 60_000;
+    let cut_24h = now - 24 * 60 * 60_000;
+    // Ignore rows older than 48h so stale gaps don't distort returns with far-future prices.
+    let min_at = now - 48 * 60 * 60_000;
 
     let Ok(rows) = client
         .query(
             "SELECT id, coin, at, price_t0,
                     graded_15m_at IS NULL AND at <= $1 AS need_15m,
                     graded_1h_at  IS NULL AND at <= $2 AS need_1h,
-                    graded_4h_at  IS NULL AND at <= $3 AS need_4h
+                    graded_4h_at  IS NULL AND at <= $3 AS need_4h,
+                    graded_24h_at IS NULL AND at <= $4 AS need_24h
              FROM whale_decision_eval
-             WHERE at >= $4
-               AND ((graded_15m_at IS NULL AND at <= $1)
+             WHERE at >= $5
+               AND (at >= $4
+                 OR (graded_15m_at IS NULL AND at <= $1)
                  OR (graded_1h_at  IS NULL AND at <= $2)
-                 OR (graded_4h_at  IS NULL AND at <= $3))
+                 OR (graded_4h_at  IS NULL AND at <= $3)
+                 OR (graded_24h_at IS NULL AND at <= $4))
              ORDER BY at ASC
-             LIMIT 120",
-            &[&cut_15m, &cut_1h, &cut_4h, &min_at],
+             LIMIT 200",
+            &[&cut_15m, &cut_1h, &cut_4h, &cut_24h, &min_at],
         )
         .await
     else {
@@ -1031,6 +1063,7 @@ pub async fn grade_pending_outcomes(state: &AppState) -> usize {
         let need_15m: bool = row.get(4);
         let need_1h: bool = row.get(5);
         let need_4h: bool = row.get(6);
+        let need_24h: bool = row.get(7);
         if !p0.is_finite() || p0 <= 0.0 {
             continue;
         }
@@ -1047,6 +1080,19 @@ pub async fn grade_pending_outcomes(state: &AppState) -> usize {
 
         let ret_pct = ((current_px - p0) / p0) * 100.0;
         let age_ms = now - at;
+
+        // Track rolling 24h high/low price excursion (MFE/MAE) on every 5m tick while inside 24h.
+        if age_ms >= 0 && age_ms <= 24 * 60 * 60_000 {
+            let _ = client
+                .execute(
+                    "UPDATE whale_decision_eval
+                     SET max_price_24h = GREATEST(COALESCE(max_price_24h, price_t0), $2),
+                         min_price_24h = LEAST(COALESCE(min_price_24h, price_t0), $2)
+                     WHERE id = $1",
+                    &[&id, &current_px],
+                )
+                .await;
+        }
 
         // Only grade each horizon while within a sensible lag window so a multi-hour downtime
         // doesn't label a 5h-old price as a "15m return".
@@ -1072,6 +1118,21 @@ pub async fn grade_pending_outcomes(state: &AppState) -> usize {
             let _ = client
                 .execute(
                     "UPDATE whale_decision_eval SET price_4h = $2, ret_4h_pct = $3, graded_4h_at = $4 WHERE id = $1",
+                    &[&id, &current_px, &ret_pct, &now],
+                )
+                .await;
+            graded += 1;
+        }
+        if need_24h && age_ms <= 30 * 60 * 60_000 {
+            let _ = client
+                .execute(
+                    "UPDATE whale_decision_eval
+                     SET price_24h = $2,
+                         ret_24h_pct = $3,
+                         graded_24h_at = $4,
+                         max_price_24h = GREATEST(COALESCE(max_price_24h, price_t0), $2),
+                         min_price_24h = LEAST(COALESCE(min_price_24h, price_t0), $2)
+                     WHERE id = $1",
                     &[&id, &current_px, &ret_pct, &now],
                 )
                 .await;
@@ -1150,6 +1211,9 @@ pub struct EvalRow {
     pub ret_15m_pct: Option<f64>,
     pub ret_1h_pct: Option<f64>,
     pub ret_4h_pct: Option<f64>,
+    pub ret_24h_pct: Option<f64>,
+    pub max_price_24h: Option<f64>,
+    pub min_price_24h: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1167,6 +1231,11 @@ pub struct EngineStats {
     pub brier_1h: Option<f64>,
     pub graded_4h: usize,
     pub hit_rate_4h: Option<f64>,
+    pub graded_24h: usize,
+    pub hit_rate_24h: Option<f64>,
+    pub avg_signed_ret_24h_pct: Option<f64>,
+    pub avg_mfe_pct: Option<f64>,
+    pub avg_mae_pct: Option<f64>,
     pub high_conf_1h_n: usize,
     pub high_conf_hit_rate_1h: Option<f64>,
     pub trap_flagged_1h_n: usize,
@@ -1193,6 +1262,23 @@ fn signed_return(bias: &str, ret_pct: f64) -> Option<f64> {
     match bias {
         "bullish" => Some(ret_pct),
         "bearish" => Some(-ret_pct),
+        _ => None,
+    }
+}
+
+/// Compute directional Maximum Favorable Excursion (`>= 0`) and Maximum Adverse Excursion (`<= 0`)
+/// as percentages of `price_t0` from rolling `[min_px, max_px]`.
+pub fn directional_mfe_mae(bias: &str, price_t0: f64, max_px: Option<f64>, min_px: Option<f64>) -> Option<(f64, f64)> {
+    if !(price_t0.is_finite() && price_t0 > 0.0) {
+        return None;
+    }
+    let hi = max_px.filter(|v| v.is_finite() && *v > 0.0)?;
+    let lo = min_px.filter(|v| v.is_finite() && *v > 0.0)?;
+    let up = ((hi - price_t0) / price_t0) * 100.0;
+    let dn = ((lo - price_t0) / price_t0) * 100.0;
+    match bias {
+        "bullish" => Some((up.max(0.0), dn.min(0.0))),
+        "bearish" => Some(((-dn).max(0.0), (-up).min(0.0))),
         _ => None,
     }
 }
@@ -1228,6 +1314,12 @@ struct Acc {
     brier1h_n: usize,
     n4h: usize,
     hits4h: usize,
+    n24h: usize,
+    hits24h: usize,
+    sum_ret24h: f64,
+    excursion_n: usize,
+    sum_mfe: f64,
+    sum_mae: f64,
     hc1h_n: usize,
     hc1h_hits: usize,
     trap1h_n: usize,
@@ -1252,6 +1344,12 @@ impl Acc {
             brier1h_n: 0,
             n4h: 0,
             hits4h: 0,
+            n24h: 0,
+            hits24h: 0,
+            sum_ret24h: 0.0,
+            excursion_n: 0,
+            sum_mfe: 0.0,
+            sum_mae: 0.0,
             hc1h_n: 0,
             hc1h_hits: 0,
             trap1h_n: 0,
@@ -1268,9 +1366,13 @@ impl Acc {
         trap_p: Option<f64>,
         det_bias: &str,
         latency_ms: Option<i32>,
+        price_t0: f64,
         ret_15m: Option<f64>,
         ret_1h: Option<f64>,
         ret_4h: Option<f64>,
+        ret_24h: Option<f64>,
+        max_px_24h: Option<f64>,
+        min_px_24h: Option<f64>,
     ) {
         self.calls += 1;
         if let Some(ms) = latency_ms {
@@ -1327,6 +1429,18 @@ impl Acc {
                 self.hits4h += 1;
             }
         }
+        if let Some(sr) = ret_24h.and_then(|r| signed_return(bias, r)) {
+            self.n24h += 1;
+            self.sum_ret24h += sr;
+            if sr > 0.0 {
+                self.hits24h += 1;
+            }
+        }
+        if let Some((mfe, mae)) = directional_mfe_mae(bias, price_t0, max_px_24h, min_px_24h) {
+            self.excursion_n += 1;
+            self.sum_mfe += mfe;
+            self.sum_mae += mae;
+        }
     }
 
     fn finish(mut self) -> EngineStats {
@@ -1343,6 +1457,11 @@ impl Acc {
             brier_1h: (self.brier1h_n > 0).then(|| self.brier1h_sum / self.brier1h_n as f64),
             graded_4h: self.n4h,
             hit_rate_4h: (self.n4h > 0).then(|| self.hits4h as f64 / self.n4h as f64),
+            graded_24h: self.n24h,
+            hit_rate_24h: (self.n24h > 0).then(|| self.hits24h as f64 / self.n24h as f64),
+            avg_signed_ret_24h_pct: (self.n24h > 0).then(|| self.sum_ret24h / self.n24h as f64),
+            avg_mfe_pct: (self.excursion_n > 0).then(|| self.sum_mfe / self.excursion_n as f64),
+            avg_mae_pct: (self.excursion_n > 0).then(|| self.sum_mae / self.excursion_n as f64),
             high_conf_1h_n: self.hc1h_n,
             high_conf_hit_rate_1h: (self.hc1h_n > 0).then(|| self.hc1h_hits as f64 / self.hc1h_n as f64),
             trap_flagged_1h_n: self.trap1h_n,
@@ -1373,17 +1492,56 @@ pub fn compute_eval_report(rows: &[EvalRow], hours: i64) -> EvalReport {
                 agreed_n += 1;
             }
         }
-        det.push(&r.det_bias, None, None, &r.det_bias, None, r.ret_15m_pct, r.ret_1h_pct, r.ret_4h_pct);
+        det.push(
+            &r.det_bias,
+            None,
+            None,
+            &r.det_bias,
+            None,
+            r.price_t0,
+            r.ret_15m_pct,
+            r.ret_1h_pct,
+            r.ret_4h_pct,
+            r.ret_24h_pct,
+            r.max_price_24h,
+            r.min_price_24h,
+        );
 
         if r.jev_ok {
             let b = r.jev_bias.as_deref().unwrap_or("wait");
             let p = dir_prob(b, r.jev_bull_p, r.jev_bear_p);
-            jev.push(b, p, r.jev_trap_p, &r.det_bias, r.jev_ms, r.ret_15m_pct, r.ret_1h_pct, r.ret_4h_pct);
+            jev.push(
+                b,
+                p,
+                r.jev_trap_p,
+                &r.det_bias,
+                r.jev_ms,
+                r.price_t0,
+                r.ret_15m_pct,
+                r.ret_1h_pct,
+                r.ret_4h_pct,
+                r.ret_24h_pct,
+                r.max_price_24h,
+                r.min_price_24h,
+            );
         }
         if r.oai_ok {
             let b = r.oai_bias.as_deref().unwrap_or("wait");
             let p = dir_prob(b, r.oai_bull_p, r.oai_bear_p);
-            oai.push(b, p, r.oai_trap_p, &r.det_bias, r.oai_ms, r.ret_15m_pct, r.ret_1h_pct, r.ret_4h_pct);
+            oai.push(
+                b,
+                p,
+                r.oai_trap_p,
+                &r.det_bias,
+                r.oai_ms,
+                r.price_t0,
+                r.ret_15m_pct,
+                r.ret_1h_pct,
+                r.ret_4h_pct,
+                r.ret_24h_pct,
+                r.max_price_24h,
+                r.min_price_24h,
+            );
         }
         if let Some(cb) = r.consensus_bias.as_deref() {
             let p = dir_prob(cb, r.consensus_bull_p, r.consensus_bear_p);
@@ -1391,9 +1549,35 @@ pub fn compute_eval_report(rows: &[EvalRow], hours: i64) -> EvalReport {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
             };
-            cons_all.push(cb, p, r.consensus_trap_p, &r.det_bias, max_lat, r.ret_15m_pct, r.ret_1h_pct, r.ret_4h_pct);
+            cons_all.push(
+                cb,
+                p,
+                r.consensus_trap_p,
+                &r.det_bias,
+                max_lat,
+                r.price_t0,
+                r.ret_15m_pct,
+                r.ret_1h_pct,
+                r.ret_4h_pct,
+                r.ret_24h_pct,
+                r.max_price_24h,
+                r.min_price_24h,
+            );
             if r.models_agreed == Some(true) {
-                cons_agreed.push(cb, p, r.consensus_trap_p, &r.det_bias, max_lat, r.ret_15m_pct, r.ret_1h_pct, r.ret_4h_pct);
+                cons_agreed.push(
+                    cb,
+                    p,
+                    r.consensus_trap_p,
+                    &r.det_bias,
+                    max_lat,
+                    r.price_t0,
+                    r.ret_15m_pct,
+                    r.ret_1h_pct,
+                    r.ret_4h_pct,
+                    r.ret_24h_pct,
+                    r.max_price_24h,
+                    r.min_price_24h,
+                );
             }
         }
     }
@@ -1426,7 +1610,8 @@ pub async fn load_eval_rows(
                         jev_ok, jev_ms, jev_alert_p, jev_bias, jev_bull_p, jev_bear_p, jev_trap_p,
                         oai_ok, oai_ms, oai_alert_p, oai_bias, oai_bull_p, oai_bear_p, oai_trap_p,
                         consensus_alert_p, consensus_archetype, consensus_bias, consensus_bull_p, consensus_bear_p, consensus_trap_p,
-                        models_agreed, gate_passed, ret_15m_pct, ret_1h_pct, ret_4h_pct
+                        models_agreed, gate_passed, ret_15m_pct, ret_1h_pct, ret_4h_pct,
+                        ret_24h_pct, max_price_24h, min_price_24h
                  FROM whale_decision_eval
                  WHERE at >= $1 AND coin = $2
                  ORDER BY at DESC
@@ -1441,7 +1626,8 @@ pub async fn load_eval_rows(
                         jev_ok, jev_ms, jev_alert_p, jev_bias, jev_bull_p, jev_bear_p, jev_trap_p,
                         oai_ok, oai_ms, oai_alert_p, oai_bias, oai_bull_p, oai_bear_p, oai_trap_p,
                         consensus_alert_p, consensus_archetype, consensus_bias, consensus_bull_p, consensus_bear_p, consensus_trap_p,
-                        models_agreed, gate_passed, ret_15m_pct, ret_1h_pct, ret_4h_pct
+                        models_agreed, gate_passed, ret_15m_pct, ret_1h_pct, ret_4h_pct,
+                        ret_24h_pct, max_price_24h, min_price_24h
                  FROM whale_decision_eval
                  WHERE at >= $1
                  ORDER BY at DESC
@@ -1485,6 +1671,9 @@ pub async fn load_eval_rows(
             ret_15m_pct: r.get(28),
             ret_1h_pct: r.get(29),
             ret_4h_pct: r.get(30),
+            ret_24h_pct: r.get(31),
+            max_price_24h: r.get(32),
+            min_price_24h: r.get(33),
         })
         .collect())
 }
@@ -1520,8 +1709,17 @@ pub fn format_telegram_eval_report(report: &EvalReport, mode: DecisionMode, jev_
     }
 
     let fmt_eng = |name: &str, s: &EngineStats| -> String {
+        let exc = match (s.avg_mfe_pct, s.avg_mae_pct) {
+            (Some(mfe), Some(mae)) => format!(" | MFE/MAE {mfe:+.2}%/{mae:+.2}%"),
+            _ => String::new(),
+        };
+        let d24 = if s.graded_24h > 0 {
+            format!(" | 24h {} (n={})", pct(s.hit_rate_24h), s.graded_24h)
+        } else {
+            String::new()
+        };
         format!(
-            "• {name}: dir={} | 15m {} ({}, n={}) | 1h {} ({}, brier {}, n={}) | lat {}",
+            "• {name}: dir={} | 15m {} ({}, n={}) | 1h {} ({}, brier {}, n={}){d24}{exc} | lat {}",
             s.directional_calls,
             pct(s.hit_rate_15m),
             ret(s.avg_signed_ret_15m_pct),
@@ -1586,6 +1784,11 @@ pub async fn get_eval(State(state): State<AppState>, Query(q): Query<EvalQuery>)
         .iter()
         .take(20)
         .map(|r| {
+            let mfe_mae = r
+                .consensus_bias
+                .as_deref()
+                .and_then(|b| directional_mfe_mae(b, r.price_t0, r.max_price_24h, r.min_price_24h))
+                .or_else(|| directional_mfe_mae(&r.det_bias, r.price_t0, r.max_price_24h, r.min_price_24h));
             json!({
                 "at": r.at,
                 "coin": r.coin,
@@ -1606,6 +1809,9 @@ pub async fn get_eval(State(state): State<AppState>, Query(q): Query<EvalQuery>)
                 "ret15mPct": r.ret_15m_pct,
                 "ret1hPct": r.ret_1h_pct,
                 "ret4hPct": r.ret_4h_pct,
+                "ret24hPct": r.ret_24h_pct,
+                "mfePct": mfe_mae.map(|(mfe, _)| mfe),
+                "maePct": mfe_mae.map(|(_, mae)| mae),
             })
         })
         .collect();
@@ -1679,8 +1885,60 @@ pub struct SetModeBody {
     pub mode: String,
 }
 
+fn extract_bearer_or_admin_token(headers: &HeaderMap) -> Option<&str> {
+    if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(tok) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) {
+            let t = tok.trim();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+    }
+    headers
+        .get("x-admin-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_proxied_request(headers: &HeaderMap) -> bool {
+    headers.contains_key("cf-connecting-ip")
+        || headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-real-ip")
+}
+
 /// `PATCH /api/whales/decisions/mode` — live switch between `shadow`, `gate`, `jev`, `openai`, `off`.
-pub async fn patch_mode(State(state): State<AppState>, Json(body): Json<SetModeBody>) -> ApiResult<Json<Value>> {
+/// Guarded:
+/// - If `TRADOOR_DECISION_ADMIN_TOKEN` is set, requires matching `Authorization: Bearer <token>` or `X-Admin-Token`.
+/// - Otherwise requires valid `X-Tradoor-Owner` and, on proxied/public deployments (Cloudflare/nginx),
+///   requires that owner to be linked to Telegram/Discord/Push notifications.
+pub async fn patch_mode(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SetModeBody>,
+) -> ApiResult<Json<Value>> {
+    if state.decisions.has_admin_token() {
+        if !state.decisions.verify_admin_token(extract_bearer_or_admin_token(&headers)) {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "valid TRADOOR_DECISION_ADMIN_TOKEN bearer token required".into(),
+            ));
+        }
+    } else {
+        let own = crate::api::owner(&headers)?;
+        if is_proxied_request(&headers) {
+            let linked = match &state.notify {
+                Some(n) => n.linked(&own).await.unwrap_or(false),
+                None => false,
+            };
+            if !linked {
+                return Err(ApiError(
+                    StatusCode::FORBIDDEN,
+                    "link Telegram/Discord in Settings or configure TRADOOR_DECISION_ADMIN_TOKEN to change decision mode remotely".into(),
+                ));
+            }
+        }
+    }
     let Some(mode) = DecisionMode::parse(&body.mode) else {
         return Err(ApiError::bad_request("mode must be shadow, gate, jev, openai, or off"));
     };
@@ -1847,6 +2105,9 @@ mod tests {
                 ret_15m_pct: Some(0.60),
                 ret_1h_pct: Some(1.20),
                 ret_4h_pct: Some(2.00),
+                ret_24h_pct: Some(3.50),
+                max_price_24h: Some(52_000.0),
+                min_price_24h: Some(49_500.0),
             },
             EvalRow {
                 at: 2000,
@@ -1880,16 +2141,28 @@ mod tests {
                 ret_15m_pct: Some(-0.40),
                 ret_1h_pct: Some(-0.90),
                 ret_4h_pct: Some(-1.50),
+                ret_24h_pct: Some(-2.00),
+                max_price_24h: Some(1515.0),
+                min_price_24h: Some(1440.0),
             },
         ];
         let rep = compute_eval_report(&rows, 72);
         assert_eq!(rep.total_rows, 2);
         assert_eq!(rep.agreement_rate, Some(0.5));
         assert_eq!(rep.jev.hit_rate_1h, Some(1.0));
+        assert_eq!(rep.jev.hit_rate_24h, Some(1.0));
+        assert!((rep.jev.avg_mfe_pct.unwrap() - 4.0).abs() < 1e-6);
+        assert!((rep.jev.avg_mae_pct.unwrap() + 1.0).abs() < 1e-6);
         assert_eq!(rep.openai.hit_rate_1h, Some(0.5));
+        assert_eq!(rep.openai.hit_rate_24h, Some(0.5));
         assert_eq!(rep.consensus_agreed.hit_rate_1h, Some(1.0));
         assert_eq!(rep.jev.trap_precision_1h, Some(1.0));
         assert!(rep.jev.brier_1h.unwrap() < rep.openai.brier_1h.unwrap());
+
+        // Bearish MFE/MAE: drop is favorable (+), bounce is adverse (-).
+        let (mfe, mae) = directional_mfe_mae("bearish", 100.0, Some(103.0), Some(92.0)).unwrap();
+        assert!((mfe - 8.0).abs() < 1e-6);
+        assert!((mae + 3.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1898,5 +2171,24 @@ mod tests {
         let clean = redact_secrets(msg, &["ts_secret_123", "sk_oai_999"]);
         assert!(!clean.contains("ts_secret_123"));
         assert!(!clean.contains("sk_oai_999"));
+        assert!(ct_eq("abc123", "abc123"));
+        assert!(!ct_eq("abc123", "abc124"));
+        assert!(!ct_eq("abc", "abcd"));
+    }
+
+    /// Applies all embedded migrations (`V1..V58`) against a fresh or existing Postgres at
+    /// `DATABASE_URL` and verifies `whale_decision_eval` (including V58 +24h/MFE/MAE columns).
+    #[tokio::test]
+    #[ignore = "needs a Postgres at DATABASE_URL"]
+    async fn db_migrations_and_decision_eval_schema_apply_cleanly() {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let mut db = tradoor_store::Db::connect(&url).await.expect("connect db");
+        db.migrate().await.expect("apply all V1..V58 migrations");
+
+        let pool = deadpool_postgres::Config { url: Some(url), ..Default::default() }
+            .create_pool(Some(deadpool_postgres::Runtime::Tokio1), tokio_postgres::NoTls)
+            .expect("create pool");
+        let rows = load_eval_rows(&pool, 24, Some("ZZTEST")).await.expect("query whale_decision_eval with V58 columns");
+        assert!(rows.is_empty());
     }
 }

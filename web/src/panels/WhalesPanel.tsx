@@ -21,6 +21,7 @@ import { hlOrderTag } from '../lib/whale-detector';
 import {
   askWhaleAi,
   fetchConfluenceAlerts,
+  fetchDecisionEval,
   fetchWhaleAiStatus,
   fetchWhaleBrief,
   fetchWhaleBriefMarkdown,
@@ -29,8 +30,10 @@ import {
   fetchWhaleWatches,
   holdWhaleBook,
   holdWhaleCoin,
+  runDecisionTest,
   saveWhaleWatch,
   sendTestConfluenceAlert,
+  setDecisionMode,
   setWhaleAlertThreshold,
   whaleCoinOf,
   whaleEvents,
@@ -51,6 +54,9 @@ import {
   writeWhalePanel,
   type ActiveSlicerSignal,
   type ConfluenceAlertRecord,
+  type DecisionEngineStats,
+  type DecisionEvalResponse,
+  type DecisionMode,
   type HlWhaleOrder,
   type HlWhalePosition,
   type HlWhaleSnapshot,
@@ -71,7 +77,18 @@ const MIN_PRESETS = [25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 5_000
 const ALERT_PRESETS = [0, 250_000, 500_000, 1_000_000, 5_000_000] as const;
 const TG_PRESETS = [0, 100_000, 250_000, 500_000, 1_000_000, 5_000_000] as const;
 const CTX_WINDOWS = [15, 60, 240] as const;
+const EVAL_HOURS = [24, 72, 168] as const;
+const DECISION_MODES: readonly DecisionMode[] = ['shadow', 'gate', 'jev', 'openai', 'off'];
 const MAX_ROWS = 200;
+
+function fmtArchetype(raw: string | null | undefined): string {
+  if (!raw) return '—';
+  return raw
+    .split('_')
+    .filter(Boolean)
+    .map((w) => w[0]!.toUpperCase() + w.slice(1))
+    .join(' ');
+}
 
 const REGIME_LABELS: Record<string, string> = {
   long_buildup: 'Long Buildup',
@@ -161,6 +178,11 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
   const [aiErr, setAiErr] = createSignal('');
   const [testAlertMsg, setTestAlertMsg] = createSignal('');
   const [testAlertBusy, setTestAlertBusy] = createSignal(false);
+  const [aiTab, setAiTab] = createSignal<'chat' | 'eval'>('chat');
+  const [evalHours, setEvalHours] = createSignal<24 | 72 | 168>(72);
+  const [evalSnap, setEvalSnap] = createSignal<DecisionEvalResponse | null>(null);
+  const [evalBusy, setEvalBusy] = createSignal(false);
+  const [evalNote, setEvalNote] = createSignal('');
   const hlView = () => drawerView() === 'hl';
   const ctxView = () => drawerView() === 'ctx';
   const aiView = () => drawerView() === 'ai';
@@ -348,6 +370,58 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
       clearInterval(timer);
     });
   });
+
+  // Poll System-1 calibration scorecard when AI → Scorecard sub-tab is open.
+  const refreshEval = (hours = evalHours()) => {
+    void fetchDecisionEval(hours)
+      .then((res) => setEvalSnap(res))
+      .catch(() => {});
+  };
+  createEffect(() => {
+    if (!aiView() || aiTab() !== 'eval') return;
+    const h = evalHours();
+    let alive = true;
+    const load = () => {
+      void fetchDecisionEval(h)
+        .then((res) => {
+          if (alive) setEvalSnap(res);
+        })
+        .catch(() => {});
+    };
+    load();
+    const timer = setInterval(load, 30_000);
+    onCleanup(() => {
+      alive = false;
+      clearInterval(timer);
+    });
+  });
+
+  const handleRunBakeoff = async () => {
+    if (evalBusy()) return;
+    setEvalBusy(true);
+    setEvalNote('');
+    try {
+      const res = await runDecisionTest(coin(), ctxWin(), true);
+      setEvalNote(`${res.coin}: ${res.summary}`);
+      refreshEval();
+    } catch (e) {
+      setEvalNote(e instanceof Error ? e.message : 'Decision bake-off failed');
+    } finally {
+      setEvalBusy(false);
+    }
+  };
+
+  const handleChangeDecisionMode = async (next: DecisionMode) => {
+    setEvalNote('');
+    try {
+      const res = await setDecisionMode(next);
+      setAiStatus((prev) => (prev ? { ...prev, decisions: res.status } : prev));
+      setEvalSnap((prev) => (prev ? { ...prev, status: res.status } : prev));
+      setEvalNote(`Mode switched to ${res.mode.toUpperCase()}`);
+    } catch (e) {
+      setEvalNote(e instanceof Error ? e.message : 'Mode update failed');
+    }
+  };
 
   const submitAiQuestion = async (promptText: string, includeScan = false) => {
     const q = promptText.trim();
@@ -1369,15 +1443,18 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
                 </span>
               </div>
               <span class="wh-seg">
-                <For each={CTX_WINDOWS}>
-                  {(w) => (
-                    <button classList={{ on: ctxWin() === w }} onClick={() => setCtxWin(w)}>
-                      {w < 60 ? `${w}m` : `${w / 60}h`}
-                    </button>
-                  )}
-                </For>
+                <button classList={{ on: aiTab() === 'chat' }} onClick={() => setAiTab('chat')}>
+                  Chat
+                </button>
+                <button
+                  classList={{ on: aiTab() === 'eval' }}
+                  data-tip="Live System-1 calibration scorecard (hit rate, Brier score, MFE/MAE & mode)"
+                  onClick={() => setAiTab('eval')}
+                >
+                  Eval
+                </button>
               </span>
-              <Show when={aiTurns().length > 0}>
+              <Show when={aiTab() === 'chat' && aiTurns().length > 0}>
                 <button class="wh-hl-tab" onClick={() => setAiTurns([])}>
                   {tl('Clear')}
                 </button>
@@ -1386,6 +1463,179 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
                 {tl('Feed')}
               </button>
             </div>
+
+            <Show
+              when={aiTab() === 'chat'}
+              fallback={
+                <div class="wh-ai-thread">
+                  <div class="wh-ctx-card">
+                    <div class="wh-ctx-title">
+                      <span>System-1 Calibration</span>
+                      <span class="wh-seg">
+                        <For each={EVAL_HOURS}>
+                          {(h) => (
+                            <button classList={{ on: evalHours() === h }} onClick={() => setEvalHours(h)}>
+                              {h < 72 ? `${h}h` : `${h / 24}d`}
+                            </button>
+                          )}
+                        </For>
+                      </span>
+                    </div>
+                    <div class="wh-ctx-row" style={{ gap: '4px', 'flex-wrap': 'wrap' }}>
+                      <select
+                        class="wh-ai-select"
+                        aria-label="Decision gate mode"
+                        value={evalSnap()?.status.mode ?? aiStatus()?.decisions?.mode ?? 'shadow'}
+                        onChange={(e) => void handleChangeDecisionMode(e.currentTarget.value as DecisionMode)}
+                      >
+                        <For each={DECISION_MODES}>
+                          {(m) => <option value={m}>Mode: {m.toUpperCase()}</option>}
+                        </For>
+                      </select>
+                      <span class="wh-ctx-z" classList={{ bull: (evalSnap()?.status.jev.configured ?? aiStatus()?.decisions?.jev.configured) === true }}>
+                        Jev {(evalSnap()?.status.jev.configured ?? aiStatus()?.decisions?.jev.configured) ? '✓' : '—'}
+                      </span>
+                      <span class="wh-ctx-z" classList={{ bull: (evalSnap()?.status.openai.configured ?? aiStatus()?.decisions?.openai.configured) === true }}>
+                        Luna {(evalSnap()?.status.openai.configured ?? aiStatus()?.decisions?.openai.configured) ? '✓' : '—'}
+                      </span>
+                      <button
+                        class="wh-hl-tab on"
+                        style={{ 'margin-left': 'auto' }}
+                        disabled={evalBusy()}
+                        data-tip={`Run live side-by-side Jev vs OpenAI Luna bake-off on ${coin()} and log to calibration ledger`}
+                        onClick={() => void handleRunBakeoff()}
+                      >
+                        {evalBusy() ? 'Running…' : `Test ${coin()}`}
+                      </button>
+                    </div>
+                    <Show when={evalNote()}>
+                      {(n) => <div class="wh-eval-note">{n()}</div>}
+                    </Show>
+                    <Show
+                      when={evalSnap()?.report}
+                      fallback={<div class="dim" style={{ 'font-size': '.6rem' }}>Loading calibration ledger…</div>}
+                    >
+                      {(rep) => {
+                        const fmtPct = (v?: number | null) => (v != null ? `${Math.round(v * 100)}%` : '—');
+                        const fmtBrier = (v?: number | null) => (v != null ? v.toFixed(2) : '—');
+                        const fmtExc = (s: DecisionEngineStats) =>
+                          s.avgMfePct != null && s.avgMaePct != null
+                            ? `+${s.avgMfePct.toFixed(1)}/${s.avgMaePct.toFixed(1)}`
+                            : '—';
+                        const rows: readonly [string, DecisionEngineStats][] = [
+                          ['Det.', rep().deterministic],
+                          ['Jev', rep().jev],
+                          ['Luna', rep().openai],
+                          ['Cons.', rep().consensusAll],
+                          ['2/2', rep().consensusAgreed],
+                        ];
+                        return (
+                          <>
+                            <div class="wh-ctx-row dim num" style={{ 'font-size': '.58rem' }}>
+                              <span>
+                                {rep().totalRows} runs · {rep().alertCandidates} alerts
+                              </span>
+                              <span>
+                                Agree {fmtPct(rep().agreementRate)} ({rep().bothOkRows})
+                              </span>
+                            </div>
+                            <table class="wh-eval-tbl num">
+                              <thead>
+                                <tr>
+                                  <th>Eng</th>
+                                  <th>15m</th>
+                                  <th>1h</th>
+                                  <th>Brier</th>
+                                  <th>MFE/MAE</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                <For each={rows}>
+                                  {([label, s]) => (
+                                    <tr
+                                      data-tip={`${label}: ${s.directionalCalls} dir · 15m ${fmtPct(s.hitRate15m)} (n=${s.graded15m}) · 1h ${fmtPct(s.hitRate1h)} (n=${s.graded1h}) · 4h ${fmtPct(s.hitRate4h)} (n=${s.graded4h}) · 24h ${fmtPct(s.hitRate24h)} (n=${s.graded24h}) · Trap ${fmtPct(s.trapPrecision1h)} (n=${s.trapFlagged1hN}) · Med ${s.medianLatencyMs ?? '—'}ms`}
+                                    >
+                                      <td class="wh-eval-eng">{label}</td>
+                                      <td classList={{ bull: (s.hitRate15m ?? 0) >= 0.55, bear: s.hitRate15m != null && s.hitRate15m < 0.45 }}>
+                                        {fmtPct(s.hitRate15m)}
+                                      </td>
+                                      <td classList={{ bull: (s.hitRate1h ?? 0) >= 0.55, bear: s.hitRate1h != null && s.hitRate1h < 0.45 }}>
+                                        {fmtPct(s.hitRate1h)}
+                                      </td>
+                                      <td>{fmtBrier(s.brier1h)}</td>
+                                      <td>{fmtExc(s)}</td>
+                                    </tr>
+                                  )}
+                                </For>
+                              </tbody>
+                            </table>
+                          </>
+                        );
+                      }}
+                    </Show>
+                  </div>
+
+                  <div class="wh-ctx-card">
+                    <div class="wh-ctx-title">
+                      <span>Recent Shadow / Alert Runs</span>
+                      <span class="num">{evalSnap()?.recent.length ?? 0}</span>
+                    </div>
+                    <Show
+                      when={(evalSnap()?.recent.length ?? 0) > 0}
+                      fallback={
+                        <div class="dim" style={{ 'font-size': '.6rem', 'line-height': '1.4' }}>
+                          No calibration runs logged yet. Baseline BTC/ETH/SOL samples log every 10m and auto-grade at +15m, +1h, +4h, and +24h with MFE/MAE. Click <strong>Test {coin()}</strong> above to log a live run now.
+                        </div>
+                      }
+                    >
+                      <div class="wh-ai-alerts">
+                        <For each={(evalSnap()?.recent ?? []).slice(0, 8)}>
+                          {(r) => {
+                            const bias = r.consensus.bias || r.detBias;
+                            const fmtR = (v?: number | null) =>
+                              v != null ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}%` : '…';
+                            return (
+                              <div class="wh-ai-alert-row">
+                                <div class="wh-ctx-row">
+                                  <span class="wh-hl-coin">{r.coin}</span>
+                                  <span
+                                    class="wh-badge"
+                                    classList={{
+                                      bull: bias === 'bullish',
+                                      bear: bias === 'bearish',
+                                      conflicted: bias === 'wait' || bias === 'conflicted',
+                                    }}
+                                  >
+                                    {bias.toUpperCase()}
+                                  </span>
+                                  <span class="dim" style={{ 'font-size': '.56rem', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }}>
+                                    {fmtArchetype(r.consensus.archetype)}
+                                  </span>
+                                  <span class="dim num" style={{ 'margin-left': 'auto', 'font-size': '.56rem' }}>
+                                    {formatClock(r.at).slice(0, 5)}
+                                  </span>
+                                </div>
+                                <div class="wh-ctx-row dim num" style={{ 'font-size': '.56rem' }}>
+                                  <span>
+                                    15m {fmtR(r.ret15mPct)} · 1h {fmtR(r.ret1hPct)} · 4h {fmtR(r.ret4hPct)}
+                                    <Show when={r.ret24hPct != null}> · 24h {fmtR(r.ret24hPct)}</Show>
+                                  </span>
+                                  <Show when={r.mfePct != null && r.maePct != null}>
+                                    <span>
+                                      +{r.mfePct!.toFixed(1)}/{r.maePct!.toFixed(1)}%
+                                    </span>
+                                  </Show>
+                                </div>
+                              </div>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+                </div>
+              }
+            >
 
             <div class="wh-ai-status-bar">
               <select
@@ -1511,6 +1761,16 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
                                 {formatClock(a.at).slice(0, 5)}
                               </span>
                             </div>
+                            <Show when={a.decision?.consensus}>
+                              {(c) => (
+                                <div class="wh-ctx-row dim num" style={{ 'font-size': '.56rem' }}>
+                                  <span>
+                                    S1: {fmtArchetype(c().archetype)} · {Math.round(c().alertWorthy * 100)}% alert
+                                  </span>
+                                  <span>{c().label}</span>
+                                </div>
+                              )}
+                            </Show>
                             <Show when={a.aiSummary}>
                               {(s) => <div class="wh-ai-msg-body">{s()}</div>}
                             </Show>
@@ -1576,6 +1836,7 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
                 Send
               </button>
             </form>
+            </Show>
           </div>
         </Show>
         <Show when={paused() && drawerView() === 'feed'}>

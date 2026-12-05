@@ -34,6 +34,10 @@ import {
   type WhaleKind,
   type WhaleSignalsSnapshot,
   type ConfluenceAlertRecord,
+  type DecisionEvalResponse,
+  type DecisionMode,
+  type DecisionRouterStatus,
+  type DecisionTestResponse,
   type TestConfluenceAlertResponse,
 } from './whale-types';
 
@@ -882,5 +886,25 @@ export function sendTestConfluenceAlert(coin: string, windowMin = 15, provider?:
   return apiJson<TestConfluenceAlertResponse>('/api/whales/confluence-alerts/test', {
     method: 'POST',
     body: { coin, windowMin, ...(provider && provider !== 'auto' ? { provider } : {}) },
+  });
+}
+
+export function fetchDecisionEval(hours = 72, coin?: string): Promise<DecisionEvalResponse> {
+  const q = new URLSearchParams({ hours: String(hours) });
+  if (coin) q.set('coin', coin.toUpperCase());
+  return apiJson<DecisionEvalResponse>(`/api/whales/decisions/eval?${q.toString()}`);
+}
+
+export function runDecisionTest(coin: string, windowMin = 15, record = true): Promise<DecisionTestResponse> {
+  return apiJson<DecisionTestResponse>('/api/whales/decisions/test', {
+    method: 'POST',
+    body: { coin, windowMin, record },
+  });
+}
+
+export function setDecisionMode(mode: DecisionMode): Promise<{ mode: DecisionMode; status: DecisionRouterStatus }> {
+  return apiJson<{ mode: DecisionMode; status: DecisionRouterStatus }>('/api/whales/decisions/mode', {
+    method: 'PATCH',
+    body: { mode },
   });
 }

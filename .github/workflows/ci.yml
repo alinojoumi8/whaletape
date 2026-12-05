@@ -76,9 +76,74 @@ jobs:
         working-directory: web
         run: deno task size
 
+      - name: Go signer vet
+        working-directory: signers/lighter
+        run: go vet ./...
+
+  postgres-migrations:
+    name: Postgres migrations & integration tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: tradoor
+          POSTGRES_PASSWORD: tradoor_ci_password
+          POSTGRES_DB: tradoor_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U tradoor -d tradoor_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: postgres://tradoor:tradoor_ci_password@127.0.0.1:5432/tradoor_test
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Apply all SQL migrations (V1..V58) & test decision schema
+        run: cargo test -p tradoor-server --locked db_migrations_and_decision_eval_schema_apply_cleanly -- --ignored --nocapture
+
+      - name: Run Postgres server integration tests
+        run: |
+          cargo test -p tradoor-server --locked -- --ignored --test-threads=1 \
+            account::tests \
+            alert_watch::tests \
+            telegram::tests \
+            liquidations::tests
+
+  lint-audit:
+    name: Clippy & security audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95"
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy check
+        run: cargo clippy --workspace --exclude tradoor-wasm --all-targets --locked
+
+      - name: Security advisory audit
+        uses: rustsec/audit-check@v2
+        continue-on-error: true
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
   deploy:
     name: Deploy
-    needs: test
+    needs: [test, postgres-migrations]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production

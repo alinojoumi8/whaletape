@@ -73,7 +73,7 @@ WhaleTape uses Telegram **long polling**, so Telegram alerts work identically on
 
 ## 3. Connect External LLM Clients via Native MCP (`/api/mcp`)
 
-WhaleTape exposes a strictly **read-only Streamable HTTP MCP JSON-RPC 2.0** server at `/api/mcp` with 6 tools (`get_market_brief`, `scan_confluence`, `list_active_slicers`, `get_whale_levels`, `get_oi_nlns`, `get_recent_whale_events`):
+WhaleTape exposes a strictly **read-only Streamable HTTP MCP JSON-RPC 2.0** server at `/api/mcp` with 7 tools (`get_market_brief`, `scan_confluence`, `list_active_slicers`, `get_whale_levels`, `get_oi_nlns`, `get_funding_and_liq_map`, `get_recent_whale_events`):
 
 ```json
 {
@@ -106,7 +106,8 @@ You can also click **Copy MCP URL** in the Whales panel **`CTX`** drawer.
 2. **Edit `/var/www/tradoor/.env`:**
    - Generate secrets: `openssl rand -hex 24` for `POSTGRES_PASSWORD`, `openssl rand -hex 32` for `TRADOOR_ADMIN_KEY`.
    - Set `TRADOOR_SITE_URL=https://your-domain.com` (adds clickable chart deep-links in Telegram alerts).
-   - Set `TRADOOR_TELEGRAM_TOKEN=...` and optional `TRADOOR_LLM_*` keys.
+   - Set `TRADOOR_TELEGRAM_TOKEN=...`, optional `TRADOOR_LLM_*` keys, and optional System-1 Decision API settings (`TRADOOR_DECISION_MODE=shadow`, `TRADOOR_JEV_API_KEY=...`, `TRADOOR_DECISION_ADMIN_TOKEN=...`).
+   - Linked Telegram chats support interactive Q&A plus `/brief`, `/scan`, `/levels`, `/eval` (alias `/stats`), `/watch`, `/model`, `/clear`, and `/help`.
 3. **Build & start containers:**
    ```bash
    docker build -t tradoor:latest .
@@ -114,22 +115,25 @@ You can also click **Copy MCP URL** in the Whales panel **`CTX`** drawer.
    docker compose up -d
    ```
    - `postgres` runs PostgreSQL 18 on the internal Compose network only.
-   - `server` applies all SQL migrations automatically on startup and binds `127.0.0.1:8080`.
+   - `server` applies all SQL migrations automatically on startup (`V1..V58`, including `whale_decision_eval`) and binds `127.0.0.1:8080`.
    - `web` copies the precompressed static frontend (`br` + `gz`) into `/var/www/tradoor/web` for nginx.
-4. **Configure nginx + TLS:**
+4. **Configure nginx + Cloudflare origin lock-down + TLS:**
    ```bash
    sudo cp deploy/nginx/tradoor.conf /etc/nginx/sites-available/tradoor
    sudo cp deploy/nginx/security-headers.conf /etc/nginx/snippets/tradoor-security-headers.conf
+   sudo cp deploy/nginx/cloudflare-only.conf /etc/nginx/snippets/tradoor-cloudflare-only.conf
    sudo cp deploy/nginx/http.conf /etc/nginx/conf.d/tradoor.conf
    sudo sed -i 's/tradoor.example.com/your-domain.com/g' /etc/nginx/sites-available/tradoor
    sudo ln -sf /etc/nginx/sites-available/tradoor /etc/nginx/sites-enabled/tradoor
    sudo nginx -t && sudo systemctl reload nginx
    sudo certbot --nginx -d your-domain.com
    ```
-   - `deploy/nginx/tradoor.conf` already includes unbuffered proxy rules for `/api/whales/live` SSE, `/api/relay/ws` WebSockets, and `/api/mcp`.
-   - **Security note:** If you are **not** behind Cloudflare, strip or ignore `CF-Connecting-IP` (or restrict port 80/443 to Cloudflare's published IP ranges) so visitors cannot spoof client IPs for rate limiting. On a public host, consider gating `/api/mcp` with Cloudflare Access or IP allowlisting.
+   - `deploy/nginx/cloudflare-only.conf` restricts origin access to Cloudflare's published IPv4/IPv6 ranges plus loopback (`deny all`), preventing direct-origin `CF-Connecting-IP` spoofing. Refresh periodically via `sudo ./deploy/nginx/update-cloudflare-ips.sh` (or a weekly systemd timer / cron).
+   - `deploy/nginx/tradoor.conf` includes unbuffered proxy rules for `/api/whales/live` SSE, `/api/relay/ws` WebSockets, and `/api/mcp`.
+   - **Security note:** If you are **not** behind Cloudflare, remove `include snippets/tradoor-cloudflare-only.conf;` and stop forwarding `CF-Connecting-IP`. On public hosts, `PATCH /api/whales/decisions/mode` requires either `TRADOOR_DECISION_ADMIN_TOKEN` (`Authorization: Bearer ...`) or a linked Telegram/Discord owner account. Consider gating `/api/mcp` with Cloudflare Access or IP allowlisting.
 5. **Verify production health:**
    ```bash
    curl -fsS https://your-domain.com/api/health
    curl -fsS https://your-domain.com/api/whales/ai/status
+   curl -fsS https://your-domain.com/api/whales/decisions/eval?hours=72
    ```

@@ -324,6 +324,135 @@ export interface WhaleAiProviderStatus {
   configured: boolean;
 }
 
+export type DecisionMode = 'shadow' | 'gate' | 'jev' | 'openai' | 'off';
+
+export interface DecisionRouterStatus {
+  configured: boolean;
+  mode: DecisionMode;
+  alertMinP: number;
+  trapMinP: number;
+  adminTokenProtected?: boolean;
+  jev: { configured: boolean; model: string };
+  openai: { configured: boolean; model: string };
+}
+
+export interface DecisionModelVerdict {
+  provider: string;
+  model: string;
+  latencyMs: number;
+  inputTokens: number;
+  alertWorthy: number;
+  archetype: string;
+  archetypeP: number;
+  bias: string;
+  bullP: number;
+  bearP: number;
+  waitP: number;
+  conviction: number;
+  trapRisk: number;
+}
+
+export interface DecisionConsensusVerdict {
+  alertWorthy: number;
+  archetype: string;
+  archetypeP: number;
+  bias: string;
+  bullP: number;
+  bearP: number;
+  waitP: number;
+  conviction: number;
+  trapRisk: number;
+  modelsAgreed?: boolean | null;
+  label: string;
+}
+
+export interface DecisionBundle {
+  evaluatedAt: number;
+  mode: DecisionMode;
+  gatePassed: boolean;
+  gateReason: string;
+  consensus: DecisionConsensusVerdict;
+  jev?: DecisionModelVerdict;
+  openai?: DecisionModelVerdict;
+}
+
+export interface DecisionEngineStats {
+  callsTotal: number;
+  directionalCalls: number;
+  graded15m: number;
+  hitRate15m?: number | null;
+  avgSignedRet15mPct?: number | null;
+  brier15m?: number | null;
+  graded1h: number;
+  hitRate1h?: number | null;
+  avgSignedRet1hPct?: number | null;
+  brier1h?: number | null;
+  graded4h: number;
+  hitRate4h?: number | null;
+  graded24h: number;
+  hitRate24h?: number | null;
+  avgSignedRet24hPct?: number | null;
+  avgMfePct?: number | null;
+  avgMaePct?: number | null;
+  highConf1hN: number;
+  highConfHitRate1h?: number | null;
+  trapFlagged1hN: number;
+  trapPrecision1h?: number | null;
+  medianLatencyMs?: number | null;
+}
+
+export interface DecisionEvalReport {
+  hours: number;
+  totalRows: number;
+  alertCandidates: number;
+  bothOkRows: number;
+  agreementRate?: number | null;
+  deterministic: DecisionEngineStats;
+  jev: DecisionEngineStats;
+  openai: DecisionEngineStats;
+  consensusAll: DecisionEngineStats;
+  consensusAgreed: DecisionEngineStats;
+}
+
+export interface DecisionEvalRecentRow {
+  at: number;
+  coin: string;
+  source: string;
+  priceT0: number;
+  detBias: string;
+  detScore: number;
+  consensus: {
+    alertP?: number | null;
+    archetype?: string | null;
+    bias?: string | null;
+    trapP?: number | null;
+    agreed?: boolean | null;
+    gatePassed: boolean;
+  };
+  ret15mPct?: number | null;
+  ret1hPct?: number | null;
+  ret4hPct?: number | null;
+  ret24hPct?: number | null;
+  mfePct?: number | null;
+  maePct?: number | null;
+}
+
+export interface DecisionEvalResponse {
+  now: number;
+  status: DecisionRouterStatus;
+  report: DecisionEvalReport;
+  recent: DecisionEvalRecentRow[];
+}
+
+export interface DecisionTestResponse {
+  coin: string;
+  windowMin: number;
+  price?: number | null;
+  deterministic: { bias: string; score: number; anomalyCount: number };
+  decision: DecisionBundle;
+  summary: string;
+}
+
 export interface WhaleAiStatus {
   llmConfigured: boolean;
   provider: string | null;
@@ -338,6 +467,7 @@ export interface WhaleAiStatus {
   confluenceAlertsActive: boolean;
   cooldownMin: number;
   recentAlertCount: number;
+  decisions?: DecisionRouterStatus;
 }
 
 export interface ConfluenceAlertRecord {
@@ -351,6 +481,7 @@ export interface ConfluenceAlertRecord {
   bullishFactors: string[];
   bearishFactors: string[];
   aiSummary?: string;
+  decision?: DecisionBundle;
   deliveredOwners: number;
 }
 
