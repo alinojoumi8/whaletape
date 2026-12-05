@@ -1,0 +1,115 @@
+// Strong & Weak Highs and Lows (LMF starter.ts SWING_SOURCE)
+// Confirmed swing highs and lows classified as Strong (broke the opposing swing) or Weak
+// (unbroken sweep target). Weak levels dynamically upgrade to Strong upon a structural break,
+// and run rightward until tested/mitigated by price.
+input swing = 5 min 2 max 40 "Swing bars each side"
+input breakBy = "Close" from "Close", "Wick" "Break measured by"
+input showTested = "Faint" from "Hidden", "Faint", "Full" "Tested levels"
+input maxLevels = 20 min 4 max 60 "Max active levels"
+
+ph = pivothigh(high, swing, swing)
+pl = pivotlow(low, swing, swing)
+
+state lastSwingHigh = na
+state lastSwingLow = na
+
+state lineIds = list()
+state lblIds = list()
+state prices = list()
+state kinds = list()
+state refOpp = list()
+state strongs = list()
+
+upBreak = breakBy == "Wick" ? high : close
+dnBreak = breakBy == "Wick" ? low : close
+
+// Update active untested levels: extend, promote Weak->Strong, or terminate on test.
+i = lineIds.size() - 1
+while i >= 0 {
+  lid = lineIds.get(i)
+  tid = lblIds.get(i)
+  px = prices.get(i)
+  isHigh = kinds.get(i) == 1
+  opp = refOpp.get(i)
+  isStrong = strongs.get(i) == 1
+
+  set_x2(lid, bar)
+  set_x(tid, bar)
+
+  if not isStrong and not isna(opp) {
+    promoted = isHigh ? (dnBreak < opp) : (upBreak > opp)
+    if promoted {
+      isStrong = true
+      strongs.set(i, 1)
+      colP = isHigh ? red : green
+      set_color(lid, colP)
+      set_width(lid, 2)
+      set_color(tid, alpha(colP, 0.85))
+      set_text(tid, isHigh ? "SH" : "SL")
+    }
+  }
+
+  tested = isHigh ? (high >= px) : (low <= px)
+  if tested {
+    if showTested == "Hidden" {
+      delete(lid)
+      delete(tid)
+    } else if showTested == "Faint" {
+      colF = isHigh ? alpha(red, 0.25) : alpha(green, 0.25)
+      set_color(lid, colF)
+      delete(tid)
+    } else {
+      delete(tid)
+    }
+    lineIds.remove(i)
+    lblIds.remove(i)
+    prices.remove(i)
+    kinds.remove(i)
+    refOpp.remove(i)
+    strongs.remove(i)
+  }
+  i = i - 1
+}
+
+if not isna(ph) {
+  b = bar - swing
+  alreadyStrong = not isna(lastSwingLow) and dnBreak < lastSwingLow
+  col = alreadyStrong ? red : alpha(red, 0.65)
+  lid = line(b, ph, bar, ph, color = col, width = alreadyStrong ? 2 : 1, style = alreadyStrong ? solid : dashed)
+  tid = label(bar, ph, alreadyStrong ? "SH" : "WH", color = alpha(red, alreadyStrong ? 0.85 : 0.45), textcolor = white, place = right, size = tiny)
+  lineIds.push(lid)
+  lblIds.push(tid)
+  prices.push(ph)
+  kinds.push(1)
+  refOpp.push(lastSwingLow)
+  strongs.push(alreadyStrong ? 1 : 0)
+  lastSwingHigh = ph
+}
+
+if not isna(pl) {
+  b = bar - swing
+  alreadyStrong = not isna(lastSwingHigh) and upBreak > lastSwingHigh
+  col = alreadyStrong ? green : alpha(green, 0.65)
+  lid = line(b, pl, bar, pl, color = col, width = alreadyStrong ? 2 : 1, style = alreadyStrong ? solid : dashed)
+  tid = label(bar, pl, alreadyStrong ? "SL" : "WL", color = alpha(green, alreadyStrong ? 0.85 : 0.45), textcolor = white, place = right, size = tiny)
+  lineIds.push(lid)
+  lblIds.push(tid)
+  prices.push(pl)
+  kinds.push(-1)
+  refOpp.push(lastSwingHigh)
+  strongs.push(alreadyStrong ? 1 : 0)
+  lastSwingLow = pl
+}
+
+while lineIds.size() > maxLevels {
+  oldL = lineIds.shift()
+  oldT = lblIds.shift()
+  prices.shift()
+  kinds.shift()
+  refOpp.shift()
+  strongs.shift()
+  delete(oldL)
+  delete(oldT)
+}
+
+plot(na, "Strong/Weak Structure", color = na)

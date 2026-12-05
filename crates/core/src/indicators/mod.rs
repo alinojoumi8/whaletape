@@ -26,4 +26,4 @@ pub use flow::bar_delta;
 pub use momentum::{macd, rsi, stoch_rsi, Macd, StochRsi};
 pub use pivots::{pivot_highs, pivot_lows, Pivot};
 pub use series::{change, combine, ema, exp_smooth, highest, lowest, rma, sma, stdev};
-pub use volatility::{atr, bollinger, true_range, Bollinger};
+pub use volatility::{anomalies, atr, bollinger, true_range, Bollinger};

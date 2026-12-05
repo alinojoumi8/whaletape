@@ -1,0 +1,55 @@
+// Parabolic SAR (Flowsurface catalog.parabolic-sar)
+// Trailing stop-and-reverse dots that accelerate along a trend.
+input startAf = 0.02 min 0.001 max 0.5 step 0.005 "Start AF"
+input stepAf = 0.02 min 0.001 max 0.5 step 0.005 "Step AF"
+input maxAf = 0.2 min 0.02 max 1.0 step 0.02 "Max AF"
+
+state trend = 1
+state sar = na
+state ep = na
+state af = startAf
+
+if isfirst {
+  trend = close >= open ? 1 : -1
+  sar = trend == 1 ? low : high
+  ep = trend == 1 ? high : low
+  af = startAf
+} else {
+  prevSar = sar
+  nextSar = prevSar + af * (ep - prevSar)
+  if trend == 1 {
+    p1 = nz(low[1], low)
+    p2 = nz(low[2], p1)
+    nextSar = min(nextSar, p1, p2)
+    if low < nextSar {
+      trend = -1
+      sar = ep
+      ep = low
+      af = startAf
+    } else {
+      sar = nextSar
+      if high > ep {
+        ep = high
+        af = min(af + stepAf, maxAf)
+      }
+    }
+  } else {
+    p1 = nz(high[1], high)
+    p2 = nz(high[2], p1)
+    nextSar = max(nextSar, p1, p2)
+    if high > nextSar {
+      trend = 1
+      sar = ep
+      ep = high
+      af = startAf
+    } else {
+      sar = nextSar
+      if low < ep {
+        ep = low
+        af = min(af + stepAf, maxAf)
+      }
+    }
+  }
+}
+
+plot(sar, "SAR", trend == 1 ? green : red, 2, dots)

@@ -77,6 +77,9 @@ const FootprintLens = lazy(() => import('../components/FootprintLens').then((m) 
 const Heatmap = lazy(() => import('../components/Heatmap').then((m) => ({ default: m.Heatmap })));
 const WhaleChart = lazy(() => import('../components/WhaleChart'));
 const LongShortPane = lazy(() => import('../components/LongShortPane'));
+const OrderflowDock = lazy(() => import('../components/OrderflowDock'));
+const OrderflowOverlay = lazy(() => import('../components/OrderflowOverlay'));
+const OrderflowMenu = lazy(() => import('../components/OrderflowMenu'));
 const StrategyTester = lazy(() => import('../components/StrategyTester').then((m) => ({ default: m.StrategyTester })));
 
 
@@ -406,6 +409,12 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   const whaleScriptOn = () => !props.training && !isRatio(market()) && formulaRuns(props.panel.studies).some((f) => /\bwhale_(?:buy|sell)\b/.test(f.source));
   const lsAvail = () => !isRatio(market()) && !market().startsWith('index:');
   const lsOn = () => props.panel.lsRatio === true && !props.training && lsAvail();
+  const OF_SUB_SET = new Set(['nlns', 'depth', 'spread', 'sizeflow', 'funding', 'tradecount', 'baranalysis']);
+  const OF_OVL_SET = new Set(['depthbands', 'absprofile', 'oiprofile', 'liqlevels']);
+  const ofList = createMemo(() => (props.panel.ofPanes ?? '').split(',').map((s) => s.trim()).filter(Boolean));
+  const ofSub = createMemo(() => (props.training || isRatio(market()) ? [] : ofList().filter((k) => OF_SUB_SET.has(k))));
+  const ofOvl = createMemo(() => (props.training || isRatio(market()) ? [] : ofList().filter((k) => OF_OVL_SET.has(k))));
+  const [ofMenu, setOfMenu] = createSignal<{ left: number; top: number } | null>(null);
   const [lsRange, setLsRange] = createSignal<{ from: number; to: number; axisX?: number; p0?: number; p500?: number; p1000?: number } | null>(null);
   const lineOn = () => props.panel.line === true && !tpoShown() && !footprintOn();
   /** What the chart draws its bars as. TPO is one type: its period is picked in its quick settings. */
@@ -1084,7 +1093,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
   const tpoOn = (key: string) => tpoValue(props.panel.tpoSettings, key) === '1';
   createEffect(() => send({ t: 'paneWeights', id: sid, value: paneWeightsSent() }));
   createEffect(() => {
-    if (!lsOn() && !whalesOn() && !whaleScriptOn()) return void setLsRange(null);
+    if (!lsOn() && !whalesOn() && !whaleScriptOn() && ofSub().length === 0 && ofOvl().length === 0) return void setLsRange(null);
     const ch = new MessageChannel();
     ch.port2.onmessage = (e: MessageEvent<{ from: number; to: number; axisX?: number; p0?: number; p500?: number; p1000?: number } | null>) => setLsRange(e.data);
     send({ t: 'viewPort', id: sid, port: ch.port1 }, [ch.port1]);
@@ -1100,7 +1109,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
     send({
       t: 'footprintOptions',
       id: sid,
-      value: [props.panel.footprintMode, props.panel.footprintValueArea, props.panel.footprintStats, props.panel.footprintProfile, props.panel.footprintStatsRow ?? '']
+      value: [props.panel.footprintMode, props.panel.footprintValueArea, props.panel.footprintStats, props.panel.footprintProfile, props.panel.footprintStatsRow ?? '', props.panel.footprintTraps !== false, props.panel.footprintStatsPreset ?? 0]
         .map((v) => (v === true ? '1' : v === false ? '0' : v))
         .join(';'),
     }),
@@ -1850,6 +1859,35 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
           </button>
         )}
       </For>
+      <button
+        class="tb"
+        classList={{ on: props.panel.footprintTraps !== false }}
+        data-tip="Highlight rejected aggressive buyers or sellers trapped inside long wicks"
+        onClick={() => patchPanel(id, { footprintTraps: props.panel.footprintTraps === false })}
+      >
+        Traps
+      </button>
+      <Show when={props.panel.footprintStats}>
+        <select
+          class="tb"
+          value={String(props.panel.footprintStatsPreset ?? 0)}
+          data-tip="Bar stats rows: Std (Vol/Delta/Max/Min), Flow (Buy/Sell/Imb/Stacked), LMF (POC/Effort/Δ vs Bar), or Full"
+          onChange={(e) => patchPanel(id, { footprintStatsPreset: Number(e.currentTarget.value) })}
+        >
+          <option value="0" selected={(props.panel.footprintStatsPreset ?? 0) === 0}>
+            Std
+          </option>
+          <option value="1" selected={props.panel.footprintStatsPreset === 1}>
+            Flow
+          </option>
+          <option value="2" selected={props.panel.footprintStatsPreset === 2}>
+            LMF
+          </option>
+          <option value="3" selected={props.panel.footprintStatsPreset === 3}>
+            Full
+          </option>
+        </select>
+      </Show>
       <input
         class="box num"
         style={{ width: '58px' }}
@@ -1942,6 +1980,21 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
           <Show when={lsAvail()}>
             <button class="tb" classList={{ on: lsOn() }} data-tip="Long/Short Ratio" onPointerDown={(e) => e.stopPropagation()} onClick={() => patchPanel(id, { lsRatio: !props.panel.lsRatio })}>
               <span>L/S</span>
+            </button>
+          </Show>
+          <Show when={!isRatio(market())}>
+            <button
+              class="tb"
+              classList={{ on: ofSub().length > 0 || ofOvl().length > 0 }}
+              data-tip="Orderflow sub-panes & overlays (NL/NS, Depth/LT, Spread, Size Flow, Funding, Depth Bands, Profiles)"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                if (ofMenu()) return setOfMenu(null);
+                const r = e.currentTarget.getBoundingClientRect();
+                setOfMenu({ left: r.left, top: r.bottom + 4 });
+              }}
+            >
+              <span>Flow+{ofSub().length + ofOvl().length > 0 ? ` (${ofSub().length + ofOvl().length})` : ''}</span>
             </button>
           </Show>
         </Show>
@@ -2364,6 +2417,15 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
           <Show when={heatOn()}>
             <Heatmap sid={sid} panel={props.panel} gl={chart.gl} box={box} menu={heatMenu()} onMenu={setHeatMenu} finger={fingerCursor()} />
           </Show>
+          <Show when={ofOvl().length > 0}>
+            <OrderflowOverlay
+              market={market()}
+              timeframe={timeframe()}
+              range={lsRange()}
+              plot={{ left: plotLeft(), right: plotRight(), top: priceTop(), bottom: priceBottom(), axisLeft: props.panel.axisLeft === true }}
+              overlays={ofOvl() as any}
+            />
+          </Show>
           <Show when={whalesOn() || whaleScriptOn()}>
             <WhaleChart
               sid={sid}
@@ -2720,6 +2782,18 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
 
       <Show when={lsOn()}>
         <LongShortPane market={market()} timeframe={timeframe()} range={lsRange()} onClose={() => patchPanel(id, { lsRatio: false })} />
+      </Show>
+      <Show when={ofSub().length > 0}>
+        <OrderflowDock
+          market={market()}
+          timeframe={timeframe()}
+          range={lsRange()}
+          panes={ofSub() as any}
+          onClose={(paneId) => patchPanel(id, { ofPanes: ofList().filter((x) => x !== paneId).join(',') })}
+        />
+      </Show>
+      <Show when={ofMenu()}>
+        {(anchor) => <OrderflowMenu panelId={id} ofPanes={props.panel.ofPanes} anchor={anchor()} onClose={() => setOfMenu(null)} />}
       </Show>
 
       <Show when={studyEditing()?.panelId === id && studyEditing()!.id} keyed>

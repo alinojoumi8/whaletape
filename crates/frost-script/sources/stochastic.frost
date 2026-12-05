@@ -1,0 +1,15 @@
+// Stochastic Oscillator (Flowsurface catalog.stochastic)
+// Close position inside the recent high-low range (%K and smoothed %D).
+pane own
+input kLen = 14 min 1 max 200 "%K length"
+input smoothK = 3 min 1 max 50 "%K smoothing"
+input smoothD = 3 min 1 max 50 "%D smoothing"
+
+rawK = stoch(close, high, low, kLen)
+k = sma(rawK, smoothK)
+d = sma(k, smoothD)
+
+hline(80, "Overbought", gray)
+hline(20, "Oversold", gray)
+plot(k, "%K", blue)
+plot(d, "%D", orange)

@@ -1,0 +1,8 @@
+// Momentum (Flowsurface catalog.momentum)
+// Raw price change over N bars: close - close[length].
+pane own
+input length = 10 min 1 max 500 "Length"
+mom = change(close, length)
+
+hline(0, "Zero", gray)
+plot(mom, "Momentum", mom >= 0 ? green : red)

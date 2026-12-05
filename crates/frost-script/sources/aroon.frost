@@ -1,0 +1,11 @@
+// Aroon (Flowsurface catalog.aroon)
+// Measures how recently the highest high and lowest low occurred in the window.
+pane own
+input length = 14 min 2 max 200 "Length"
+up = 100 * (length + highestbars(high, length + 1)) / length
+down = 100 * (length + lowestbars(low, length + 1)) / length
+
+hline(70, "Upper", gray)
+hline(30, "Lower", gray)
+plot(up, "Aroon Up", green)
+plot(down, "Aroon Down", red)

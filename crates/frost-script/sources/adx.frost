@@ -1,0 +1,23 @@
+// ADX / DMI (Flowsurface catalog.adx-dmi)
+// Average Directional Index with +DI and -DI using Wilder smoothing.
+pane own
+input diLen = 14 min 2 max 200 "DI length"
+input adxLen = 14 min 2 max 200 "ADX smoothing"
+input guide = 25 min 5 max 60 "Trend threshold"
+
+upMove = high - high[1]
+downMove = low[1] - low
+plusDm = (upMove > downMove and upMove > 0) ? upMove : 0
+minusDm = (downMove > upMove and downMove > 0) ? downMove : 0
+
+trRma = rma(tr, diLen)
+plusDi = trRma > 0 ? 100 * rma(plusDm, diLen) / trRma : 0
+minusDi = trRma > 0 ? 100 * rma(minusDm, diLen) / trRma : 0
+diSum = plusDi + minusDi
+dx = diSum > 0 ? 100 * abs(plusDi - minusDi) / diSum : 0
+adxVal = rma(dx, adxLen)
+
+hline(guide, "Threshold", gray)
+plot(adxVal, "ADX", yellow, 2)
+plot(plusDi, "+DI", green)
+plot(minusDi, "-DI", red)

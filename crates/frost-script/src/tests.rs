@@ -79,6 +79,34 @@ fn source(name: &str) -> &'static str {
         "obv" => include_str!("../sources/obv.frost"),
         "whaleflow" => include_str!("../sources/whaleflow.frost"),
         "flowmarks" => include_str!("../sources/flowmarks.frost"),
+        "psar" => include_str!("../sources/psar.frost"),
+        "donchian" => include_str!("../sources/donchian.frost"),
+        "triplema" => include_str!("../sources/triplema.frost"),
+        "adx" => include_str!("../sources/adx.frost"),
+        "stochastic" => include_str!("../sources/stochastic.frost"),
+        "cci" => include_str!("../sources/cci.frost"),
+        "mfi" => include_str!("../sources/mfi.frost"),
+        "williamsr" => include_str!("../sources/williamsr.frost"),
+        "aroon" => include_str!("../sources/aroon.frost"),
+        "momentum" => include_str!("../sources/momentum.frost"),
+        "roc" => include_str!("../sources/roc.frost"),
+        "trix" => include_str!("../sources/trix.frost"),
+        "ultimateosc" => include_str!("../sources/ultimateosc.frost"),
+        "rsidiv" => include_str!("../sources/rsidiv.frost"),
+        "adline" => include_str!("../sources/adline.frost"),
+        "cmf" => include_str!("../sources/cmf.frost"),
+        "chaikinosc" => include_str!("../sources/chaikinosc.frost"),
+        "volumediv" => include_str!("../sources/volumediv.frost"),
+        "cvddiv" => include_str!("../sources/cvddiv.frost"),
+        "rvwap" => include_str!("../sources/rvwap.frost"),
+        "pivots" => include_str!("../sources/pivots.frost"),
+        "flatopen" => include_str!("../sources/flatopen.frost"),
+        "volpivots" => include_str!("../sources/volpivots.frost"),
+        "barpatterns" => include_str!("../sources/barpatterns.frost"),
+        "whalevwap" => include_str!("../sources/whalevwap.frost"),
+        "stochheatmap" => include_str!("../sources/stochheatmap.frost"),
+        "strongweak" => include_str!("../sources/strongweak.frost"),
+        "buyshare" => include_str!("../sources/buyshare.frost"),
         _ => panic!("no source {name}"),
     }
 }
@@ -793,4 +821,65 @@ fn an_alert_run_ends_at_its_own_step_limit_and_reads_its_market_alone() {
     assert!(run_alerts("alert(close > 0)", &[], &bars, 2, ALERT_STEPS).is_ok());
     assert!(run_alerts("plot(close, \"C\")", &[], &bars, 2, ALERT_STEPS).unwrap_err().message.contains("no alert"));
     assert!(run_alerts("o = close(\"okx-spot\")\nalert(o > 0)", &[], &bars, 2, ALERT_STEPS).unwrap_err().message.contains("its own market"));
+}
+
+#[test]
+fn all_flowsurface_and_lmf_catalog_scripts_compile_and_run_cleanly() {
+    let c = candles();
+    let k = columns(&c[..300]);
+    let buy: Vec<f64> = c[..300].iter().enumerate().map(|(i, b)| b.volume * if i % 3 == 0 { 0.7 } else { 0.35 }).collect();
+    let bars = Bars {
+        time: &k.time,
+        open: &k.open,
+        high: &k.high,
+        low: &k.low,
+        close: &k.close,
+        volume: &k.volume,
+        buy: &buy,
+        whale_buy: &[],
+        whale_sell: &[],
+        others: &[],
+    };
+    let catalog = [
+        "supertrend",
+        "psar",
+        "donchian",
+        "triplema",
+        "adx",
+        "stochastic",
+        "cci",
+        "mfi",
+        "williamsr",
+        "aroon",
+        "momentum",
+        "roc",
+        "trix",
+        "ultimateosc",
+        "rsidiv",
+        "adline",
+        "cmf",
+        "chaikinosc",
+        "volumediv",
+        "cvddiv",
+        "rvwap",
+        "pivots",
+        "flatopen",
+        "volpivots",
+        "barpatterns",
+        "whalevwap",
+        "stochheatmap",
+        "strongweak",
+        "buyshare",
+    ];
+    for name in catalog {
+        let src = source(name);
+        let desc = describe(&src).unwrap_or_else(|e| panic!("describe({name}) failed at line {}: {}", e.line, e.message));
+        assert!(!desc.plots.is_empty() || !desc.marks.is_empty(), "{name} should declare at least one plot or mark");
+        let out = run(&src, &[], &bars, 2).unwrap_or_else(|e| panic!("run({name}) failed at line {}: {}", e.line, e.message));
+        let has_data = out.plots.iter().any(|p| p.values.iter().any(|v| v.is_finite()))
+            || !out.boxes.is_empty()
+            || !out.lines.is_empty()
+            || out.marks.iter().any(|m| m.hits.iter().any(|&h| h));
+        assert!(has_data, "{name} produced no finite plot, shape, or mark on 300 bars");
+    }
 }

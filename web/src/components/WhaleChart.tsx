@@ -16,6 +16,7 @@ import { tl } from '../lib/i18n';
 import { Icon } from '../lib/icons';
 import { tfMs } from '../lib/timeframes';
 import { formatClock } from '../lib/timezone';
+import { clusterAbsorptionSquares, projectTimeX } from '../lib/microstructure';
 import {
   buildChartLevels,
   clusterForChart,
@@ -404,6 +405,33 @@ export default function WhaleChart(props: WhaleChartProps) {
     return layoutChartLevels(lvls, (p) => priceToY(p, r.p0!, r.p500!, r.p1000!), pb.top, pb.bottom, 18);
   });
 
+  // LMF-style area-scaled passive absorption squares pinned to exact (time, price) coordinates.
+  const absSquares = createMemo(() => {
+    if (!props.marks) return [];
+    const s = settings();
+    if (s.hiddenKinds.has('absorption')) return [];
+    const r = props.range;
+    if (!r || !(r.to > r.from) || r.p0 === undefined || r.p500 === undefined || r.p1000 === undefined) return [];
+    const pb = plotBounds();
+    const pw = Math.max(0, pb.right - pb.left);
+    const ph = Math.max(0, pb.bottom - pb.top);
+    if (pw < 40 || ph < 20) return [];
+    const mkt = market();
+    const c = coin();
+    const inputs = [];
+    for (const ev of allEvents()) {
+      if (ev.kind !== 'absorption' || ev.usd < s.minUsd || ev.price <= 0) continue;
+      if (props.replayAt !== null && ev.at > props.replayAt) continue;
+      if (ev.at < r.from || ev.at > r.to) continue;
+      if (s.scope === 'market' ? ev.market !== mkt : ev.coin !== c) continue;
+      const y = priceToY(ev.price, r.p0, r.p500, r.p1000);
+      if (y === null || y < pb.top || y > pb.bottom) continue;
+      const x = projectTimeX(ev.at, r.from, r.to, pw);
+      inputs.push({ id: ev.id, side: ev.side, x, y: y - pb.top, usd: ev.usd, price: ev.price, at: ev.at, venue: ev.venue });
+    }
+    return clusterAbsorptionSquares(inputs, s.minUsd);
+  });
+
   const scriptFlow = createMemo((): Float64Array | undefined => {
     if (!props.script) return undefined;
     const s = settings();
@@ -494,7 +522,7 @@ export default function WhaleChart(props: WhaleChartProps) {
 
   return (
     <>
-      <Show when={props.marks && placedLevels().length > 0 && plotBounds().right - plotBounds().left > 40 && plotBounds().bottom - plotBounds().top > 20}>
+      <Show when={props.marks && (placedLevels().length > 0 || absSquares().length > 0) && plotBounds().right - plotBounds().left > 40 && plotBounds().bottom - plotBounds().top > 20}>
         {(() => {
           const pb = () => plotBounds();
           const pw = () => Math.max(0, pb().right - pb().left);
@@ -540,6 +568,35 @@ export default function WhaleChart(props: WhaleChartProps) {
                       </>
                     );
                   }}
+                </For>
+                <For each={absSquares()}>
+                  {(sq) => (
+                    <g>
+                      <rect
+                        class={`of-abs-sq ${sq.side === 'buy' ? 'bull' : 'bear'}`}
+                        x={sq.x - sq.sizePx / 2}
+                        y={sq.y - sq.sizePx / 2}
+                        width={sq.sizePx}
+                        height={sq.sizePx}
+                        rx="1.5"
+                        stroke-width="1.25"
+                      >
+                        <title>
+                          {`Absorption (${sq.side.toUpperCase()}) · $${formatTurnover(sq.usd)}${sq.count > 1 ? ` ×${sq.count}` : ''} @ ${formatPrice(sq.lead.price, digits(sq.lead.price))}`}
+                        </title>
+                      </rect>
+                      <Show when={sq.sizePx >= 12}>
+                        <text
+                          class="of-abs-lbl"
+                          x={sq.x + sq.sizePx / 2 + 3}
+                          y={sq.y + 3}
+                          fill={sq.side === 'buy' ? 'var(--bull)' : 'var(--bear)'}
+                        >
+                          {formatTurnover(sq.usd)}
+                        </text>
+                      </Show>
+                    </g>
+                  )}
                 </For>
               </svg>
               <For each={placedLevels()}>

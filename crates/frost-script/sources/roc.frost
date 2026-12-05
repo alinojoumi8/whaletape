@@ -1,0 +1,8 @@
+// Rate of Change (Flowsurface catalog.roc)
+// Percentage price change over N bars.
+pane own
+input length = 9 min 1 max 500 "Length"
+val = roc(close, length)
+
+hline(0, "Zero", gray)
+plot(val, "ROC %", val >= 0 ? green : red)

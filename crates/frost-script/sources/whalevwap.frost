@@ -1,0 +1,34 @@
+// Whale & Buyer/Seller Split VWAP (LMF vwap/settings.ts & buyer-and-seller-vwaps)
+// Plots separate session-anchored VWAPs weighted by aggressive buying vs aggressive selling
+// volume, or exclusively by executed whale buy vs whale sell USD.
+input mode = "Buyer vs Seller" from "Buyer vs Seller", "Whale Buy vs Sell" "Volume source"
+input anchor = "Session" from "Session", "Week" "Reset anchor"
+
+newPeriod = anchor == "Week" ? (week != week[1]) : (day != day[1])
+d = delta()
+buyVol = mode == "Whale Buy vs Sell" ? max(whale_buy, 0) : clamp((volume + d) * 0.5, 0, volume)
+sellVol = mode == "Whale Buy vs Sell" ? max(whale_sell, 0) : clamp((volume - d) * 0.5, 0, volume)
+
+state bPv = 0.0
+state bVol = 0.0
+state sPv = 0.0
+state sVol = 0.0
+
+if newPeriod {
+  bPv = 0.0
+  bVol = 0.0
+  sPv = 0.0
+  sVol = 0.0
+}
+
+bPv = bPv + hlc3 * buyVol
+bVol = bVol + buyVol
+sPv = sPv + hlc3 * sellVol
+sVol = sVol + sellVol
+
+buyVwap = bVol > 0 ? bPv / bVol : na
+sellVwap = sVol > 0 ? sPv / sVol : na
+
+plot(buyVwap, "Buyer VWAP", green, 2)
+plot(sellVwap, "Seller VWAP", red, 2)
+fill("Buyer VWAP", "Seller VWAP", aqua)

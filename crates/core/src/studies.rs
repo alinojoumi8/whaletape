@@ -25,6 +25,8 @@ pub enum StudyKind {
     /// Cumulative volume delta: a running sum of each bar's, started again as its anchor turns over.
     Cvd,
     VisibleProfile,
+    /// Recurring per-session volume profile with Value Area boxes and Naked POC (`nPOC`) extensions.
+    SessionProfile,
     KeyLevels,
     Avwap,
     Vwap,
@@ -53,6 +55,7 @@ impl StudyKind {
             Self::VolumeDelta => "volumedelta",
             Self::Cvd => "cvd",
             Self::VisibleProfile => "vpvr",
+            Self::SessionProfile => "sessionvp",
             Self::KeyLevels => "keylevels",
             Self::Avwap => "avwap",
             Self::Vwap => "vwap",
@@ -160,7 +163,7 @@ pub const FORMULA_COLORS: [(&str, &str, &str); 12] = [
     ("gray", "#787b86", "#787b8626"),
 ];
 
-pub static STUDIES: [StudyDefinition; 21] = [
+pub static STUDIES: [StudyDefinition; 22] = [
     StudyDefinition { kind: StudyKind::Ema, short: "EMA", group: Group::Price, params: &[p("length", 50, 2, 1000)] },
     StudyDefinition { kind: StudyKind::Sma, short: "SMA", group: Group::Price, params: &[p("length", 50, 2, 1000)] },
     StudyDefinition { kind: StudyKind::Bb, short: "BB", group: Group::Price, params: &[p("length", 20, 2, 1000), x("mult", 2.0, 0.1)] },
@@ -169,7 +172,8 @@ pub static STUDIES: [StudyDefinition; 21] = [
     StudyDefinition { kind: StudyKind::Rsi, short: "RSI", group: Group::Pct, params: &[p("length", 14, 2, 1000)] },
     StudyDefinition { kind: StudyKind::StochRsi, short: "Stoch RSI", group: Group::Pct, params: &[p("rsi", 14, 2, 1000), p("stoch", 14, 2, 1000), p("k", 3, 1, 100), p("d", 3, 1, 100)] },
     StudyDefinition { kind: StudyKind::Macd, short: "MACD", group: Group::Macd, params: &[p("fast", 12, 1, 1000), p("slow", 26, 2, 1000), p("signal", 9, 1, 1000)] },
-    StudyDefinition { kind: StudyKind::KeyLevels, short: "Key Levels", group: Group::Price, params: &[] },
+    // `ranges` 1 adds previous day/week/month high, low and midpoint (PDH/PDL/PDM, PWH/PWL/PWM, PMH/PML/PMM).
+    StudyDefinition { kind: StudyKind::KeyLevels, short: "Key Levels", group: Group::Price, params: &[p("ranges", 1, 0, 1)] },
     // A band of 0 is not drawn. `source` 0 is (H+L+C)/3 (`source_price`), 8 volume; `offset` moves the lines by bars;
     // `mode` 1 makes the bands percent of the VWAP; `hide` 1 draws nothing on daily bars and longer;
     // `timeframe` is a place in VWAP_TIMEFRAMES; `wait` 1 moves only as a bar of it closes.
@@ -186,15 +190,17 @@ pub static STUDIES: [StudyDefinition; 21] = [
     StudyDefinition { kind: StudyKind::Flow, short: "Flow", group: Group::Price, params: &[] },
     StudyDefinition { kind: StudyKind::Sessions, short: "Sessions", group: Group::Price, params: &[] },
     StudyDefinition { kind: StudyKind::Moon, short: "Moon", group: Group::Price, params: &[] },
-    // `view` 0 each bar's, 1 cumulative.
-    StudyDefinition { kind: StudyKind::VolumeDelta, short: "Vol Delta", group: Group::Delta, params: &[p("view", 0, 0, 1)] },
+    // `view` 0 each bar's, 1 cumulative; `highlights` 1 marks > mean + 2σ delta spikes.
+    StudyDefinition { kind: StudyKind::VolumeDelta, short: "Vol Delta", group: Group::Delta, params: &[p("view", 0, 0, 1), p("highlights", 0, 0, 1)] },
     // `reset` 0 never, else one more than a place in VWAP_ANCHORS; `view` 0 a line, 1 candles; `smooth` an EMA's length, 0 none.
     StudyDefinition { kind: StudyKind::Cvd, short: "CVD", group: Group::Cvd, params: &[p("reset", 0, 0, 5), p("view", 0, 0, 1), p("smooth", 0, 0, 1000)] },
     // `side` 0 against the right edge, 1 the left.
     StudyDefinition { kind: StudyKind::VisibleProfile, short: "VPVR", group: Group::Price, params: &[p("rows", 24, 5, 200), p("va", 70, 1, 100), p("width", 30, 5, 90), p("side", 0, 0, 1)] },
+    // `period` 0 day, 1 week, 2 4h; `rows` bins per session; `va` value area %; `npoc` 1 extends untouched POCs.
+    StudyDefinition { kind: StudyKind::SessionProfile, short: "Session VP", group: Group::Price, params: &[p("period", 0, 0, 2), p("rows", 24, 5, 120), p("va", 70, 1, 100), p("npoc", 1, 0, 1)] },
     StudyDefinition { kind: StudyKind::Atr, short: "ATR", group: Group::Atr, params: &[p("length", 14, 2, 1000)] },
-    // `venues` is a bit per venue in the server's order; `measure` 0 coins, 1 dollars; `view` 0 candles, 1 line.
-    StudyDefinition { kind: StudyKind::OpenInterest, short: "Aggregated OI", group: Group::Oi, params: &[p("venues", OI_ALL_VENUES, 1, OI_ALL_VENUES), p("measure", 0, 0, 1), p("view", 0, 0, 1)] },
+    // `venues` is a bit per venue in the server's order; `measure` 0 coins, 1 dollars; `view` 0 candles, 1 line, 2 delta histogram.
+    StudyDefinition { kind: StudyKind::OpenInterest, short: "Aggregated OI", group: Group::Oi, params: &[p("venues", OI_ALL_VENUES, 1, OI_ALL_VENUES), p("measure", 0, 0, 1), p("view", 0, 0, 2)] },
 ];
 
 /// One bit per open interest venue, in the server's order.
@@ -232,7 +238,12 @@ impl StudySpec {
     pub fn id(&self) -> String {
         let defaults = self.def().params;
         let mut n = self.params.len();
-        let kept = if self.kind == StudyKind::Vwap { 4 } else { n };
+        let kept = match self.kind {
+            StudyKind::Vwap => 4,
+            StudyKind::VolumeDelta => 1,
+            StudyKind::KeyLevels => 0,
+            _ => n,
+        };
         while n > kept && defaults.get(n - 1).is_some_and(|d| d.default == self.params[n - 1]) {
             n -= 1;
         }
@@ -245,7 +256,11 @@ impl StudySpec {
         if self.kind == StudyKind::OpenInterest {
             let venues = self.params.first().map_or(OI_ALL_VENUES, |v| *v as u32);
             let measure = if self.param(1) == 1 { "USD" } else { "Coins" };
-            let view = if self.param(2) == 1 { "Line" } else { "Candles" };
+            let view = match self.param(2) {
+                1 => "Line",
+                2 => "Delta",
+                _ => "Candles",
+            };
             let count = if venues == OI_ALL_VENUES { String::new() } else { format!(" · {} venues", venues.count_ones()) };
             return format!("{short} {measure} {view}{count}");
         }
@@ -265,6 +280,13 @@ impl StudySpec {
         }
         if self.kind == StudyKind::VisibleProfile {
             return format!("{short} {}", self.param(0));
+        }
+        if self.kind == StudyKind::SessionProfile {
+            let period = ["1D", "1W", "4h"][self.param(0).min(2)];
+            return format!("{short} {period}");
+        }
+        if self.kind == StudyKind::KeyLevels {
+            return short.to_string();
         }
         if self.kind == StudyKind::Vwap {
             let mut label = format!("{short} ");
@@ -617,6 +639,8 @@ pub fn compute_study_with(spec: &StudySpec, candles: &[Candle], inputs: &StudyIn
             let level = |key, label, color| StudyLine { style: LineStyle::None, color: Some(color), badge: false, ..StudyLine::line(key, label, Vec::new()) };
             study.lines = vec![level("poc", "POC", "#e6f5d3"), level("vah", "VAH", "#7c847d"), level("val", "VAL", "#7c847d")];
         }
+        // Computed by `enrich_chart_study` so `rules-wasm` does not link profile/overlay code.
+        StudyKind::SessionProfile => {}
         StudyKind::Rsi => study.lines.push(StudyLine::line("rsi", label, indicators::rsi(&close, param(0)))),
         StudyKind::StochRsi => {
             let s = indicators::stoch_rsi(&close, param(0), param(1), param(2), param(3));
@@ -902,7 +926,7 @@ fn open_interest_bars(candles: &[Candle], inputs: &StudyInputs<'_>) -> (Vec<Opti
 pub fn open_interest_live(spec: &StudySpec, study: &mut ComputedStudy, candles: &[Candle], inputs: &StudyInputs<'_>) -> bool {
     let Some((open, close)) = inputs.live.filter(|l| candles.last().is_none_or(|c| l.0 > c.open_time)) else { return false };
     let n = candles.len() + 1;
-    if spec.kind != StudyKind::OpenInterest || study.lines.is_empty() || study.lines.iter().any(|l| l.values.len() != n) || !(study.candles.is_empty() || study.candles.len() == n) {
+    if spec.kind != StudyKind::OpenInterest || spec.param(2) == 2 || study.lines.is_empty() || study.lines.iter().any(|l| l.values.len() != n) || !(study.candles.is_empty() || study.candles.len() == n) {
         return false;
     }
     // The steps that start inside it, else the last close before it, held flat.
@@ -935,6 +959,210 @@ const WEEKLY: &str = "#fffcbc";
 const MONTHLY: &str = "#08d48c";
 const YEARLY: &str = "#ff9800";
 const MONDAY: &str = "#cfcfcf";
+const PREV_DAY: &str = "#80cbc4";
+const PREV_WEEK: &str = "#fff59d";
+const PREV_MONTH: &str = "#81c784";
+
+/// Chart-only visual extensions kept outside `compute_study_with` so `rules-wasm`
+/// only links rule-readable core studies:
+/// - `SessionProfile`: recurring per-session Value Area boxes + Naked POC (`nPOC`) lines
+/// - `KeyLevels`: Previous Day / Week / Month High, Mid & Low (`PDH/PDM/PDL`, `PWH/PWM/PWL`, `PMH/PMM/PML`)
+/// - `VolumeDelta`: 2σ anomaly highlight dots
+/// - `OpenInterest`: bar-over-bar `OI Δ` histogram view (`view == 2`)
+pub fn enrich_chart_study(study: &mut ComputedStudy, spec: &StudySpec, candles: &[Candle], inputs: &StudyInputs<'_>) {
+    match spec.kind {
+        StudyKind::SessionProfile => {
+            let (lines, boxes, segments, stats) = session_volume_profile(candles, spec.param(0), spec.param(1), spec.param(2) as f64 / 100.0, spec.param(3) == 1);
+            study.lines = lines;
+            study.boxes = boxes;
+            study.segments = segments;
+            study.stats = stats;
+        }
+        StudyKind::KeyLevels if spec.param(0) == 1 => append_prev_key_levels(study, candles, inputs.days),
+        StudyKind::VolumeDelta if spec.param(1) == 1 => {
+            if let Some(base) = study.lines.first().map(|l| l.values.clone()) {
+                let abs_d: Series = candles.iter().map(|c| (c.volume > 0.0).then(|| indicators::bar_delta(c.volume, c.taker_buy, c.high, c.low, c.close).0.abs())).collect();
+                let flags = indicators::anomalies(&abs_d, 72, 2.0);
+                let dots: Series = base.iter().zip(flags).map(|(v, hot)| if hot { *v } else { None }).collect();
+                study.lines.push(StudyLine { dots: true, color: Some("#ffeb3b"), width: 2.5, badge: false, ..StudyLine::line("highlights", "2σ Highlights", dots) });
+            }
+        }
+        StudyKind::OpenInterest if spec.param(2) == 2 => {
+            let usd = spec.param(1) == 1;
+            let closes = study.lines.iter().find(|l| l.key == "close").map(|l| l.values.as_slice()).unwrap_or(&[]);
+            let mut prev: Option<f64> = None;
+            let delta: Series = closes
+                .iter()
+                .map(|&cur| {
+                    let d = cur.zip(prev).map(|(c, p)| c - p);
+                    if cur.is_some() {
+                        prev = cur;
+                    }
+                    d
+                })
+                .collect();
+            study.candles.clear();
+            study.lines = vec![StudyLine { kind: LineType::Histogram, ..StudyLine::line("delta", if usd { "OI Δ $" } else { "OI Δ" }, delta) }];
+        }
+        _ => {}
+    }
+}
+
+fn append_prev_key_levels(study: &mut ComputedStudy, candles: &[Candle], days: &[Candle]) {
+    let source = if days.is_empty() { candles } else { days };
+    let Some(last_time) = source.last().map(|c| c.open_time) else { return };
+    let daily_source = !days.is_empty() || bar_length(source).is_some_and(|b| b == DAY);
+    #[derive(Clone, Copy)]
+    struct PeriodHL {
+        index: i64,
+        high: f64,
+        low: f64,
+        from: i64,
+        end_idx: usize,
+        complete: bool,
+    }
+    const LOOKBACK: [usize; 3] = [10, 6, 2];
+    let mut cur: [Option<PeriodHL>; 3] = [None; 3];
+    let mut closed: [Vec<(PeriodHL, i64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for (idx, c) in source.iter().enumerate() {
+        let keys = [c.open_time.div_euclid(DAY), week_index(c.open_time), month_index(c.open_time)];
+        for s in 0..3 {
+            match &mut cur[s] {
+                Some(p) if p.index == keys[s] => {
+                    p.high = p.high.max(c.high);
+                    p.low = p.low.min(c.low);
+                    p.end_idx = idx;
+                }
+                Some(p) => {
+                    if p.complete {
+                        closed[s].push((*p, c.open_time));
+                        if closed[s].len() > LOOKBACK[s] {
+                            closed[s].remove(0);
+                        }
+                    }
+                    cur[s] = Some(PeriodHL { index: keys[s], high: c.high, low: c.low, from: c.open_time, end_idx: idx, complete: true });
+                }
+                None => {
+                    cur[s] = Some(PeriodHL { index: keys[s], high: c.high, low: c.low, from: c.open_time, end_idx: idx, complete: s == 0 && daily_source });
+                }
+            }
+        }
+    }
+    const META: [([(&str, &str); 3], (&str, &str), &str); 3] = [
+        ([("pdh", "PDH"), ("pdm", "PDM"), ("pdl", "PDL")], ("uPDH", "uPDL"), PREV_DAY),
+        ([("pwh", "PWH"), ("pwm", "PWM"), ("pwl", "PWL")], ("uPWH", "uPWL"), PREV_WEEK),
+        ([("pmh", "PMH"), ("pmm", "PMM"), ("pml", "PML")], ("uPMH", "uPML"), PREV_MONTH),
+    ];
+    let n = candles.len();
+    for s in 0..3 {
+        let (labels, (uh, ul), color) = META[s];
+        let Some(&(last_p, _)) = closed[s].last() else { continue };
+        let Some(c) = cur[s] else { continue };
+        let vals = [last_p.high, (last_p.high + last_p.low) * 0.5, last_p.low];
+        for k in 0..3 {
+            let (key, label) = labels[k];
+            study.segments.push(StudySegment { from: c.from, to: last_time, price: vals[k], key, label, color });
+            let mut line_vals = vec![None; n];
+            if let Some(last) = line_vals.last_mut() {
+                *last = Some(vals[k]);
+            }
+            study.lines.push(StudyLine { style: LineStyle::None, color: Some(color), badge: false, ..StudyLine::line(key, label, line_vals) });
+        }
+        // Carry earlier completed periods' untouched highs/lows forward until mitigated (LMF keylevels/levels.ts).
+        for &(p, next_from) in closed[s].iter().take(closed[s].len().saturating_sub(1)) {
+            let after = &source[(p.end_idx + 1)..];
+            if !after.iter().any(|b| b.low <= p.high && b.high >= p.high) {
+                study.segments.push(StudySegment { from: next_from, to: last_time, price: p.high, key: labels[0].0, label: uh, color });
+            }
+            if !after.iter().any(|b| b.low <= p.low && b.high >= p.low) {
+                study.segments.push(StudySegment { from: next_from, to: last_time, price: p.low, key: labels[2].0, label: ul, color });
+            }
+        }
+    }
+}
+
+/// Recurring per-session volume profiles (1D, 1W, or 4h) with Value Area boxes
+/// and Naked POC (`nPOC`) lines extended rightward until price mitigates them.
+fn session_volume_profile(
+    candles: &[Candle],
+    period: usize,
+    rows: usize,
+    va_pct: f64,
+    show_npoc: bool,
+) -> (Vec<StudyLine>, Vec<StudyBox>, Vec<StudySegment>, Vec<(&'static str, String)>) {
+    let span = match period {
+        1 => 7 * DAY,
+        2 => 4 * HOUR,
+        _ => DAY,
+    };
+    let n = candles.len();
+    let hidden = |key: &'static str, label: &'static str, values: Series, color: &'static str| StudyLine {
+        style: LineStyle::None,
+        color: Some(color),
+        badge: false,
+        ..StudyLine::line(key, label, values)
+    };
+    if n < 2 || bar_length(candles).is_some_and(|b| b >= span) {
+        return (
+            vec![hidden("poc", "POC", vec![None; n], "#e6f5d3"), hidden("vah", "VAH", vec![None; n], "#5c6bc0"), hidden("val", "VAL", vec![None; n], "#5c6bc0")],
+            Vec::new(),
+            Vec::new(),
+            if n == 0 { Vec::new() } else { vec![("Needs", "shorter bars than the session".to_string())] },
+        );
+    }
+    let opts = indicators::profile::ProfileOptions {
+        bins: rows.max(5),
+        basis: indicators::profile::ProfileBasis::Volume,
+        value_area_pct: va_pct.clamp(0.01, 1.0),
+    };
+    let mut ranges: Vec<(i64, usize, usize)> = Vec::new();
+    for (i, c) in candles.iter().enumerate() {
+        let key = match period {
+            1 => week_index(c.open_time),
+            2 => c.open_time.div_euclid(4 * HOUR),
+            _ => c.open_time.div_euclid(DAY),
+        };
+        match ranges.last_mut() {
+            Some(r) if r.0 == key => r.2 = i,
+            _ => ranges.push((key, i, i)),
+        }
+    }
+    let (mut poc_line, mut vah_line, mut val_line) = (vec![None; n], vec![None; n], vec![None; n]);
+    let (mut boxes, mut segments) = (Vec::new(), Vec::new());
+    let mut naked_count = 0usize;
+    let last_time = candles[n - 1].open_time;
+    let total_sessions = ranges.len();
+    for (si, &(key, i0, i1)) in ranges.iter().enumerate() {
+        if i1 < i0 + 1 {
+            continue;
+        }
+        let Some(prof) = indicators::profile::session_profile(&candles[i0..=i1], key, &opts) else { continue };
+        let (from, to) = (candles[i0].open_time, candles[i1].open_time);
+        for k in i0..=i1 {
+            poc_line[k] = Some(prof.poc);
+            vah_line[k] = Some(prof.vah);
+            val_line[k] = Some(prof.val);
+        }
+        boxes.push(StudyBox { from, to, top: prof.vah, bottom: prof.val, key: "va", label: "VA", color: "#5c6bc0" });
+        if show_npoc && si + 1 < total_sessions {
+            if let Some(hit) = candles[(i1 + 1)..].iter().find(|c| c.low <= prof.poc && c.high >= prof.poc) {
+                segments.push(StudySegment { from, to: hit.open_time, price: prof.poc, key: "poc", label: "POC", color: "#b0bec5" });
+            } else {
+                naked_count += 1;
+                segments.push(StudySegment { from, to: last_time, price: prof.poc, key: "npoc", label: "nPOC", color: "#ffca28" });
+            }
+        } else {
+            segments.push(StudySegment { from, to, price: prof.poc, key: "poc", label: "POC", color: "#e6f5d3" });
+        }
+    }
+    let stats = if show_npoc { vec![("Naked POCs", naked_count.to_string())] } else { Vec::new() };
+    (
+        vec![hidden("poc", "POC", poc_line, "#e6f5d3"), hidden("vah", "VAH", vah_line, "#5c6bc0"), hidden("val", "VAL", val_line, "#5c6bc0")],
+        boxes,
+        segments,
+        stats,
+    )
+}
 
 /// `2d 4h`, `6h`, `3d` — to the hour.
 pub fn format_duration(ms: f64) -> String {
@@ -1974,5 +2202,86 @@ mod tests {
         assert_eq!(format_duration((2 * DAY + 4 * HOUR) as f64), "2d 4h");
         assert_eq!(format_duration((3 * DAY) as f64), "3d");
         assert_eq!(format_duration((6 * HOUR + 59 * 60_000) as f64), "6h");
+    }
+
+    #[test]
+    fn session_profile_tracks_value_area_and_naked_poc_mitigation() {
+        // Day 1 trades at 100..110 (POC near 105); Day 2 jumps to 200..210 (never touches 105 -> nPOC);
+        // Day 3 trades at 150..160 (still never touches 105; Day 2 POC ~205 stays naked too).
+        let t0 = parse_iso("2026-08-03").unwrap();
+        let mut candles = Vec::new();
+        for day in 0..3 {
+            let base = match day {
+                0 => 100.0,
+                1 => 200.0,
+                _ => 150.0,
+            };
+            for h in 0..24 {
+                candles.push(Candle {
+                    open_time: t0 + (day * 24 + h) * HOUR,
+                    open: base + 4.0,
+                    high: base + 10.0,
+                    low: base,
+                    close: base + 5.0,
+                    volume: if h == 12 { 50.0 } else { 5.0 },
+                    quote_volume: None,
+                    taker_buy: None,
+                });
+            }
+        }
+        let spec = &parse_studies("sessionvp", 12)[0];
+        let mut study = compute_study(spec, &candles);
+        enrich_chart_study(&mut study, spec, &candles, &StudyInputs::default());
+        assert_eq!(study.id, "sessionvp:0:24:70:1");
+        assert_eq!(study.boxes.len(), 3, "one value-area box per day");
+        let npocs: Vec<_> = study.segments.iter().filter(|s| s.key == "npoc").collect();
+        assert_eq!(npocs.len(), 2, "both closed days stay naked");
+        assert!(npocs.iter().all(|s| s.to == candles.last().unwrap().open_time));
+
+        // Now add a bar in Day 3 that sweeps back down through Day 1's POC (~105): Day 1 POC becomes mitigated!
+        candles.last_mut().unwrap().low = 100.0;
+        let mut mitigated = compute_study(spec, &candles);
+        enrich_chart_study(&mut mitigated, spec, &candles, &StudyInputs::default());
+        let npocs2: Vec<_> = mitigated.segments.iter().filter(|s| s.key == "npoc").collect();
+        assert_eq!(npocs2.len(), 1, "Day 1 POC was mitigated by the sweep");
+    }
+
+    #[test]
+    fn key_levels_emit_previous_day_week_and_month_hlm_and_preserve_default_id() {
+        let candles = series("2026-07-01", 70, DAY, |i| (None, Some(110.0 + i as f64), Some(90.0 + i as f64), None, None));
+        let spec = &parse_studies("keylevels", 12)[0];
+        assert_eq!(spec.id(), "keylevels");
+        let mut study = compute_study(spec, &candles);
+        enrich_chart_study(&mut study, spec, &candles, &StudyInputs::default());
+        for lbl in ["PDH", "PDM", "PDL", "PWH", "PWM", "PWL", "PMH", "PMM", "PML"] {
+            assert!(study.segments.iter().any(|s| s.label == lbl), "missing {lbl}");
+        }
+        // Monotonically rising daily lows stay untouched -> uPDL carried forward.
+        assert!(study.segments.iter().any(|s| s.label == "uPDL"), "expected untouched historical uPDL");
+        let off_spec = &parse_studies("keylevels:0", 12)[0];
+        let mut off = compute_study(off_spec, &candles);
+        enrich_chart_study(&mut off, off_spec, &candles, &StudyInputs::default());
+        assert!(!off.segments.iter().any(|s| s.label == "PDH"));
+    }
+
+    #[test]
+    fn open_interest_delta_histogram_and_volume_delta_highlights() {
+        let hour = 3_600_000;
+        let candles = series("2026-09-01", 24, hour, |i| (None, Some(110.0), Some(90.0), Some(if i == 23 { 110.0 } else { 101.0 }), Some(if i == 23 { 500.0 } else { 10.0 + (i % 2) as f64 })));
+        let t0 = candles[0].open_time;
+        let steps = vec![(t0, [10.0; 4]), (t0 + hour, [15.0; 4]), (t0 + 2 * hour, [12.0; 4])];
+        let oi_spec = &parse_studies("oi:255:0:2", 12)[0];
+        let oi_inputs = StudyInputs { open_interest: &steps, ..StudyInputs::default() };
+        let mut oi_delta = compute_study_with(oi_spec, &candles[..3], &oi_inputs);
+        enrich_chart_study(&mut oi_delta, oi_spec, &candles[..3], &oi_inputs);
+        assert_eq!(oi_delta.lines[0].kind, LineType::Histogram);
+        assert_eq!(oi_delta.lines[0].values, vec![None, Some(5.0), Some(-3.0)]);
+
+        let vd_spec = &parse_studies("volumedelta:0:1", 12)[0];
+        let mut vd = compute_study(vd_spec, &candles);
+        enrich_chart_study(&mut vd, vd_spec, &candles, &StudyInputs::default());
+        assert_eq!(vd.id, "volumedelta:0:1");
+        let hi = vd.lines.iter().find(|l| l.key == "highlights").expect("highlights line");
+        assert!(hi.dots && hi.values[23].is_some() && hi.values[0].is_none());
     }
 }

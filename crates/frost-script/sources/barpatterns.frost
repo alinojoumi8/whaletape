@@ -1,0 +1,32 @@
+// Bar Patterns (LiquidityMapperFast script/examples.ts)
+// Marks inside bars, outside bars, inside-bar breakouts, failed breaks, and long-wick rejections.
+input showInsideOutside = true "Mark inside/outside bars"
+input showBreakouts = true "Mark breakouts & fails"
+input showRejections = true "Mark wick rejections"
+
+pH = high[1]
+pL = low[1]
+inside = not isna(pH) and high <= pH and low >= pL
+outside = not isna(pH) and high > pH and low < pL
+
+breakUp = inside[1] and close > pH
+breakDn = inside[1] and close < pL
+
+failUp = high[1] > high[2] and close < pL
+failDn = low[1] < low[2] and close > pH
+
+rng = high - low
+upperWick = high - max(open, close)
+lowerWick = min(open, close) - low
+rejTop = not isna(pH) and high > pH and close < pH and rng > 0 and upperWick >= rng * 0.66
+rejBot = not isna(pL) and low < pL and close > pL and rng > 0 and lowerWick >= rng * 0.66
+
+mark(showInsideOutside and inside, "IN", below, gray)
+mark(showInsideOutside and outside, "OUT", above, purple)
+mark(showBreakouts and breakUp, "BO↑", below, green)
+mark(showBreakouts and breakDn, "BO↓", above, red)
+mark(showBreakouts and failUp, "FAIL↓", above, orange)
+mark(showBreakouts and failDn, "FAIL↑", below, aqua)
+mark(showRejections and rejTop, "REJ↓", above, pink)
+mark(showRejections and rejBot, "REJ↑", below, lime)
+plot(na, "Bar Patterns", color = na)

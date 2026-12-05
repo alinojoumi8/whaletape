@@ -1,0 +1,61 @@
+// Volume Pivot Zones (Flowsurface catalog.volume-pivot-zones)
+// Finds local highest-volume bars within `length` on both sides and projects support/resistance
+// zones until wick or close mitigation.
+input length = 10 min 2 max 80 "Pivot half-window"
+input closeMitigate = false "Mitigate on close only"
+input maxZones = 12 min 2 max 40 "Max active zones"
+
+pv = pivothigh(volume, length, length)
+
+state boxIds = list()
+state boxTops = list()
+state boxBots = list()
+state boxSides = list()
+
+k = boxIds.size() - 1
+while k >= 0 {
+  id = boxIds.get(k)
+  topY = boxTops.get(k)
+  botY = boxBots.get(k)
+  side = boxSides.get(k)
+  set_x2(id, bar)
+  broken = closeMitigate ? ((side == 1 and close < botY) or (side == -1 and close > topY)) : ((side == 1 and low < botY) or (side == -1 and high > topY))
+  if broken {
+    boxIds.remove(k)
+    boxTops.remove(k)
+    boxBots.remove(k)
+    boxSides.remove(k)
+  }
+  k = k - 1
+}
+
+if not isna(pv) {
+  b = bar - length
+  o = open[length]
+  c = close[length]
+  h = high[length]
+  l = low[length]
+  isBull = c >= o
+  topY = isBull ? min(o, c) : h
+  botY = isBull ? l : max(o, c)
+  if topY <= botY {
+    topY = h
+    botY = l
+  }
+  col = isBull ? green : red
+  id = box(b, topY, bar, botY, color = alpha(col, 0.16), border = alpha(col, 0.65), width = 1)
+  boxIds.push(id)
+  boxTops.push(topY)
+  boxBots.push(botY)
+  boxSides.push(isBull ? 1 : -1)
+}
+
+while boxIds.size() > maxZones {
+  old = boxIds.shift()
+  boxTops.shift()
+  boxBots.shift()
+  boxSides.shift()
+  delete(old)
+}
+
+plot(na, "Volume Pivot Zones", color = na)

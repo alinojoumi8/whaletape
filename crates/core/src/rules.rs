@@ -159,7 +159,7 @@ impl Source {
         // Their lines are worked out elsewhere (the page's formulas, the bars on
         // screen) or they draw no line at all.
         // Open interest is read from the server, not the candles: not until a rule is handed it.
-        if matches!(spec.kind, StudyKind::Sessions | StudyKind::Moon | StudyKind::VisibleProfile | StudyKind::Flow | StudyKind::Formula | StudyKind::OpenInterest) {
+        if matches!(spec.kind, StudyKind::Sessions | StudyKind::Moon | StudyKind::VisibleProfile | StudyKind::SessionProfile | StudyKind::Flow | StudyKind::Formula | StudyKind::OpenInterest) {
             return fail("this study has no line a rule can read", s);
         }
         Ok(Self::Line(spec, key.to_string()))

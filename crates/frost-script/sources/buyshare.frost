@@ -1,0 +1,19 @@
+// Taker Buy Share % (LMF examples.ts buy-share)
+// Percentage of bar volume executed by aggressive market buyers, oscillating around 50%
+// with an EMA trend line and directional fill.
+pane own
+input smooth = 14 min 1 max 200 "EMA length"
+input upper = 65 min 51 max 95 "Bull guide %"
+input lower = 35 min 5 max 49 "Bear guide %"
+
+d = delta()
+buyPct = volume > 0 ? clamp((volume + d) / (2 * volume) * 100, 0, 100) : na
+avgPct = ema(buyPct, smooth)
+dev = nz(buyPct, 50) - 50
+
+hline(upper, "Bull", alpha(green, 0.35), 1, dashed)
+hline(50, "Balanced", gray, 1, dotted)
+hline(lower, "Bear", alpha(red, 0.35), 1, dashed)
+histogram(dev + 50, "Buy %", dev >= 0 ? alpha(green, 0.32) : alpha(red, 0.32))
+plot(buyPct, "Buy Share %", buyPct >= 50 ? green : red, 1.5)
+plot(avgPct, "EMA", yellow, 2)

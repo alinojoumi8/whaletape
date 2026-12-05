@@ -1,0 +1,23 @@
+// Rolling VWAP (LiquidityMapperFast RVWAP)
+// Sliding-window VWAP that never resets, with optional ±1 and ±2 standard deviation bands.
+input length = 50 min 5 max 1000 "Rolling bars"
+input band1 = 1.0 min 0 max 5 step 0.1 "Band 1 (sigma)"
+input band2 = 2.0 min 0 max 5 step 0.1 "Band 2 (sigma)"
+
+tp = hlc3
+pv = tp * volume
+pv2 = tp * tp * volume
+sumVol = sum(volume, length)
+sumPv = sum(pv, length)
+sumPv2 = sum(pv2, length)
+
+rvwap = sumVol > 0 ? sumPv / sumVol : na
+variance = sumVol > 0 ? max(0, sumPv2 / sumVol - rvwap * rvwap) : 0
+sd = sqrt(variance)
+
+plot(rvwap, "RVWAP", aqua, 2)
+plot(band1 > 0 ? rvwap + band1 * sd : na, "+1s", blue, 1, dashed)
+plot(band1 > 0 ? rvwap - band1 * sd : na, "-1s", blue, 1, dashed)
+plot(band2 > 0 ? rvwap + band2 * sd : na, "+2s", purple, 1, dotted)
+plot(band2 > 0 ? rvwap - band2 * sd : na, "-2s", purple, 1, dotted)
+fill("+1s", "-1s", alpha(blue, 0.09))

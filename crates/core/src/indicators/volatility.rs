@@ -39,3 +39,56 @@ pub fn bollinger(src: &[Option<f64>], len: usize, mult: f64) -> Bollinger {
     };
     Bollinger { upper: band(1.0), lower: band(-1.0), basis }
 }
+
+/// Statistical anomaly flags (`cur > mean + mult * stdev` over prior `len` valid
+/// values, excluding the current bar itself; requires at least 12 valid prior bars).
+pub fn anomalies(src: &[Option<f64>], len: usize, mult: f64) -> Vec<bool> {
+    const MIN_WARMUP: usize = 12;
+    let mut out = vec![false; src.len()];
+    if len < MIN_WARMUP || src.len() <= MIN_WARMUP {
+        return out;
+    }
+    for i in MIN_WARMUP..src.len() {
+        let Some(cur) = src[i].filter(|v| v.is_finite()) else { continue };
+        let start = i.saturating_sub(len);
+        let (mut sum, mut n) = (0.0, 0usize);
+        for v in src[start..i].iter().flatten().copied().filter(|v| v.is_finite()) {
+            sum += v;
+            n += 1;
+        }
+        if n < MIN_WARMUP {
+            continue;
+        }
+        let mean = sum / n as f64;
+        let var: f64 = src[start..i]
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(|v| {
+                let d = v - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / n as f64;
+        let sd = var.sqrt();
+        if sd > 0.0 && cur > mean + mult * sd {
+            out[i] = true;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anomalies_flag_spikes_after_warmup_excluding_current_bar() {
+        let mut vals: Series = (0..20).map(|i| Some(if i % 2 == 0 { 10.0 } else { 12.0 })).collect();
+        vals.push(Some(25.0)); // clearly > mean(11) + 2*sd(1) = 13
+        let flags = anomalies(&vals, 20, 2.0);
+        assert!(flags[..20].iter().all(|f| !*f));
+        assert!(flags[20]);
+    }
+}

@@ -21,6 +21,7 @@ mod econ;
 mod favourites;
 mod flow;
 mod footprint;
+mod funding;
 mod heatmap;
 mod heatmap_history;
 mod footprint_history;
@@ -343,6 +344,7 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
             let long_short = long_short::LongShort::new(doh.clone());
+            let funding = funding::Funding::new(doh.clone());
             let env_or = |cli_val: &str, fallback_var: &str| -> String {
                 let v = cli_val.trim();
                 if !v.is_empty() {
@@ -381,6 +383,7 @@ async fn main() -> anyhow::Result<()> {
                 whales: Some(whales_svc.clone()),
                 hl_whales: Some(hl_whales),
                 long_short,
+                funding,
                 llm,
                 confluence_alerts,
                 telegram,

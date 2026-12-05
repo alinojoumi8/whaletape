@@ -1,0 +1,9 @@
+// Money Flow Index (Flowsurface catalog.mfi)
+// Volume-weighted RSI bounded 0-100.
+pane own
+input length = 14 min 2 max 200 "Length"
+val = mfi(hlc3, length)
+
+hline(80, "Overbought", gray)
+hline(20, "Oversold", gray)
+plot(val, "MFI", purple)

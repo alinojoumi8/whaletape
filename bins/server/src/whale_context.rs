@@ -37,8 +37,12 @@ const MAX_FLOW_MINUTES: usize = 1_440; // 24h at 1m resolution
 const MAX_TRACKED_COINS: usize = 24;
 const DEPTH_BANDS_BP: [f64; 3] = [50.0, 100.0, 250.0]; // 0.5%, 1.0%, 2.5%
 const LT_HALF_LIVES_BP: [f64; 3] = [10.0, 50.0, 250.0];
+/// Dollar-depth envelopes (BTC base USD, scaled by `coin_scale`) for LMF-style Depth Bands on price.
+const DEPTH_ENVELOPE_BASE_USD: [f64; 3] = [10_000_000.0, 50_000_000.0, 100_000_000.0];
 const DEPTH_CLOSING_STRIDE_MIN: i64 = 16; // closing snapshot every 16m (LiquidityMapperFast DepthWatch)
 const MAX_DEPTH_HISTORY: usize = 640; // ~7.1 days at 16m stride
+const MAX_DEPTH_MINUTES: usize = 1_440; // 24h at 1m resolution for synchronized sub-panes
+const MAX_SERIES_POINTS: usize = 720;
 
 // ---------------------------------------------------------------- 1. Size-Tiered Flow & Whale VWAP
 
@@ -99,6 +103,8 @@ struct MinuteFlow {
     close_price: f64,
     /// Per-venue perp taker delta (`buy_usd - sell_usd`) for live minute NL/NS attribution.
     perp_venue_delta: HashMap<String, f64>,
+    /// Per-venue `(exchange_key, is_spot) -> (buy_usd, sell_usd)` for ranked Spot/Perp Flow Column.
+    venue_flow: HashMap<(String, bool), (f64, f64)>,
 }
 
 impl MinuteFlow {
@@ -343,6 +349,18 @@ impl SizeFlowTracker {
             let signed = if order.buy { order.usd } else { -order.usd };
             *bucket.perp_venue_delta.entry(order.venue.clone()).or_insert(0.0) += signed;
         }
+        let ex_key = order
+            .venue
+            .strip_suffix("-perp")
+            .or_else(|| order.venue.strip_suffix("-spot"))
+            .unwrap_or(&order.venue)
+            .to_string();
+        let vf = bucket.venue_flow.entry((ex_key, is_spot)).or_insert((0.0, 0.0));
+        if order.buy {
+            vf.0 += order.usd;
+        } else {
+            vf.1 += order.usd;
+        }
     }
 
     /// Extract live minute-level perp taker delta & close price per venue for NL/NS attribution
@@ -560,6 +578,363 @@ impl SizeFlowTracker {
     pub fn earliest_minute(&self, coin: &str) -> Option<i64> {
         self.coins.get(coin).and_then(|s| s.minutes.front()).map(|m| m.minute)
     }
+
+    /// Bucket the rolling 24h 1-minute `MinuteFlow` ring into synchronized chart bars for the
+    /// Size-Tiered Flow & Trade-Count sub-panes.
+    pub fn series(
+        &self,
+        coin: &str,
+        step_ms: i64,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+        now: i64,
+    ) -> SizeFlowSeriesResponse {
+        let step = clamp_series_step(step_ms);
+        let scale = coin_scale(coin);
+        let mid_cut = 25_000.0 * scale;
+        let whale_cut = 100_000.0 * scale;
+        let to = to_ms.unwrap_or(now).min(now + step);
+        let from = from_ms.unwrap_or(to - DAY_MS).max(to - 7 * DAY_MS);
+
+        let mut dot_rows = Vec::with_capacity(4);
+        let mut size_dots = Vec::with_capacity(3);
+        let mut points = Vec::new();
+
+        if let Some(st) = self.coins.get(coin) {
+            let cur_min = now.div_euclid(MINUTE_MS) * MINUTE_MS;
+            for &mins in &[1i64, 5, 15, 60] {
+                let start = cur_min - (mins - 1) * MINUTE_MS;
+                let (mut buy, mut sell, mut rec) = (0.0f64, 0.0f64, 0usize);
+                for m in &st.minutes {
+                    if m.minute >= start && m.minute <= cur_min {
+                        buy += m.all_buy_usd();
+                        sell += m.all_sell_usd();
+                        rec += 1;
+                    }
+                }
+                let total = buy + sell;
+                dot_rows.push(FlowDotRow {
+                    label: format!("{mins}m"),
+                    buy_usd: buy,
+                    sell_usd: sell,
+                    buy_share: if total > 0.0 { buy / total } else { 0.5 },
+                    recorded_mins: rec,
+                    window_mins: mins as usize,
+                });
+            }
+            let h_start = cur_min - 59 * MINUTE_MS;
+            let (mut r_b, mut r_s, mut m_b, mut m_s, mut w_b, mut w_s) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            for m in &st.minutes {
+                if m.minute >= h_start && m.minute <= cur_min {
+                    r_b += m.retail_spot.buy_usd + m.retail_perp.buy_usd;
+                    r_s += m.retail_spot.sell_usd + m.retail_perp.sell_usd;
+                    m_b += m.mid_spot.buy_usd + m.mid_perp.buy_usd;
+                    m_s += m.mid_spot.sell_usd + m.mid_perp.sell_usd;
+                    w_b += m.whale_spot.buy_usd + m.whale_perp.buy_usd;
+                    w_s += m.whale_spot.sell_usd + m.whale_perp.sell_usd;
+                }
+            }
+            for (label, b, s) in [("Retail", r_b, r_s), ("Mid", m_b, m_s), ("Whale", w_b, w_s)] {
+                let tot = b + s;
+                size_dots.push(FlowDotRow {
+                    label: label.to_string(),
+                    buy_usd: b,
+                    sell_usd: s,
+                    buy_share: if tot > 0.0 { b / tot } else { 0.5 },
+                    recorded_mins: st.minutes.iter().filter(|m| m.minute >= h_start && m.minute <= cur_min).count(),
+                    window_mins: 60,
+                });
+            }
+
+            let mut buckets: BTreeMap<i64, [f64; 9]> = BTreeMap::new();
+            for m in &st.minutes {
+                if m.minute < from || m.minute > to {
+                    continue;
+                }
+                let t = m.minute.div_euclid(step) * step;
+                let e = buckets.entry(t).or_insert([0.0; 9]);
+                e[0] += m.retail_spot.net();
+                e[1] += m.retail_perp.net();
+                e[2] += m.mid_spot.net();
+                e[3] += m.mid_perp.net();
+                e[4] += m.whale_spot.net();
+                e[5] += m.whale_perp.net();
+                e[6] += m.all_buy_usd();
+                e[7] += m.all_sell_usd();
+                e[8] += f64::from(
+                    m.retail_spot.orders()
+                        + m.retail_perp.orders()
+                        + m.mid_spot.orders()
+                        + m.mid_perp.orders()
+                        + m.whale_spot.orders()
+                        + m.whale_perp.orders(),
+                );
+            }
+
+            let mut cum = [0.0f64; 6];
+            for (t, v) in buckets {
+                for i in 0..6 {
+                    cum[i] += v[i];
+                }
+                points.push(SizeFlowSeriesPoint {
+                    t,
+                    retail_spot: v[0],
+                    retail_perp: v[1],
+                    mid_spot: v[2],
+                    mid_perp: v[3],
+                    whale_spot: v[4],
+                    whale_perp: v[5],
+                    cum_retail_spot: cum[0],
+                    cum_retail_perp: cum[1],
+                    cum_mid_spot: cum[2],
+                    cum_mid_perp: cum[3],
+                    cum_whale_spot: cum[4],
+                    cum_whale_perp: cum[5],
+                    buy_usd: v[6],
+                    sell_usd: v[7],
+                    orders: v[8].round() as u32,
+                });
+            }
+            if points.len() > MAX_SERIES_POINTS {
+                let drop_n = points.len() - MAX_SERIES_POINTS;
+                points.drain(..drop_n);
+            }
+        }
+
+        SizeFlowSeriesResponse {
+            coin: coin.to_string(),
+            step_ms: step,
+            mid_cutoff_usd: mid_cut,
+            whale_cutoff_usd: whale_cut,
+            dot_rows,
+            size_dots,
+            points,
+        }
+    }
+
+    /// Ranked multi-exchange Spot vs Perp cumulative volume delta series for the Flow Column panel
+    /// (matching LiquidityMapperFast's `cvd-pane.ts` ranked rows + taker/size dot lamps).
+    pub fn venue_flow_series(
+        &self,
+        coin: &str,
+        window_min: i64,
+        now: i64,
+    ) -> VenueFlowSeriesResponse {
+        let w_min = window_min.clamp(5, 1_440);
+        let cur_min = now.div_euclid(MINUTE_MS) * MINUTE_MS;
+        let start = cur_min - (w_min - 1) * MINUTE_MS;
+        let step_min = if w_min <= 60 { 1 } else if w_min <= 240 { 5 } else { 15 };
+        let step_ms = step_min * MINUTE_MS;
+
+        let Some(st) = self.coins.get(coin) else {
+            return VenueFlowSeriesResponse {
+                coin: coin.to_string(),
+                window_min: w_min,
+                now,
+                dot_rows: Vec::new(),
+                size_dots: Vec::new(),
+                aggregate: VenueFlowRow::empty("all", "ALL VENUES"),
+                venues: Vec::new(),
+            };
+        };
+
+        let base = self.series(coin, step_ms, Some(start), Some(cur_min), now);
+        // Aggregate per exchange and per bucket.
+        let mut times_set: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+        let mut by_ex: HashMap<String, BTreeMap<i64, (f64, f64, f64, f64)>> = HashMap::new();
+        let mut all_buckets: BTreeMap<i64, (f64, f64, f64, f64)> = BTreeMap::new();
+        let mut last_seen: HashMap<String, i64> = HashMap::new();
+
+        for m in &st.minutes {
+            if m.minute < start || m.minute > cur_min {
+                continue;
+            }
+            let t = m.minute.div_euclid(step_ms) * step_ms;
+            times_set.insert(t);
+            for ((ex, is_spot), &(b, s)) in &m.venue_flow {
+                let entry = by_ex.entry(ex.clone()).or_default().entry(t).or_insert((0.0, 0.0, 0.0, 0.0));
+                let agg = all_buckets.entry(t).or_insert((0.0, 0.0, 0.0, 0.0));
+                if *is_spot {
+                    entry.0 += b;
+                    entry.1 += s;
+                    agg.0 += b;
+                    agg.1 += s;
+                } else {
+                    entry.2 += b;
+                    entry.3 += s;
+                    agg.2 += b;
+                    agg.3 += s;
+                }
+                if b + s > 0.0 {
+                    let ls = last_seen.entry(ex.clone()).or_insert(0);
+                    *ls = (*ls).max(m.minute);
+                }
+            }
+        }
+
+        let times: Vec<i64> = times_set.into_iter().collect();
+        let build_row = |id: String, label: String, map: &BTreeMap<i64, (f64, f64, f64, f64)>, stale: bool| -> VenueFlowRow {
+            let (mut spot_cum, mut perp_cum) = (0.0f64, 0.0f64);
+            let (mut spot_gross, mut perp_gross) = (0.0f64, 0.0f64);
+            let mut has_spot = false;
+            let mut has_perp = false;
+            let mut pts = Vec::with_capacity(times.len());
+            for &t in &times {
+                let &(sb, ss, pb, ps) = map.get(&t).unwrap_or(&(0.0, 0.0, 0.0, 0.0));
+                if sb + ss > 0.0 {
+                    has_spot = true;
+                }
+                if pb + ps > 0.0 {
+                    has_perp = true;
+                }
+                spot_gross += sb + ss;
+                perp_gross += pb + ps;
+                spot_cum += sb - ss;
+                perp_cum += pb - ps;
+                pts.push(VenueFlowPoint { t, spot_cvd: spot_cum, perp_cvd: perp_cum });
+            }
+            VenueFlowRow {
+                id,
+                label,
+                gross_usd: spot_gross + perp_gross,
+                spot_net_usd: spot_cum,
+                perp_net_usd: perp_cum,
+                has_spot,
+                has_perp,
+                stale_5m: stale,
+                points: pts,
+            }
+        };
+
+        let aggregate = build_row("all".to_string(), "ALL VENUES".to_string(), &all_buckets, false);
+        let mut venues: Vec<VenueFlowRow> = by_ex
+            .into_iter()
+            .map(|(ex, map)| {
+                let stale = cur_min - last_seen.get(&ex).copied().unwrap_or(0) >= 5 * MINUTE_MS;
+                let label = ex.to_ascii_uppercase();
+                build_row(ex, label, &map, stale)
+            })
+            .filter(|r| r.gross_usd > 0.0)
+            .collect();
+        venues.sort_by(|a, b| b.gross_usd.total_cmp(&a.gross_usd));
+
+        VenueFlowSeriesResponse {
+            coin: coin.to_string(),
+            window_min: w_min,
+            now,
+            dot_rows: base.dot_rows,
+            size_dots: base.size_dots,
+            aggregate,
+            venues,
+        }
+    }
+}
+
+fn clamp_series_step(step_ms: i64) -> i64 {
+    match step_ms {
+        s if s <= MINUTE_MS => MINUTE_MS,
+        s if s <= 3 * MINUTE_MS => 3 * MINUTE_MS,
+        s if s <= 5 * MINUTE_MS => 5 * MINUTE_MS,
+        s if s <= 15 * MINUTE_MS => 15 * MINUTE_MS,
+        s if s <= 30 * MINUTE_MS => 30 * MINUTE_MS,
+        s if s <= 60 * MINUTE_MS => 60 * MINUTE_MS,
+        s if s <= 240 * MINUTE_MS => 240 * MINUTE_MS,
+        _ => 240 * MINUTE_MS,
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowDotRow {
+    pub label: String,
+    pub buy_usd: f64,
+    pub sell_usd: f64,
+    pub buy_share: f64,
+    pub recorded_mins: usize,
+    pub window_mins: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SizeFlowSeriesPoint {
+    pub t: i64,
+    pub retail_spot: f64,
+    pub retail_perp: f64,
+    pub mid_spot: f64,
+    pub mid_perp: f64,
+    pub whale_spot: f64,
+    pub whale_perp: f64,
+    pub cum_retail_spot: f64,
+    pub cum_retail_perp: f64,
+    pub cum_mid_spot: f64,
+    pub cum_mid_perp: f64,
+    pub cum_whale_spot: f64,
+    pub cum_whale_perp: f64,
+    pub buy_usd: f64,
+    pub sell_usd: f64,
+    pub orders: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SizeFlowSeriesResponse {
+    pub coin: String,
+    pub step_ms: i64,
+    pub mid_cutoff_usd: f64,
+    pub whale_cutoff_usd: f64,
+    pub dot_rows: Vec<FlowDotRow>,
+    pub size_dots: Vec<FlowDotRow>,
+    pub points: Vec<SizeFlowSeriesPoint>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VenueFlowPoint {
+    pub t: i64,
+    pub spot_cvd: f64,
+    pub perp_cvd: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VenueFlowRow {
+    pub id: String,
+    pub label: String,
+    pub gross_usd: f64,
+    pub spot_net_usd: f64,
+    pub perp_net_usd: f64,
+    pub has_spot: bool,
+    pub has_perp: bool,
+    pub stale_5m: bool,
+    pub points: Vec<VenueFlowPoint>,
+}
+
+impl VenueFlowRow {
+    fn empty(id: &str, label: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            label: label.to_string(),
+            gross_usd: 0.0,
+            spot_net_usd: 0.0,
+            perp_net_usd: 0.0,
+            has_spot: false,
+            has_perp: false,
+            stale_5m: true,
+            points: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VenueFlowSeriesResponse {
+    pub coin: String,
+    pub window_min: i64,
+    pub now: i64,
+    pub dot_rows: Vec<FlowDotRow>,
+    pub size_dots: Vec<FlowDotRow>,
+    pub aggregate: VenueFlowRow,
+    pub venues: Vec<VenueFlowRow>,
 }
 
 // ---------------------------------------------------------------- 2. Minute-by-Minute NL/NS OI Attribution
@@ -826,6 +1201,238 @@ pub async fn query_nlns(
     attribute_nlns(w_min, &oi_by_venue, &venue_delta, &coin_delta, &prices, fallback_price)
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NlNsSeriesPoint {
+    pub t: i64,
+    pub new_longs_usd: f64,
+    pub new_shorts_usd: f64,
+    pub longs_closed_usd: f64,
+    pub shorts_closed_usd: f64,
+    pub net_oi_change_usd: f64,
+    /// `(newLongs + shortsClosed) - (newShorts + longsClosed)` — LMF's net buyer-attributed positioning delta.
+    pub net_position_usd: f64,
+    pub cum_net_position_usd: f64,
+    pub taker_backed_pct: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NlNsSeriesResponse {
+    pub coin: String,
+    pub step_ms: i64,
+    pub venues_covered: usize,
+    pub points: Vec<NlNsSeriesPoint>,
+}
+
+/// Bucket minute-by-minute per-venue NL/NS OI attributions into aligned `step_ms` chart bars.
+pub fn attribute_nlns_series(
+    coin: &str,
+    step_ms: i64,
+    oi_by_venue: &HashMap<String, Vec<(i64, f64)>>,
+    venue_delta: &HashMap<(String, i64), f64>,
+    coin_delta: &HashMap<i64, f64>,
+    prices: &BTreeMap<i64, f64>,
+    fallback_price: Option<f64>,
+) -> NlNsSeriesResponse {
+    let step = clamp_series_step(step_ms);
+    let mut buckets: BTreeMap<i64, [f64; 6]> = BTreeMap::new(); // [nl, ns, lc, sc, total_abs, taker_backed]
+    let mut venues_covered = 0usize;
+
+    let price_at = |t: i64| -> Option<f64> {
+        prices
+            .range(..=t)
+            .next_back()
+            .map(|(_, &p)| p)
+            .or_else(|| prices.range(t..).next().map(|(_, &p)| p))
+            .or(fallback_price)
+            .filter(|p| p.is_finite() && *p > 0.0)
+    };
+
+    for (oi_venue, pts) in oi_by_venue {
+        if pts.len() < 2 {
+            continue;
+        }
+        venues_covered += 1;
+        let perp_venue = oi_venue_to_perp_venue(oi_venue);
+        for pair in pts.windows(2) {
+            let (t0, oi0) = pair[0];
+            let (t1, oi1) = pair[1];
+            if t1 <= t0 || t1 - t0 > 15 * MINUTE_MS {
+                continue;
+            }
+            let Some(px) = price_at(t1) else { continue };
+            let doi_usd = (oi1 - oi0) * px;
+            if !(doi_usd.is_finite() && doi_usd.abs() > 1.0) {
+                continue;
+            }
+            let mut taker_dir: Option<f64> = None;
+            if let Some(pv) = perp_venue {
+                if let Some(&d) = venue_delta.get(&(pv.to_string(), t1)) {
+                    if d.abs() > 1e-6 {
+                        taker_dir = Some(d);
+                    }
+                }
+            }
+            if taker_dir.is_none() {
+                if let Some(&d) = coin_delta.get(&t1) {
+                    if d.abs() > 1e-6 {
+                        taker_dir = Some(d);
+                    }
+                }
+            }
+            let bucket_t = t1.div_euclid(step) * step;
+            let e = buckets.entry(bucket_t).or_insert([0.0; 6]);
+            let is_buy = match taker_dir {
+                Some(d) => {
+                    e[5] += doi_usd.abs();
+                    d >= 0.0
+                }
+                None => {
+                    let prev_px = price_at(t0).unwrap_or(px);
+                    px >= prev_px
+                }
+            };
+            e[4] += doi_usd.abs();
+            if doi_usd > 0.0 {
+                if is_buy {
+                    e[0] += doi_usd;
+                } else {
+                    e[1] += doi_usd;
+                }
+            } else if is_buy {
+                e[3] += doi_usd.abs();
+            } else {
+                e[2] += doi_usd.abs();
+            }
+        }
+    }
+
+    let mut cum_net = 0.0f64;
+    let mut points: Vec<NlNsSeriesPoint> = buckets
+        .into_iter()
+        .map(|(t, v)| {
+            let net_oi = (v[0] + v[1]) - (v[2] + v[3]);
+            let net_pos = (v[0] + v[3]) - (v[1] + v[2]);
+            cum_net += net_pos;
+            let taker_pct = if v[4] > 0.0 { (v[5] / v[4]) * 100.0 } else { 0.0 };
+            NlNsSeriesPoint {
+                t,
+                new_longs_usd: v[0],
+                new_shorts_usd: v[1],
+                longs_closed_usd: v[2],
+                shorts_closed_usd: v[3],
+                net_oi_change_usd: net_oi,
+                net_position_usd: net_pos,
+                cum_net_position_usd: cum_net,
+                taker_backed_pct: taker_pct,
+            }
+        })
+        .collect();
+    if points.len() > MAX_SERIES_POINTS {
+        let drop_n = points.len() - MAX_SERIES_POINTS;
+        points.drain(..drop_n);
+    }
+
+    NlNsSeriesResponse {
+        coin: coin.to_string(),
+        step_ms: step,
+        venues_covered,
+        points,
+    }
+}
+
+/// Query Postgres `open_interest` + `flow_minute` merged with live taker deltas to return
+/// per-bar NL/NS time series for the synchronized chart sub-pane.
+pub async fn query_nlns_series(
+    pool: &deadpool_postgres::Pool,
+    coin: &str,
+    step_ms: i64,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    now: i64,
+    live_deltas: HashMap<(String, i64), f64>,
+    live_prices: HashMap<i64, f64>,
+    fallback_price: Option<f64>,
+) -> NlNsSeriesResponse {
+    let step = clamp_series_step(step_ms);
+    let to = to_ms.unwrap_or(now).min(now + step);
+    let default_span = (step * 240).clamp(6 * 60 * MINUTE_MS, 7 * DAY_MS);
+    let from = from_ms.unwrap_or(to - default_span).max(to - 14 * DAY_MS);
+    let since_ms = from - MINUTE_MS;
+
+    let Ok(client) = pool.get().await else {
+        return NlNsSeriesResponse { coin: coin.to_string(), step_ms: step, venues_covered: 0, points: Vec::new() };
+    };
+
+    let oi_rows = client
+        .query(
+            "SELECT venue, time, oi FROM open_interest WHERE coin = $1 AND time >= $2 AND time <= $3 ORDER BY venue, time ASC",
+            &[&coin, &since_ms, &to],
+        )
+        .await
+        .unwrap_or_default();
+
+    let mut oi_by_venue: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+    for r in &oi_rows {
+        let venue: String = r.get(0);
+        let time: i64 = r.get(1);
+        let oi: f64 = r.get(2);
+        if oi.is_finite() && oi >= 0.0 {
+            oi_by_venue.entry(venue).or_default().push((time, oi));
+        }
+    }
+
+    let flow_rows = client
+        .query(
+            "SELECT market, minute, buy_usd - sell_usd, price FROM flow_minute WHERE minute >= $1 AND minute <= $2",
+            &[&since_ms, &to],
+        )
+        .await
+        .unwrap_or_default();
+
+    let mut venue_delta: HashMap<(String, i64), f64> = HashMap::new();
+    let mut coin_delta: HashMap<i64, f64> = HashMap::new();
+    let mut prices: BTreeMap<i64, f64> = BTreeMap::new();
+
+    for r in &flow_rows {
+        let market: String = r.get(0);
+        let Some(mr) = MarketRef::parse(&market) else { continue };
+        if mr.venue.kind() != tradoor_venues::Kind::Perp || coin_of_symbol(&mr.symbol) != coin {
+            continue;
+        }
+        let minute: i64 = r.get(1);
+        let delta: f64 = r.get(2);
+        let px: f64 = r.get(3);
+        if delta.is_finite() {
+            *venue_delta.entry((mr.venue.id().to_string(), minute)).or_insert(0.0) += delta;
+            *coin_delta.entry(minute).or_insert(0.0) += delta;
+        }
+        if px.is_finite() && px > 0.0 {
+            prices.insert(minute, px);
+        }
+    }
+
+    for ((venue, minute), delta) in live_deltas {
+        if minute < since_ms || minute > to {
+            continue;
+        }
+        let entry = venue_delta.entry((venue, minute)).or_insert(0.0);
+        if delta.abs() > entry.abs() {
+            let diff = delta - *entry;
+            *entry = delta;
+            *coin_delta.entry(minute).or_insert(0.0) += diff;
+        }
+    }
+    for (minute, px) in live_prices {
+        if minute >= since_ms && minute <= to && px.is_finite() && px > 0.0 {
+            prices.insert(minute, px);
+        }
+    }
+
+    attribute_nlns_series(coin, step, &oi_by_venue, &venue_delta, &coin_delta, &prices, fallback_price)
+}
+
 /// Seed UTC daily session Whale Buy/Sell VWAP from Postgres `whale_event` rows prior to `before_ms`.
 pub async fn query_session_whale_vwap_seed(
     pool: &deadpool_postgres::Pool,
@@ -899,6 +1506,8 @@ pub struct DepthContextSnapshot {
     pub spread_bps: f64,
     pub bands: Vec<DepthBandSnapshot>,
     pub lt: Vec<LtLevelSnapshot>,
+    /// Cumulative-depth envelope prices `[(bidPrice, askPrice); 3]` for `$10M / $50M / $100M` (scaled).
+    pub envelopes: [[f64; 2]; 3],
     pub history_samples: usize,
     pub history_span_hours: f64,
 }
@@ -908,6 +1517,11 @@ struct DepthHistoryPoint {
     at_min: i64,
     /// `[band_0.5%, band_1.0%, band_2.5%]` storing `(bid_usd, ask_usd, imbalance)`
     bands: [(f64, f64, f64); 3],
+    /// `[10bp, 50bp, 250bp]` storing `(bid_usd, ask_usd, skew)`
+    lt: [(f64, f64, f64); 3],
+    spread_bps: f64,
+    /// Cumulative-depth envelope prices `[(bid_px, ask_px); 3]` for `$10M / $50M / $100M` (scaled).
+    envelopes: [(f64, f64); 3],
 }
 
 #[derive(Clone, Debug)]
@@ -919,6 +1533,8 @@ struct LiveDepthReading {
     bands: [(f64, f64, f64, bool, f64, f64); 3],
     /// Per LT half-life: `(bid_usd, ask_usd, skew)`
     lt: [(f64, f64, f64); 3],
+    /// Cumulative-depth envelope prices `[(bid_px, ask_px); 3]` for Depth Bands overlay.
+    envelopes: [(f64, f64); 3],
 }
 
 #[derive(Clone, Debug)]
@@ -927,6 +1543,8 @@ struct CoinDepthState {
     latest: Option<LiveDepthReading>,
     /// Closing-minute snapshots spaced by `DEPTH_CLOSING_STRIDE_MIN` (16m) for multi-day percentile ranks.
     history: VecDeque<DepthHistoryPoint>,
+    /// Fine 1-minute ring (up to 24h) for synchronized Depth / LT / Spread / Depth-Bands chart panes.
+    minute_series: VecDeque<DepthHistoryPoint>,
     /// Last 1-minute sample staged until the 16-minute boundary closes.
     last_recorded_slot: i64,
 }
@@ -981,12 +1599,25 @@ impl DepthContextTracker {
         let mut lt_asks = [0.0f64; 3];
         let max_band_bp = DEPTH_BANDS_BP[2];
 
+        let scale = coin_scale(coin);
+        let env_targets = DEPTH_ENVELOPE_BASE_USD.map(|v| v * scale);
+        let mut env_bid = [0.0f64; 3];
+        let mut env_ask = [0.0f64; 3];
+        let mut cum_bid_usd = 0.0f64;
+        let mut cum_ask_usd = 0.0f64;
+
         for (&cents, &qty) in bids.iter().rev() {
             if qty <= 0.0 {
                 continue;
             }
             let px = cents as f64 / 100.0;
             let usd = px * qty;
+            cum_bid_usd += usd;
+            for i in 0..3 {
+                if env_bid[i] == 0.0 && cum_bid_usd >= env_targets[i] {
+                    env_bid[i] = px;
+                }
+            }
             let d_mid_bp = ((mid - px) / mid * 10_000.0).max(0.0);
             if d_mid_bp <= max_band_bp {
                 for (i, &bp) in DEPTH_BANDS_BP.iter().enumerate() {
@@ -1003,7 +1634,7 @@ impl DepthContextTracker {
                     any_lt = true;
                 }
             }
-            if !any_lt && d_mid_bp > max_band_bp {
+            if !any_lt && d_mid_bp > max_band_bp && env_bid[2] > 0.0 {
                 break;
             }
         }
@@ -1014,6 +1645,12 @@ impl DepthContextTracker {
             }
             let px = cents as f64 / 100.0;
             let usd = px * qty;
+            cum_ask_usd += usd;
+            for i in 0..3 {
+                if env_ask[i] == 0.0 && cum_ask_usd >= env_targets[i] {
+                    env_ask[i] = px;
+                }
+            }
             let d_mid_bp = ((px - mid) / mid * 10_000.0).max(0.0);
             if d_mid_bp <= max_band_bp {
                 for (i, &bp) in DEPTH_BANDS_BP.iter().enumerate() {
@@ -1030,10 +1667,12 @@ impl DepthContextTracker {
                     any_lt = true;
                 }
             }
-            if !any_lt && d_mid_bp > max_band_bp {
+            if !any_lt && d_mid_bp > max_band_bp && env_ask[2] > 0.0 {
                 break;
             }
         }
+
+        let envelopes = [(env_bid[0], env_ask[0]), (env_bid[1], env_ask[1]), (env_bid[2], env_ask[2])];
 
         let mut bands = [(0.0, 0.0, 0.0, false, 0.0, 0.0); 3];
         let mut hist_bands = [(0.0, 0.0, 0.0); 3];
@@ -1056,6 +1695,7 @@ impl DepthContextTracker {
             market: market.to_string(),
             latest: None,
             history: VecDeque::new(),
+            minute_series: VecDeque::new(),
             last_recorded_slot: -1,
         });
         entry.market = market.to_string();
@@ -1065,40 +1705,63 @@ impl DepthContextTracker {
             spread_bps,
             bands,
             lt,
+            envelopes,
         });
 
         let minute_k = now.div_euclid(MINUTE_MS);
+        let point = DepthHistoryPoint {
+            at_min: minute_k,
+            bands: hist_bands,
+            lt,
+            spread_bps,
+            envelopes,
+        };
+        match entry.minute_series.back_mut() {
+            Some(back) if back.at_min == minute_k => *back = point,
+            Some(back) if minute_k > back.at_min => {
+                entry.minute_series.push_back(point);
+                while entry.minute_series.len() > MAX_DEPTH_MINUTES {
+                    entry.minute_series.pop_front();
+                }
+            }
+            None => entry.minute_series.push_back(point),
+            _ => {}
+        }
+
         let slot = minute_k.div_euclid(DEPTH_CLOSING_STRIDE_MIN);
         if slot > entry.last_recorded_slot {
             entry.last_recorded_slot = slot;
-            entry.history.push_back(DepthHistoryPoint {
-                at_min: minute_k,
-                bands: hist_bands,
-            });
+            entry.history.push_back(point);
             while entry.history.len() > MAX_DEPTH_HISTORY {
                 entry.history.pop_front();
             }
         } else if let Some(back) = entry.history.back_mut() {
             // Update the current 16-minute closing snapshot in place until the slot rolls over.
-            back.at_min = minute_k;
-            back.bands = hist_bands;
+            *back = point;
         }
     }
 
-    /// Seed 7-day closing-minute depth percentile baselines from decoded `heatmap_block` 1m columns.
+    /// Seed 7-day closing-minute depth percentile baselines & 24h 1m series from decoded `heatmap_block` columns.
     pub fn seed_heatmap_columns(&mut self, coin: &str, market: &str, step: f64, columns: &[Column]) {
         if !(step.is_finite() && step > 0.0) || columns.is_empty() {
             return;
         }
+        let scale = coin_scale(coin);
+        let env_targets = DEPTH_ENVELOPE_BASE_USD.map(|v| v * scale);
+        let newest_k = columns.last().map(|c| c.k).unwrap_or(0);
+        let fine_cutoff = newest_k - MAX_DEPTH_MINUTES as i64;
         let entry = self.coins.entry(coin.to_string()).or_insert_with(|| CoinDepthState {
             market: market.to_string(),
             latest: None,
             history: VecDeque::new(),
+            minute_series: VecDeque::new(),
             last_recorded_slot: -1,
         });
         for col in columns {
             let slot = col.k.div_euclid(DEPTH_CLOSING_STRIDE_MIN);
-            if slot <= entry.last_recorded_slot {
+            let want_slot = slot > entry.last_recorded_slot;
+            let want_fine = col.k >= fine_cutoff;
+            if !want_slot && !want_fine {
                 continue;
             }
             let mid = (col.base + MID as i64) as f64 * step + step * 0.5;
@@ -1107,6 +1770,8 @@ impl DepthContextTracker {
             }
             let mut b_usd = [0.0f64; 3];
             let mut a_usd = [0.0f64; 3];
+            let mut lt_b = [0.0f64; 3];
+            let mut lt_a = [0.0f64; 3];
             for r in 0..ROWS {
                 let (bid_coins, ask_coins) = col.sides(r);
                 if bid_coins <= 0.0 && ask_coins <= 0.0 {
@@ -1114,13 +1779,47 @@ impl DepthContextTracker {
                 }
                 let px = (col.base + r as i64) as f64 * step + step * 0.5;
                 let d_bp = ((px - mid).abs() / mid) * 10_000.0;
-                if d_bp > DEPTH_BANDS_BP[2] {
-                    continue;
+                if d_bp <= DEPTH_BANDS_BP[2] {
+                    for (i, &bp) in DEPTH_BANDS_BP.iter().enumerate() {
+                        if d_bp <= bp {
+                            b_usd[i] += bid_coins * px;
+                            a_usd[i] += ask_coins * px;
+                        }
+                    }
                 }
-                for (i, &bp) in DEPTH_BANDS_BP.iter().enumerate() {
-                    if d_bp <= bp {
-                        b_usd[i] += bid_coins * px;
-                        a_usd[i] += ask_coins * px;
+                for (i, &hl) in LT_HALF_LIVES_BP.iter().enumerate() {
+                    if d_bp <= 40.0 * hl {
+                        let w = (-d_bp / hl).exp2();
+                        lt_b[i] += bid_coins * px * w;
+                        lt_a[i] += ask_coins * px * w;
+                    }
+                }
+            }
+            // Outward scan from MID for cumulative depth envelope prices.
+            let mut env_bid = [0.0f64; 3];
+            let mut env_ask = [0.0f64; 3];
+            let (mut cb, mut ca) = (0.0f64, 0.0f64);
+            for r in (0..=MID).rev() {
+                let (bc, _) = col.sides(r);
+                if bc > 0.0 {
+                    let px = (col.base + r as i64) as f64 * step + step * 0.5;
+                    cb += bc * px;
+                    for i in 0..3 {
+                        if env_bid[i] == 0.0 && cb >= env_targets[i] {
+                            env_bid[i] = px;
+                        }
+                    }
+                }
+            }
+            for r in MID..ROWS {
+                let (_, ac) = col.sides(r);
+                if ac > 0.0 {
+                    let px = (col.base + r as i64) as f64 * step + step * 0.5;
+                    ca += ac * px;
+                    for i in 0..3 {
+                        if env_ask[i] == 0.0 && ca >= env_targets[i] {
+                            env_ask[i] = px;
+                        }
                     }
                 }
             }
@@ -1130,11 +1829,146 @@ impl DepthContextTracker {
                 let imb = if b + a > 0.0 { (b - a) / (b + a) } else { 0.0 };
                 hist_bands[i] = (b, a, imb);
             }
-            entry.last_recorded_slot = slot;
-            entry.history.push_back(DepthHistoryPoint { at_min: col.k, bands: hist_bands });
-            while entry.history.len() > MAX_DEPTH_HISTORY {
-                entry.history.pop_front();
+            let mut lt = [(0.0, 0.0, 0.0); 3];
+            for i in 0..3 {
+                let (b, a) = (lt_b[i], lt_a[i]);
+                let skew = if b + a > 0.0 { (b - a) / (b + a) } else { 0.0 };
+                lt[i] = (b, a, skew);
             }
+            let point = DepthHistoryPoint {
+                at_min: col.k,
+                bands: hist_bands,
+                lt,
+                spread_bps: (step / mid) * 10_000.0,
+                envelopes: [(env_bid[0], env_ask[0]), (env_bid[1], env_ask[1]), (env_bid[2], env_ask[2])],
+            };
+            if want_fine {
+                entry.minute_series.push_back(point);
+                while entry.minute_series.len() > MAX_DEPTH_MINUTES {
+                    entry.minute_series.pop_front();
+                }
+            }
+            if want_slot {
+                entry.last_recorded_slot = slot;
+                entry.history.push_back(point);
+                while entry.history.len() > MAX_DEPTH_HISTORY {
+                    entry.history.pop_front();
+                }
+            }
+        }
+    }
+
+    /// Return synchronized time series for Depth bands, Liquidity Tracker (LT), Spread, and
+    /// Depth-Band price envelopes over `[from_ms, to_ms]`.
+    pub fn series(
+        &self,
+        coin: &str,
+        step_ms: i64,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+        now: i64,
+    ) -> DepthSeriesResponse {
+        let step = clamp_series_step(step_ms);
+        let scale = coin_scale(coin);
+        let envelope_usd = DEPTH_ENVELOPE_BASE_USD.map(|v| v * scale);
+        let Some(st) = self.coins.get(coin) else {
+            return DepthSeriesResponse {
+                coin: coin.to_string(),
+                market: String::new(),
+                step_ms: step,
+                band_bps: DEPTH_BANDS_BP,
+                lt_half_lives_bp: LT_HALF_LIVES_BP,
+                envelope_usd,
+                points: Vec::new(),
+            };
+        };
+
+        let to = to_ms.unwrap_or(now).min(now + step);
+        let from = from_ms.unwrap_or(to - DAY_MS).max(to - 7 * DAY_MS);
+        let fine_start = st.minute_series.front().map(|p| p.at_min).unwrap_or(i64::MAX);
+
+        // Merge older 16m history (strictly before `minute_series`) with 1m `minute_series`.
+        let merged = st
+            .history
+            .iter()
+            .filter(|p| p.at_min < fine_start)
+            .chain(st.minute_series.iter());
+
+        #[derive(Default)]
+        struct Acc {
+            n: f64,
+            spread: f64,
+            b: [(f64, f64); 3],
+            lt: [(f64, f64); 3],
+            env: [(f64, f64, f64, f64); 3], // (bid_sum, bid_n, ask_sum, ask_n)
+        }
+        let mut buckets: BTreeMap<i64, Acc> = BTreeMap::new();
+        for p in merged {
+            let ms = p.at_min * MINUTE_MS;
+            if ms < from || ms > to {
+                continue;
+            }
+            let t = ms.div_euclid(step) * step;
+            let a = buckets.entry(t).or_default();
+            a.n += 1.0;
+            a.spread += p.spread_bps;
+            for i in 0..3 {
+                a.b[i].0 += p.bands[i].0;
+                a.b[i].1 += p.bands[i].1;
+                a.lt[i].0 += p.lt[i].0;
+                a.lt[i].1 += p.lt[i].1;
+                if p.envelopes[i].0 > 0.0 {
+                    a.env[i].0 += p.envelopes[i].0;
+                    a.env[i].1 += 1.0;
+                }
+                if p.envelopes[i].1 > 0.0 {
+                    a.env[i].2 += p.envelopes[i].1;
+                    a.env[i].3 += 1.0;
+                }
+            }
+        }
+
+        let mut points: Vec<DepthSeriesPoint> = buckets
+            .into_iter()
+            .map(|(t, a)| {
+                let n = a.n.max(1.0);
+                let mut bands = [[0.0f64; 3]; 3];
+                let mut lt = [[0.0f64; 3]; 3];
+                let mut envelopes = [[0.0f64; 2]; 3];
+                for i in 0..3 {
+                    let (bu, au) = (a.b[i].0 / n, a.b[i].1 / n);
+                    let imb = if bu + au > 0.0 { (bu - au) / (bu + au) } else { 0.0 };
+                    bands[i] = [bu, au, imb];
+                    let (lbu, lau) = (a.lt[i].0 / n, a.lt[i].1 / n);
+                    let skew = if lbu + lau > 0.0 { (lbu - lau) / (lbu + lau) } else { 0.0 };
+                    lt[i] = [lbu, lau, skew];
+                    envelopes[i] = [
+                        if a.env[i].1 > 0.0 { a.env[i].0 / a.env[i].1 } else { 0.0 },
+                        if a.env[i].3 > 0.0 { a.env[i].2 / a.env[i].3 } else { 0.0 },
+                    ];
+                }
+                DepthSeriesPoint {
+                    t,
+                    spread_bps: a.spread / n,
+                    bands,
+                    lt,
+                    envelopes,
+                }
+            })
+            .collect();
+        if points.len() > MAX_SERIES_POINTS {
+            let drop_n = points.len() - MAX_SERIES_POINTS;
+            points.drain(..drop_n);
+        }
+
+        DepthSeriesResponse {
+            coin: coin.to_string(),
+            market: st.market.clone(),
+            step_ms: step,
+            band_bps: DEPTH_BANDS_BP,
+            lt_half_lives_bp: LT_HALF_LIVES_BP,
+            envelope_usd,
+            points,
         }
     }
 
@@ -1180,6 +2014,11 @@ impl DepthContextTracker {
             spread_bps: live.spread_bps,
             bands,
             lt,
+            envelopes: [
+                [live.envelopes[0].0, live.envelopes[0].1],
+                [live.envelopes[1].0, live.envelopes[1].1],
+                [live.envelopes[2].0, live.envelopes[2].1],
+            ],
             history_samples,
             history_span_hours,
         })
@@ -1216,6 +2055,441 @@ pub async fn load_heatmap_seed(
         }
     }
     out
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DepthSeriesPoint {
+    pub t: i64,
+    pub spread_bps: f64,
+    /// `[band_0.5%, band_1.0%, band_2.5%]` as `[bidUsd, askUsd, imbalance]`.
+    pub bands: [[f64; 3]; 3],
+    /// `[10bp, 50bp, 250bp]` as `[bidUsd, askUsd, skew]`.
+    pub lt: [[f64; 3]; 3],
+    /// `[$10M, $50M, $100M]` (scaled) as `[bidPrice, askPrice]`; 0 when book did not reach target.
+    pub envelopes: [[f64; 2]; 3],
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DepthSeriesResponse {
+    pub coin: String,
+    pub market: String,
+    pub step_ms: i64,
+    pub band_bps: [f64; 3],
+    pub lt_half_lives_bp: [f64; 3],
+    pub envelope_usd: [f64; 3],
+    pub points: Vec<DepthSeriesPoint>,
+}
+
+// ---------------------------------------------------------------- 4. Absorption & Liquidation Price Profiles
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PriceProfileBin {
+    pub price: f64,
+    pub buy_usd: f64,
+    pub sell_usd: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PriceProfilesResponse {
+    pub coin: String,
+    pub from: i64,
+    pub to: i64,
+    pub step: f64,
+    pub absorption: Vec<PriceProfileBin>,
+    pub liquidations: Vec<PriceProfileBin>,
+    /// OI-by-Price profile (`buyUsd` = OI opened USD at price, `sellUsd` = OI closed USD at price).
+    pub oi: Vec<PriceProfileBin>,
+}
+
+/// Pure OI-by-price mapper (LMF `measures/defs/oi.ts` / `shared/oi-profile.ts`):
+/// returns `(price, opened_usd, closed_usd)` samples for consecutive OI changes per venue.
+pub fn extract_oi_price_samples(
+    oi_by_venue: &HashMap<String, Vec<(i64, f64)>>,
+    prices: &BTreeMap<i64, f64>,
+) -> Vec<(f64, f64, f64)> {
+    let price_at = |t: i64| -> Option<f64> {
+        prices
+            .range(..=t)
+            .next_back()
+            .map(|(_, &p)| p)
+            .or_else(|| prices.range(t..).next().map(|(_, &p)| p))
+            .filter(|p| p.is_finite() && *p > 0.0)
+    };
+    let mut out = Vec::new();
+    for pts in oi_by_venue.values() {
+        for pair in pts.windows(2) {
+            let (t0, oi0) = pair[0];
+            let (t1, oi1) = pair[1];
+            if t1 <= t0 || t1 - t0 > 15 * MINUTE_MS {
+                continue;
+            }
+            let Some(px) = price_at(t1) else { continue };
+            let doi_usd = (oi1 - oi0) * px;
+            if !(doi_usd.is_finite() && doi_usd.abs() > 1.0) {
+                continue;
+            }
+            if doi_usd > 0.0 {
+                out.push((px, doi_usd, 0.0));
+            } else {
+                out.push((px, 0.0, doi_usd.abs()));
+            }
+        }
+    }
+    out
+}
+
+/// Aggregate discrete `absorption`, `liquidation`, and `OI-by-Price` rows onto a uniform price grid
+/// for LMF-style right-edge Absorption, Liquidation, and OI-by-Price profile columns.
+pub async fn query_price_profiles(
+    pool: &deadpool_postgres::Pool,
+    coin: &str,
+    from_ms: i64,
+    to_ms: i64,
+    bins: usize,
+) -> PriceProfilesResponse {
+    let target_bins = bins.clamp(12, 160);
+    let empty = || PriceProfilesResponse {
+        coin: coin.to_string(),
+        from: from_ms,
+        to: to_ms,
+        step: 0.0,
+        absorption: Vec::new(),
+        liquidations: Vec::new(),
+        oi: Vec::new(),
+    };
+    let Ok(client) = pool.get().await else { return empty() };
+    let rows = client
+        .query(
+            "SELECT kind, side, price, usd FROM whale_event
+             WHERE coin = $1 AND at >= $2 AND at <= $3
+               AND kind IN ('absorption', 'liquidation')
+               AND price > 0 AND usd > 0
+             LIMIT 10000",
+            &[&coin, &from_ms, &to_ms],
+        )
+        .await
+        .unwrap_or_default();
+
+    // Also pull open_interest + flow_minute prices for the OI-by-Price profile.
+    let oi_rows = client
+        .query(
+            "SELECT venue, time, oi FROM open_interest
+             WHERE coin = $1 AND time >= $2 AND time <= $3
+             ORDER BY venue, time ASC",
+            &[&coin, &from_ms, &to_ms],
+        )
+        .await
+        .unwrap_or_default();
+    let mut oi_by_venue: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+    for r in &oi_rows {
+        let venue: String = r.get(0);
+        let time: i64 = r.get(1);
+        let oi: f64 = r.get(2);
+        if oi.is_finite() && oi >= 0.0 {
+            oi_by_venue.entry(venue).or_default().push((time, oi));
+        }
+    }
+    let mut prices: BTreeMap<i64, f64> = BTreeMap::new();
+    if !oi_by_venue.is_empty() {
+        let px_rows = client
+            .query(
+                "SELECT market, minute, price FROM flow_minute WHERE minute >= $1 AND minute <= $2 AND price > 0",
+                &[&from_ms, &to_ms],
+            )
+            .await
+            .unwrap_or_default();
+        for r in &px_rows {
+            let market: &str = r.get(0);
+            let minute: i64 = r.get(1);
+            let price: f64 = r.get(2);
+            if MarketRef::parse(market).is_some_and(|mr| coin_of_symbol(&mr.symbol) == coin) && price.is_finite() && price > 0.0 {
+                prices.entry(minute).or_insert(price);
+            }
+        }
+    }
+    let oi_samples = extract_oi_price_samples(&oi_by_venue, &prices);
+
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    let mut parsed: Vec<(bool, bool, f64, f64)> = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let kind: &str = r.get(0);
+        let side: &str = r.get(1);
+        let price: f64 = r.get(2);
+        let usd: f64 = r.get(3);
+        if !(price.is_finite() && price > 0.0 && usd.is_finite() && usd > 0.0) {
+            continue;
+        }
+        lo = lo.min(price);
+        hi = hi.max(price);
+        parsed.push((kind == "absorption", side == "buy", price, usd));
+    }
+    for &(px, _, _) in &oi_samples {
+        lo = lo.min(px);
+        hi = hi.max(px);
+    }
+    if (parsed.is_empty() && oi_samples.is_empty()) || !lo.is_finite() || !hi.is_finite() {
+        return empty();
+    }
+    let span = (hi - lo).max(lo * 0.001);
+    let step = span / (target_bins as f64);
+    let mut abs_map: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+    let mut liq_map: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+    let mut oi_map: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+    for (is_abs, is_buy, px, usd) in parsed {
+        let idx = ((px - lo) / step).floor() as i64;
+        let map = if is_abs { &mut abs_map } else { &mut liq_map };
+        let e = map.entry(idx).or_insert((0.0, 0.0));
+        if is_buy {
+            e.0 += usd;
+        } else {
+            e.1 += usd;
+        }
+    }
+    for (px, opened, closed) in oi_samples {
+        let idx = ((px - lo) / step).floor() as i64;
+        let e = oi_map.entry(idx).or_insert((0.0, 0.0));
+        e.0 += opened;
+        e.1 += closed;
+    }
+    let to_vec = |m: BTreeMap<i64, (f64, f64)>| -> Vec<PriceProfileBin> {
+        m.into_iter()
+            .map(|(idx, (b, s))| PriceProfileBin {
+                price: lo + (idx as f64 + 0.5) * step,
+                buy_usd: b,
+                sell_usd: s,
+            })
+            .collect()
+    };
+    PriceProfilesResponse {
+        coin: coin.to_string(),
+        from: from_ms,
+        to: to_ms,
+        step,
+        absorption: to_vec(abs_map),
+        liquidations: to_vec(liq_map),
+        oi: to_vec(oi_map),
+    }
+}
+
+// ---------------------------------------------------------------- 5. Aggregated Standing Liquidation Map (LMF liq-pane / liq-levels)
+
+#[derive(Clone, Debug)]
+pub struct StandingLiqInput {
+    pub is_long: bool,
+    pub liq_px: f64,
+    pub notional_usd: f64,
+    pub from_hl: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiqLevelBin {
+    pub price: f64,
+    pub long_liq_usd: f64,
+    pub short_liq_usd: f64,
+    pub cum_long_usd: f64,
+    pub cum_short_usd: f64,
+    pub hl_tracked_usd: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiqLevelsResponse {
+    pub coin: String,
+    pub mark: f64,
+    pub reach_pct: f64,
+    pub step: f64,
+    pub hl_positions_count: usize,
+    pub long_total_usd: f64,
+    pub short_total_usd: f64,
+    pub bins: Vec<LiqLevelBin>,
+}
+
+/// Bin standing liquidation clusters (exact Hyperliquid tracked positions + leverage-tier
+/// OI-estimated liquidation clusters) across `[mark*(1-reach), mark*(1+reach)]`.
+pub fn build_liq_levels(
+    coin: &str,
+    mark: f64,
+    reach_pct: f64,
+    bin_count: usize,
+    hl_positions: &[StandingLiqInput],
+    oi_buildup_samples: &[(f64, f64)], // (entry_px, positive_oi_usd)
+) -> LiqLevelsResponse {
+    let reach = reach_pct.clamp(2.0, 35.0);
+    let count = bin_count.clamp(20, 160);
+    if !(mark.is_finite() && mark > 0.0) {
+        return LiqLevelsResponse {
+            coin: coin.to_string(),
+            mark: 0.0,
+            reach_pct: reach,
+            step: 0.0,
+            hl_positions_count: 0,
+            long_total_usd: 0.0,
+            short_total_usd: 0.0,
+            bins: Vec::new(),
+        };
+    }
+    let lo = mark * (1.0 - reach / 100.0);
+    let hi = mark * (1.0 + reach / 100.0);
+    let step = (hi - lo) / count as f64;
+    let mut longs = vec![0.0f64; count];
+    let mut shorts = vec![0.0f64; count];
+    let mut hl_usd = vec![0.0f64; count];
+    let mut hl_count = 0usize;
+
+    let mut add = |px: f64, is_long: bool, usd: f64, from_hl: bool| {
+        if !(px.is_finite() && px >= lo && px <= hi && usd.is_finite() && usd > 0.0) {
+            return;
+        }
+        let idx = (((px - lo) / step).floor() as isize).clamp(0, count as isize - 1) as usize;
+        if is_long {
+            longs[idx] += usd;
+        } else {
+            shorts[idx] += usd;
+        }
+        if from_hl {
+            hl_usd[idx] += usd;
+        }
+    };
+
+    for p in hl_positions {
+        if p.liq_px >= lo && p.liq_px <= hi && p.notional_usd > 0.0 {
+            if p.from_hl {
+                hl_count += 1;
+            }
+            add(p.liq_px, p.is_long, p.notional_usd, p.from_hl);
+        }
+    }
+
+    // Standard crypto leverage distribution (5x, 10x, 20x, 25x, 50x, 100x) around recent OI entries.
+    const TIERS: [(f64, f64); 6] = [
+        (5.0, 0.14),
+        (10.0, 0.24),
+        (20.0, 0.24),
+        (25.0, 0.16),
+        (50.0, 0.14),
+        (100.0, 0.08),
+    ];
+    for &(entry_px, oi_usd) in oi_buildup_samples {
+        if !(entry_px.is_finite() && entry_px > 0.0 && oi_usd > 0.0) {
+            continue;
+        }
+        for &(lev, weight) in &TIERS {
+            let dist = 0.92 / lev; // account for maintenance margin
+            let long_liq = entry_px * (1.0 - dist);
+            let short_liq = entry_px * (1.0 + dist);
+            let slice = oi_usd * weight * 0.5;
+            if long_liq < mark {
+                add(long_liq, true, slice, false);
+            }
+            if short_liq > mark {
+                add(short_liq, false, slice, false);
+            }
+        }
+    }
+
+    // Cumulative curves radiating outward from mark price (down for longs, up for shorts).
+    let mut cum_long = vec![0.0f64; count];
+    let mut cum_short = vec![0.0f64; count];
+    let mid_idx = (((mark - lo) / step).floor() as isize).clamp(0, count as isize - 1) as usize;
+    let mut acc_l = 0.0;
+    for i in (0..=mid_idx).rev() {
+        acc_l += longs[i];
+        cum_long[i] = acc_l;
+    }
+    let mut acc_s = 0.0;
+    for i in mid_idx..count {
+        acc_s += shorts[i];
+        cum_short[i] = acc_s;
+    }
+
+    let long_total_usd: f64 = longs.iter().sum();
+    let short_total_usd: f64 = shorts.iter().sum();
+    let bins = (0..count)
+        .filter(|&i| longs[i] > 0.0 || shorts[i] > 0.0 || cum_long[i] > 0.0 || cum_short[i] > 0.0)
+        .map(|i| LiqLevelBin {
+            price: lo + (i as f64 + 0.5) * step,
+            long_liq_usd: longs[i],
+            short_liq_usd: shorts[i],
+            cum_long_usd: cum_long[i],
+            cum_short_usd: cum_short[i],
+            hl_tracked_usd: hl_usd[i],
+        })
+        .collect();
+
+    LiqLevelsResponse {
+        coin: coin.to_string(),
+        mark,
+        reach_pct: reach,
+        step,
+        hl_positions_count: hl_count,
+        long_total_usd,
+        short_total_usd,
+        bins,
+    }
+}
+
+/// Query recent 24h positive OI entries and combine with tracked Hyperliquid standing positions
+/// to produce an LMF-style standing liquidation map across `±reach_pct%` of mark price.
+pub async fn query_liq_levels(
+    pool: &deadpool_postgres::Pool,
+    coin: &str,
+    mark_hint: Option<f64>,
+    reach_pct: f64,
+    bins: usize,
+    hl_positions: &[StandingLiqInput],
+    now: i64,
+) -> LiqLevelsResponse {
+    let since = now - DAY_MS;
+    let mut oi_by_venue: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+    let mut prices: BTreeMap<i64, f64> = BTreeMap::new();
+    if let Ok(client) = pool.get().await {
+        let oi_rows = client
+            .query(
+                "SELECT venue, time, oi FROM open_interest WHERE coin = $1 AND time >= $2 AND time <= $3 ORDER BY venue, time ASC",
+                &[&coin, &since, &now],
+            )
+            .await
+            .unwrap_or_default();
+        for r in &oi_rows {
+            let venue: String = r.get(0);
+            let time: i64 = r.get(1);
+            let oi: f64 = r.get(2);
+            if oi.is_finite() && oi >= 0.0 {
+                oi_by_venue.entry(venue).or_default().push((time, oi));
+            }
+        }
+        let px_rows = client
+            .query(
+                "SELECT market, minute, price FROM flow_minute WHERE minute >= $1 AND minute <= $2 AND price > 0",
+                &[&since, &now],
+            )
+            .await
+            .unwrap_or_default();
+        for r in &px_rows {
+            let market: &str = r.get(0);
+            let minute: i64 = r.get(1);
+            let price: f64 = r.get(2);
+            if MarketRef::parse(market).is_some_and(|mr| coin_of_symbol(&mr.symbol) == coin) && price.is_finite() && price > 0.0 {
+                prices.entry(minute).or_insert(price);
+            }
+        }
+    }
+    let mark = mark_hint
+        .filter(|m| m.is_finite() && *m > 0.0)
+        .or_else(|| prices.values().next_back().copied())
+        .unwrap_or(0.0);
+    let oi_entries: Vec<(f64, f64)> = extract_oi_price_samples(&oi_by_venue, &prices)
+        .into_iter()
+        .filter(|&(_, opened, _)| opened > 0.0)
+        .map(|(px, opened, _)| (px, opened))
+        .collect();
+    build_liq_levels(coin, mark, reach_pct, bins, hl_positions, &oi_entries)
 }
 
 #[cfg(test)]
@@ -1359,5 +2633,64 @@ mod tests {
         assert_eq!(snap.bands[0].imbalance_pct_rank, Some(100.0));
         // Near-touch LT (10 bp half-life) should skew strongly bullish (> 0.6).
         assert!(snap.lt[0].skew > 0.6);
+
+        // Verify synchronized depth / LT / spread / envelope series extraction.
+        let series = depth.series("BTC", 15 * MINUTE_MS, Some(base_t), Some(base_t + 15 * 16 * MINUTE_MS), base_t + 15 * 16 * MINUTE_MS);
+        assert!(series.points.len() >= 10);
+        let last = series.points.last().unwrap();
+        assert!(last.spread_bps > 15.0);
+        assert!(last.bands[0][2] > 0.4);
+        assert!(last.lt[0][2] > 0.6);
+    }
+
+    #[test]
+    fn size_flow_and_venue_flow_and_nlns_series_bucket_correctly() {
+        let mut tracker = SizeFlowTracker::default();
+        let m0 = (1_700_000_000_000i64 / MINUTE_MS) * MINUTE_MS;
+        tracker.push_order(&mk_order("BTC", "binance-spot", "spot", true, 100_000.0, 250_000.0, m0 + 5_000));
+        tracker.push_order(&mk_order("BTC", "binance-perp", "perp", false, 100_000.0, 120_000.0, m0 + MINUTE_MS + 5_000));
+        tracker.push_order(&mk_order("BTC", "bybit-perp", "perp", true, 100_000.0, 15_000.0, m0 + 2 * MINUTE_MS + 5_000));
+
+        let s = tracker.series("BTC", MINUTE_MS, Some(m0), Some(m0 + 3 * MINUTE_MS), m0 + 3 * MINUTE_MS);
+        assert_eq!(s.points.len(), 3);
+        assert!((s.points[0].whale_spot - 250_000.0).abs() < 1.0);
+        assert!((s.points[1].whale_perp + 120_000.0).abs() < 1.0);
+        assert!((s.points[2].cum_retail_perp - 15_000.0).abs() < 1.0);
+        assert_eq!(s.dot_rows.len(), 4);
+
+        let vf = tracker.venue_flow_series("BTC", 60, m0 + 3 * MINUTE_MS);
+        assert_eq!(vf.venues.len(), 2);
+        assert_eq!(vf.venues[0].id, "binance");
+        assert!(vf.venues[0].has_spot && vf.venues[0].has_perp);
+        assert!((vf.aggregate.spot_net_usd - 250_000.0).abs() < 1.0);
+
+        let mut oi = HashMap::new();
+        oi.insert("binance-usdt".to_string(), vec![(m0, 100.0), (m0 + MINUTE_MS, 105.0), (m0 + 2 * MINUTE_MS, 102.0)]);
+        let mut vd = HashMap::new();
+        vd.insert(("binance-perp".to_string(), m0 + MINUTE_MS), 200_000.0);
+        vd.insert(("binance-perp".to_string(), m0 + 2 * MINUTE_MS), 100_000.0);
+        let mut px = BTreeMap::new();
+        px.insert(m0, 100_000.0);
+        px.insert(m0 + MINUTE_MS, 100_000.0);
+        px.insert(m0 + 2 * MINUTE_MS, 100_000.0);
+        let nlns = attribute_nlns_series("BTC", MINUTE_MS, &oi, &vd, &HashMap::new(), &px, Some(100_000.0));
+        assert_eq!(nlns.points.len(), 2);
+        assert!((nlns.points[0].new_longs_usd - 500_000.0).abs() < 1.0);
+        assert!((nlns.points[1].shorts_closed_usd - 300_000.0).abs() < 1.0);
+        assert!((nlns.points[1].cum_net_position_usd - 800_000.0).abs() < 1.0);
+
+        let oi_samples = extract_oi_price_samples(&oi, &px);
+        assert_eq!(oi_samples.len(), 2);
+        assert!((oi_samples[0].1 - 500_000.0).abs() < 1.0 && oi_samples[0].2 == 0.0);
+        assert!(oi_samples[1].1 == 0.0 && (oi_samples[1].2 - 300_000.0).abs() < 1.0);
+
+        let hl = vec![
+            StandingLiqInput { is_long: true, liq_px: 92_000.0, notional_usd: 2_000_000.0, from_hl: true },
+            StandingLiqInput { is_long: false, liq_px: 108_000.0, notional_usd: 1_500_000.0, from_hl: true },
+        ];
+        let liq = build_liq_levels("BTC", 100_000.0, 20.0, 40, &hl, &[(100_000.0, 5_000_000.0)]);
+        assert_eq!(liq.hl_positions_count, 2);
+        assert!(liq.long_total_usd > 4_000_000.0 && liq.short_total_usd > 3_500_000.0);
+        assert!(liq.bins.iter().any(|b| b.hl_tracked_usd >= 2_000_000.0));
     }
 }

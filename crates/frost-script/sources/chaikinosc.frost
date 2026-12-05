@@ -1,0 +1,13 @@
+// Chaikin Oscillator (Flowsurface catalog.chaikin-oscillator)
+// Fast EMA minus slow EMA of the Accumulation/Distribution line.
+pane own
+input fastLen = 3 min 1 max 100 "Fast EMA"
+input slowLen = 10 min 2 max 200 "Slow EMA"
+
+rng = high - low
+mfm = rng > 0 ? ((close - low) - (high - close)) / rng : 0
+ad = cum(mfm * volume)
+osc = ema(ad, fastLen) - ema(ad, slowLen)
+
+hline(0, "Zero", gray)
+histogram(osc, "Chaikin Osc", osc >= 0 ? green : red)

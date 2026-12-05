@@ -175,7 +175,7 @@ export const FIELDS: RuleSource[] = [
 ];
 
 /** Studies whose lines are not the candles' alone, or that draw none: no rule reads them. */
-const UNREAD = new Set(['formula', 'sessions', 'moon', 'vpvr', 'flow', 'oi']);
+const UNREAD = new Set(['formula', 'sessions', 'moon', 'vpvr', 'sessionvp', 'flow', 'oi']);
 
 /** The lines of a chart's studies a rule may read. */
 export function studySources(studies: StudyMeta[]): RuleSource[] {

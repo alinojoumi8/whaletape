@@ -1,0 +1,22 @@
+// Triple Moving Averages (Flowsurface core.moving-averages)
+// Fast, medium, and slow EMA or SMA lines together on the price chart.
+input kind = "EMA" from "EMA", "SMA" "Type"
+input fastLen = 9 min 2 max 1000 "Fast"
+input medLen = 21 min 2 max 1000 "Medium"
+input slowLen = 50 min 2 max 1000 "Slow"
+
+fEma = ema(close, fastLen)
+mEma = ema(close, medLen)
+sEma = ema(close, slowLen)
+fSma = sma(close, fastLen)
+mSma = sma(close, medLen)
+sSma = sma(close, slowLen)
+
+fast = kind == "EMA" ? fEma : fSma
+medium = kind == "EMA" ? mEma : mSma
+slow = kind == "EMA" ? sEma : sSma
+
+title(kind + " " + str(fastLen) + "/" + str(medLen) + "/" + str(slowLen))
+plot(fast, "Fast", aqua)
+plot(medium, "Medium", green)
+plot(slow, "Slow", red)

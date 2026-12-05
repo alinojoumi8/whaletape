@@ -8,7 +8,7 @@ use tradoor_core::format::{format_compact, format_countdown, format_price, forma
 use tradoor_core::live::LiveBar;
 use tradoor_core::indicators::profile::value_area;
 use tradoor_core::indicators::bar_delta;
-use tradoor_core::studies::{anchor_period, compute_study_with, idle_study, open_interest_live, parse_studies, ComputedStudy, Group, LineStyle, LineType, Pattern, StudyFill, StudyInputs, StudyKind, StudySpec, Tone, source_price};
+use tradoor_core::studies::{anchor_period, compute_study_with, enrich_chart_study, idle_study, open_interest_live, parse_studies, ComputedStudy, Group, LineStyle, LineType, Pattern, StudyFill, StudyInputs, StudyKind, StudySpec, Tone, source_price};
 use tradoor_core::time::DAY;
 use tradoor_core::{Candle, ChartTimeframe, Interval};
 use tradoor_core::timeframe::Source;
@@ -48,12 +48,18 @@ const MARK: f32 = 34.0;
 /// own hourly and daily bars; volume delta waits for a bar's buyers, which only
 /// a closed one reports.
 fn reads_bars(kind: StudyKind) -> bool {
-    !matches!(kind, StudyKind::VwapLevels | StudyKind::VolumeDelta | StudyKind::VisibleProfile | StudyKind::Flow | StudyKind::Formula)
+    !matches!(kind, StudyKind::VwapLevels | StudyKind::VolumeDelta | StudyKind::VisibleProfile | StudyKind::SessionProfile | StudyKind::Flow | StudyKind::Formula)
 }
 
 /// The bars a study is worked out over: the closed ones and the forming one,
 /// but closed alone for volume delta, and for open interest, which folds the
 /// forming bar in itself.
+fn compute_chart_study(spec: &StudySpec, candles: &[Candle], inputs: &StudyInputs<'_>) -> ComputedStudy {
+    let mut out = compute_study_with(spec, candles, inputs);
+    enrich_chart_study(&mut out, spec, candles, inputs);
+    out
+}
+
 fn study_bars<'a>(kind: StudyKind, closed: &'a [Candle], bars: &'a [Candle]) -> &'a [Candle] {
     if matches!(kind, StudyKind::OpenInterest | StudyKind::VolumeDelta) { closed } else { bars }
 }
@@ -1090,7 +1096,7 @@ impl Chart {
             let mut tail = if same_bar && !oi && spec.kind != StudyKind::Cvd { *kept } else { n };
             loop {
                 let at = from(tail);
-                let part = compute_study_with(spec, if at == 0 { study_bars(spec.kind, &self.candles, &self.bars) } else { &self.bars[at..] }, &inputs);
+                let part = compute_chart_study(spec, if at == 0 { study_bars(spec.kind, &self.candles, &self.bars) } else { &self.bars[at..] }, &inputs);
                 if at == 0 {
                     *study = part;
                 } else if !(part.lines.len() == study.lines.len() && study.lines.iter_mut().zip(&part.lines).all(|(w, p)| splice(&mut w.values, &p.values, at))) {
@@ -1120,7 +1126,7 @@ impl Chart {
         let inputs = StudyInputs { open_interest: &self.open_interest, live: self.live.map(|l| (l.open_time, l.close)), days: &self.days, hourly: &self.level_bars[0], daily: &self.level_bars[1] };
         for (spec, study) in self.study_specs.iter().zip(self.studies.iter_mut()) {
             if spec.kind == kind && !self.hidden.contains(&study.id) {
-                *study = compute_study_with(spec, study_bars(kind, &self.candles, &self.bars), &inputs);
+                *study = compute_chart_study(spec, study_bars(kind, &self.candles, &self.bars), &inputs);
             }
         }
     }
@@ -1132,7 +1138,7 @@ impl Chart {
     /// Every study worked out but the hidden ones, which wait until shown.
     fn compute_studies(&self, specs: &[StudySpec]) -> Vec<ComputedStudy> {
         let inputs = self.study_inputs();
-        specs.iter().map(|s| if self.hidden.contains(&s.id()) { idle_study(s) } else { compute_study_with(s, study_bars(s.kind, &self.candles, &self.bars), &inputs) }).collect()
+        specs.iter().map(|s| if self.hidden.contains(&s.id()) { idle_study(s) } else { compute_chart_study(s, study_bars(s.kind, &self.candles, &self.bars), &inputs) }).collect()
     }
 
     /// One liquidation, to ping beside the candles until it fades.
@@ -1365,7 +1371,7 @@ impl Chart {
         let inputs = StudyInputs { open_interest: &self.open_interest, live: self.live.map(|l| (l.open_time, l.close)), days: &self.days, hourly: &self.level_bars[0], daily: &self.level_bars[1] };
         for (spec, study) in self.study_specs.iter().zip(self.studies.iter_mut()) {
             match (was.contains(&study.id), self.hidden.contains(&study.id)) {
-                (true, false) => *study = compute_study_with(spec, study_bars(spec.kind, &self.candles, &self.bars), &inputs),
+                (true, false) => *study = compute_chart_study(spec, study_bars(spec.kind, &self.candles, &self.bars), &inputs),
                 (false, true) => *study = idle_study(spec),
                 _ => {}
             }
@@ -1475,7 +1481,7 @@ impl Chart {
 
     /// How tall the footprint's table stands on a plot `plot_h` tall: nothing with it off.
     fn footprint_table(&self, plot_h: f32) -> f32 {
-        if self.footprint_options.stats { footprint::table_height(self.footprint_table_row, plot_h) } else { 0.0 }
+        if self.footprint_options.stats { footprint::table_height_for(self.footprint_table_row, plot_h, self.footprint_options.stats_preset) } else { 0.0 }
     }
 
     /// Where the footprint's table starts, when one is drawn.
@@ -1512,17 +1518,18 @@ impl Chart {
     }
 
     /// How a level reads — `split`, `delta`, `total`, `cluster`, `ladder` —
-    /// and what else a column carries, as `mode;va;stats;profile;tableRow`.
+    /// and what else a column carries, as `mode;va;stats;profile;tableRow[;traps[;statsPreset]]`.
     pub fn set_footprint_options(&mut self, raw: &str) {
         let mut parts = raw.split(';');
         let on = |part: Option<&str>| part != Some("0");
-        let options = footprint::Options {
-            mode: footprint::Mode::parse(parts.next().unwrap_or_default()),
-            value_area: on(parts.next()),
-            stats: on(parts.next()),
-            profile: on(parts.next()),
-        };
+        let mode = footprint::Mode::parse(parts.next().unwrap_or_default());
+        let value_area = on(parts.next());
+        let stats = on(parts.next());
+        let profile = on(parts.next());
         let row = parts.next().and_then(tradoor_core::format::parse_number).map_or(footprint::TABLE_ROW, |v| footprint::table_row(v as f32));
+        let traps = on(parts.next());
+        let stats_preset = parts.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(3);
+        let options = footprint::Options { mode, value_area, stats, profile, traps, stats_preset };
         if self.footprint_options != options || self.footprint_table_row != row {
             self.footprint_options = options;
             self.footprint_table_row = row;
@@ -3277,7 +3284,22 @@ impl Chart {
             let newest = self.newest_time();
             let placed: Vec<(f64, &footprint::Bar)> =
                 self.footprint.iter().filter(|bar| bar.time <= newest).filter_map(|bar| time_to_logical(&self.times, bar.time as f64).map(|l| (l, bar))).collect();
-            footprint::paint(f, &view, &placed, self.footprint_options, self.footprint_step(&price));
+            let step = self.footprint_step(&price);
+            footprint::paint(f, &view, &placed, self.footprint_options, step);
+            if self.footprint_options.traps && !self.candles.is_empty() {
+                let tail = &self.candles[self.candles.len().saturating_sub(28)..];
+                let atr = tradoor_core::indicators::atr(tail, 14.min(tail.len().max(1))).into_iter().rev().flatten().next().unwrap_or(0.0);
+                if atr > 0.0 {
+                    let closed_pairs: Vec<(f64, &footprint::Bar, Candle)> = placed
+                        .iter()
+                        .filter_map(|&(l, fp)| {
+                            let idx = l.round() as usize;
+                            self.candles.get(idx).filter(|c| c.open_time == fp.time).map(|c| (l, fp, *c))
+                        })
+                        .collect();
+                    footprint::paint_traps(f, &view, &closed_pairs, atr, step);
+                }
+            }
             // Its top edge lights up when it is about to be taken, or is held.
             if let Some(top) = self.table_top().filter(|_| matches!(self.drag, Drag::Table { .. }) || self.crosshair.is_some_and(|(x, y)| x < price.plot.w && self.tool.is_none() && self.on_table_edge(y))) {
                 f.hline(price.plot.x, price.plot.right(), top, 1.0, t.text.with_alpha(170));
@@ -4295,7 +4317,7 @@ impl Chart {
                     visible += 1;
                 }
                 // A hidden study holds no lines; its settings still list them, from no bars at all.
-                let unread = hidden.then(|| compute_study_with(spec, &[], &StudyInputs::default()));
+                let unread = hidden.then(|| compute_chart_study(spec, &[], &StudyInputs::default()));
                 let lines = unread.as_ref().map_or(&s.lines, |u| &u.lines);
                 StudyMeta {
                     id: s.id.clone(),
@@ -4641,7 +4663,7 @@ impl Chart {
             // The crosshair, set above, is all a held finger moves.
             Drag::Table { grab } => {
                 if let Some(pane) = self.panes.first() {
-                    self.footprint_table_row = footprint::table_row_for(pane.plot.bottom() - (y - grab), pane.plot.h);
+                    self.footprint_table_row = footprint::table_row_for_preset(pane.plot.bottom() - (y - grab), pane.plot.h, self.footprint_options.stats_preset);
                     self.touch();
                 }
             }

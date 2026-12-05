@@ -32,7 +32,7 @@ const MATCH_MS = 1_500;
  * what the book is doing now.
  */
 export const PULL_HALF_LIFE_MS = 30_000;
-const fade = (v: number, from: number, to: number): number => v * 2 ** (-(to - from) / PULL_HALF_LIFE_MS);
+const fade = (v: number, from: number, to: number, halfLifeMs = PULL_HALF_LIFE_MS): number => v * 2 ** (-(to - from) / halfLifeMs);
 
 export type FlowState = SocketState | 'none';
 
@@ -246,9 +246,9 @@ export class Book {
   }
 
   /** Pulled (below zero) or stacked at a price, faded to `now`. */
-  pulled(price: number, now: number): number {
+  pulled(price: number, now: number, halfLifeMs = PULL_HALF_LIFE_MS): number {
     const held = this.pulls.get(price);
-    return held ? fade(held[0], held[1], now) : 0;
+    return held ? fade(held[0], held[1], now, halfLifeMs) : 0;
   }
 
   /** A trade: it takes from the side it hit, which a level shrinking then is not a pull. */
@@ -839,8 +839,8 @@ export class Tally {
   }
 
   /** Pulled or stacked at a price since the last clear, faded to `now`. */
-  pull(book: Book, price: number, now: number): number {
+  pull(book: Book, price: number, now: number, halfLifeMs = PULL_HALF_LIFE_MS): number {
     const base = this.pullBase.get(price);
-    return book.pulled(price, now) - (base ? fade(base[0], base[1], now) : 0);
+    return book.pulled(price, now, halfLifeMs) - (base ? fade(base[0], base[1], now, halfLifeMs) : 0);
   }
 }

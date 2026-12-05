@@ -66,11 +66,15 @@ pub struct Options {
     pub stats: bool,
     /// Every visible bar summed by price, drawn against the right edge.
     pub profile: bool,
+    /// Highlight rejected aggressive buying/selling trapped in long wicks.
+    pub traps: bool,
+    /// Bar stats table preset: 0 Default, 1 Flow (Buy/Sell/Delta/Imb/Stacked), 2 Full.
+    pub stats_preset: u8,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { mode: Mode::default(), value_area: true, stats: true, profile: true }
+        Self { mode: Mode::default(), value_area: true, stats: true, profile: true, traps: true, stats_preset: 0 }
     }
 }
 
@@ -113,6 +117,18 @@ const PROFILE_SHARE: f32 = 0.12;
 /// The table under the bars, a row a figure. The extremes are read at each
 /// minute's close, so they are near the true ones, not the true ones.
 pub const TABLE_ROWS: [&str; 5] = ["Volume", "Delta", "Delta %", "Max Δ ≈", "Min Δ ≈"];
+const TABLE_ROWS_FLOW: [&str; 5] = ["Buy Vol", "Sell Vol", "Delta", "Imb #", "Stacked"];
+const TABLE_ROWS_LMF: [&str; 6] = ["POC", "POC Δ", "Effort", "Δ vs Bar", "Imb #", "Stacked"];
+const TABLE_ROWS_FULL: [&str; 11] = ["Volume", "Buy Vol", "Sell Vol", "Delta", "Delta %", "Max Δ ≈", "Min Δ ≈", "POC Δ", "Effort", "Δ vs Bar", "Imb #"];
+
+pub fn table_rows(preset: u8) -> &'static [&'static str] {
+    match preset {
+        1 => &TABLE_ROWS_FLOW,
+        2 => &TABLE_ROWS_LMF,
+        3 => &TABLE_ROWS_FULL,
+        _ => &TABLE_ROWS,
+    }
+}
 /// How tall one row of that table stands, until the reader drags its top edge.
 pub const TABLE_ROW: f32 = 26.0;
 /// How short and how tall the reader can make a row.
@@ -129,12 +145,20 @@ pub fn table_row(row: f32) -> f32 {
 
 /// The row height that makes the table `height` tall on a plot `plot_h` tall, as near as it goes.
 pub fn table_row_for(height: f32, plot_h: f32) -> f32 {
-    table_row(height.min(plot_h * TABLE_SHARE) / TABLE_ROWS.len() as f32)
+    table_row_for_preset(height, plot_h, 0)
+}
+
+pub fn table_row_for_preset(height: f32, plot_h: f32, preset: u8) -> f32 {
+    table_row(height.min(plot_h * TABLE_SHARE) / table_rows(preset).len() as f32)
 }
 
 /// How tall the table under the bars stands, which the price scale keeps clear.
 pub fn table_height(row: f32, plot_h: f32) -> f32 {
-    (row * TABLE_ROWS.len() as f32).min(plot_h * TABLE_SHARE)
+    table_height_for(row, plot_h, 0)
+}
+
+pub fn table_height_for(row: f32, plot_h: f32, preset: u8) -> f32 {
+    (row * table_rows(preset).len() as f32).min(plot_h * TABLE_SHARE)
 }
 
 /// What the chart lends the painter: where things go, and what they look like.
@@ -441,7 +465,95 @@ pub fn paint(f: &mut Frame, view: &View<'_>, bars: &[(f64, &Bar)], options: Opti
     }
 
     if options.stats {
-        table(f, view, &rows);
+        table(f, view, &rows, step, options.stats_preset);
+    }
+}
+
+/// Rejected aggressive buying (upper wick) or selling (lower wick), following LMF `traps.ts`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrapZone {
+    pub bottom: f64,
+    pub top: f64,
+    pub trapped_buyers: bool,
+    pub net_delta: f64,
+}
+
+/// Detect a wick trap on one footprint bar:
+/// wick >= 1/3 candle range, net aggressive wick delta >= typical_delta, and
+/// close >= 1 ATR past aggressors' volume-weighted entry price.
+pub fn detect_trap(bar: &Bar, candle: &tradoor_core::Candle, typical_delta: f64, atr: f64) -> Option<TrapZone> {
+    let range = candle.high - candle.low;
+    if !(range > 0.0 && typical_delta > 0.0 && atr > 0.0) || bar.levels.is_empty() {
+        return None;
+    }
+    let body_hi = candle.open.max(candle.close);
+    let body_lo = candle.open.min(candle.close);
+    // Upper wick: trapped aggressive buyers.
+    if candle.high - body_hi >= range / 3.0 {
+        let (mut net, mut vwap_num, mut vwap_den) = (0.0, 0.0, 0.0);
+        for &(price, buy, sell) in &bar.levels {
+            if price >= body_hi {
+                net += buy - sell;
+                vwap_num += price * buy;
+                vwap_den += buy;
+            }
+        }
+        if net >= typical_delta && vwap_den > 0.0 && (vwap_num / vwap_den) - candle.close >= atr {
+            return Some(TrapZone { bottom: body_hi, top: candle.high, trapped_buyers: true, net_delta: net });
+        }
+    }
+    // Lower wick: trapped aggressive sellers.
+    if body_lo - candle.low >= range / 3.0 {
+        let (mut net_sell, mut vwap_num, mut vwap_den) = (0.0, 0.0, 0.0);
+        for &(price, buy, sell) in &bar.levels {
+            if price <= body_lo {
+                net_sell += sell - buy;
+                vwap_num += price * sell;
+                vwap_den += sell;
+            }
+        }
+        if net_sell >= typical_delta && vwap_den > 0.0 && candle.close - (vwap_num / vwap_den) >= atr {
+            return Some(TrapZone { bottom: candle.low, top: body_lo, trapped_buyers: false, net_delta: -net_sell });
+        }
+    }
+    None
+}
+
+/// Paint amber trap outlines over closed footprint bars where aggressive wick entries were rejected.
+pub fn paint_traps(f: &mut Frame, view: &View<'_>, bars: &[(f64, &Bar, tradoor_core::Candle)], atr: f64, step: f64) {
+    if bars.is_empty() || !(atr > 0.0) {
+        return;
+    }
+    let mut abs_deltas: Vec<f64> = bars
+        .iter()
+        .map(|(_, bar, _)| bar.levels.iter().map(|(_, b, s)| b - s).sum::<f64>().abs())
+        .filter(|d| *d > 0.0)
+        .collect();
+    if abs_deltas.is_empty() {
+        return;
+    }
+    tradoor_core::sort::heap_sort_by(&mut abs_deltas, |a, b| a < b);
+    let typical_delta = abs_deltas[abs_deltas.len() / 2];
+    let above = Rect { h: view.plot.h - view.table, ..view.plot };
+    let amber = Color::hex(0xffb300);
+    for (logical, bar, candle) in bars {
+        let x = (view.x)(*logical);
+        let s = slot(x, view.bar_spacing);
+        if s.left + s.width < view.plot.x || s.left > view.plot.right() {
+            continue;
+        }
+        let Some(trap) = detect_trap(bar, candle, typical_delta, atr) else { continue };
+        let st = if step > 0.0 { step } else { level_step(bar) };
+        let y_top = (view.y)(trap.top + st).max(above.y);
+        let y_bot = (view.y)(trap.bottom).min(above.bottom());
+        if y_bot <= y_top {
+            continue;
+        }
+        f.rect(s.cells, y_top, s.cells_width, y_bot - y_top, amber.with_alpha(44));
+        f.stroke_rect(s.cells, y_top, s.cells_width, y_bot - y_top, 1.5, amber);
+        if let Some(size) = fitted_up_to(view, "TRAP", s.cells_width, (y_bot - y_top).min(14.0), 9.5) {
+            f.text(s.cells + s.cells_width / 2.0, y_top + (y_bot - y_top) / 2.0, "TRAP".to_string(), amber, Align::Center, Baseline::Middle, size, None, Some(above));
+        }
     }
 }
 
@@ -474,48 +586,105 @@ fn on_or_past(view: &View<'_>, text: &str, bar: f32, room: f32, row: f32) -> Opt
     }
 }
 
+fn bar_imbalance_counts(bar: &Bar, step: f64) -> (f64, f64) {
+    let loudest = bar.levels.iter().map(|(_, buy, sell)| buy.max(*sell)).fold(0.0_f64, f64::max);
+    if loudest <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let st = if step > 0.0 { step } else { level_step(bar) };
+    let at = |price: f64| bar.levels.iter().find(|(p, _, _)| (p - price).abs() < st / 2.0);
+    let mut bought = vec![false; bar.levels.len()];
+    let mut sold = vec![false; bar.levels.len()];
+    let mut net_imb = 0i32;
+    for (i, (price, buy, sell)) in bar.levels.iter().enumerate() {
+        let below_sell = at(*price - st).map_or(0.0, |(_, _, s)| *s);
+        let above_buy = at(*price + st).map_or(0.0, |(_, b, _)| *b);
+        let (bi, si) = imbalanced(*buy, *sell, below_sell, above_buy, loudest);
+        bought[i] = bi;
+        sold[i] = si;
+        net_imb += i32::from(bi) - i32::from(si);
+    }
+    let net_stack = stacked(&bought).len() as i32 - stacked(&sold).len() as i32;
+    (f64::from(net_imb), f64::from(net_stack))
+}
+
 /// What each bar came to, in a table along the foot of the plot: a row a
 /// figure, a cell a bar, under the bar it belongs to. Each row is shaded
 /// against its own loudest on screen, so a big bar stands out of its row.
-fn table(f: &mut Frame, view: &View<'_>, rows: &[(f32, Bar)]) {
+fn table(f: &mut Frame, view: &View<'_>, rows: &[(f32, Bar)], step: f64, preset: u8) {
     let t = view.theme;
-    let row = view.table / TABLE_ROWS.len() as f32;
+    let names = table_rows(preset);
+    let row = view.table / names.len() as f32;
     let top = view.plot.bottom() - view.table;
     f.rect(view.plot.x, top, view.plot.w, view.table, t.background);
     f.hline(view.plot.x, view.plot.right(), top, 1.0, t.border);
     // A grip in the middle of the top edge: it is there to be dragged.
     f.rect(view.plot.x + view.plot.w / 2.0 - 14.0, top - 1.0, 28.0, 3.0, t.text.with_alpha(110));
     let size = (row * 0.66).min(TABLE_TEXT);
-    // A bar's figures: volume, delta, delta %, the most and the least the delta reached.
     // None for a bar under the names: their column holds it, and numbers are written over every fill.
-    let longest = TABLE_ROWS.iter().map(|name| name.chars().count()).max().unwrap_or(0);
+    let longest = names.iter().map(|name| name.chars().count()).max().unwrap_or(0);
     let names_end = view.plot.x + 12.0 + longest as f32 * char_share(view) * size;
     // A cell the bar's whole width and its row's whole height: the table reads as one, no gaps.
     let cell = |x: f32| (x - view.bar_spacing / 2.0, view.bar_spacing);
-    let figures: Vec<(f32, [f64; 5])> = rows
+    // [0:vol, 1:buy, 2:sell, 3:delta, 4:share, 5:max_d, 6:min_d, 7:imb, 8:stacked, 9:poc, 10:poc_d, 11:effort, 12:d_vs_bar]
+    let mut prev_poc: Option<f64> = None;
+    let figures: Vec<(f32, [f64; 13])> = rows
         .iter()
-        .filter(|(x, _)| cell(*x).0 >= names_end)
-        .map(|(x, bar)| {
+        .filter_map(|(x, bar)| {
             let (bought, sold) = bar.levels.iter().fold((0.0, 0.0), |(b, s), (_, buy, sell)| (b + buy, s + sell));
             let volume = bought + sold;
             let delta = bought - sold;
+            let poc = bar
+                .levels
+                .iter()
+                .max_by(|a, b| (a.1 + a.2).total_cmp(&(b.1 + b.2)))
+                .map_or(0.0, |(p, _, _)| *p);
+            let poc_d = prev_poc.map_or(0.0, |p| poc - p);
+            if poc > 0.0 {
+                prev_poc = Some(poc);
+            }
+            if cell(*x).0 < names_end {
+                return None;
+            }
             let share = if volume > 0.0 { delta / volume * 100.0 } else { 0.0 };
-            (*x, [volume, delta, share, bar.max_delta.max(0.0), bar.min_delta.min(0.0)])
+            let (imb, stk) = if preset > 0 { bar_imbalance_counts(bar, step) } else { (0.0, 0.0) };
+            let (lo_px, hi_px) = (bar.levels.first().map_or(poc, |l| l.0), bar.levels.last().map_or(poc, |l| l.0));
+            let mid_px = ((lo_px + hi_px) * 0.5).max(1e-9);
+            let range_bp = (((hi_px - lo_px) / mid_px) * 10_000.0).max(1.0);
+            let effort = volume / range_bp;
+            // +1 when delta aligns with POC shift, -1 on conflict/divergence, 0 neutral.
+            let d_vs_bar = if poc_d == 0.0 || delta == 0.0 { 0.0 } else if (poc_d > 0.0) == (delta > 0.0) { 1.0 } else { -1.0 };
+            Some((*x, [volume, bought, sold, delta, share, bar.max_delta.max(0.0), bar.min_delta.min(0.0), imb, stk, poc, poc_d, effort, d_vs_bar]))
         })
         .collect();
-    for (r, _) in TABLE_ROWS.iter().enumerate() {
-        let loudest = figures.iter().map(|(_, v)| v[r].abs()).fold(0.0_f64, f64::max);
+    let cols: &[usize] = match preset {
+        1 => &[1, 2, 3, 7, 8],
+        2 => &[9, 10, 11, 12, 7, 8],
+        3 => &[0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 7],
+        _ => &[0, 3, 4, 5, 6],
+    };
+    for (r, &col) in cols.iter().enumerate() {
+        let loudest = figures.iter().map(|(_, v)| v[col].abs()).fold(0.0_f64, f64::max);
         let y = top + r as f32 * row;
         for (x, values) in &figures {
             let (left, width) = cell(*x);
-            let v = values[r];
+            let v = values[col];
             let strength = if loudest > 0.0 { (v.abs() / loudest).within(0.0, 1.0).sqrt() } else { 0.0 };
-            let color = if r == 0 { t.text } else if v >= 0.0 { t.bull } else { t.bear };
-            let alpha = (if r == 0 { 12.0 + 60.0 * strength } else { 25.0 + 160.0 * strength }) as u8;
+            let color = match col {
+                0 | 9 | 11 => t.text,
+                1 => t.bull,
+                2 => t.bear,
+                12 if v < 0.0 => Color::hex(0xffb300),
+                _ if v >= 0.0 => t.bull,
+                _ => t.bear,
+            };
+            let alpha = (if matches!(col, 0 | 9 | 11) { 12.0 + 60.0 * strength } else { 25.0 + 160.0 * strength }) as u8;
             f.rect(left, y, width, row, color.with_alpha(alpha));
-            let text = match r {
-                0 => short(v),
-                2 => format!("{}{}%", if v > 0.0 { "+" } else { "" }, tradoor_core::format::fixed(v, 0)),
+            let text = match col {
+                0 | 1 | 2 | 9 | 11 => short(v),
+                4 => format!("{}{}%", if v > 0.0 { "+" } else { "" }, tradoor_core::format::fixed(v, 0)),
+                7 | 8 => format!("{}{}", if v > 0.0 { "+" } else { "" }, v as i32),
+                12 => if v < 0.0 { "DIV".into() } else if v > 0.0 { "OK".into() } else { "·".into() },
                 _ => signed(v),
             };
             if let Some(size) = fitted_up_to(view, &text, width, row, size) {
@@ -526,7 +695,7 @@ fn table(f: &mut Frame, view: &View<'_>, rows: &[(f32, Bar)]) {
     }
     // The names, in a column of their own at the left.
     if row >= NUMBER_HEIGHT {
-        for (r, name) in TABLE_ROWS.iter().enumerate() {
+        for (r, name) in names.iter().enumerate() {
             f.text(view.plot.x + 6.0, top + r as f32 * row + row / 2.0, (*name).to_string(), t.text.with_alpha(190), Align::Left, Baseline::Middle, size, None, Some(view.plot));
         }
     }
@@ -655,7 +824,7 @@ mod tests {
         let y = |p: f64| 300.0 - ((p.ln() - 84_000f64.ln()) * 100_000.0) as f32;
         let bar = Bar { time: 0, levels: vec![(84_000.0, 1.0, 2.0), (84_001.0, 3.0, 1.0), (84_002.0, 2.0, 2.0)], ..Default::default() };
         let view = View { plot, bar_spacing: 30.0, table: 0.0, char_width: 6.0, theme: &theme, x: &x, y: &y };
-        paint(&mut f, &view, &[(0.0, &bar)], Options { mode: Mode::Split, value_area: false, stats: false, profile: false }, 1.0);
+        paint(&mut f, &view, &[(0.0, &bar)], Options { mode: Mode::Split, value_area: false, stats: false, profile: false, ..Default::default() }, 1.0);
         // A dollar at 84,000 is about a pixel on this scale, so every vertex
         // sits within a few pixels of the levels — not spread over the plot.
         let ys: Vec<f32> = f.positions.chunks_exact(2).map(|p| p[1]).collect();
@@ -675,7 +844,7 @@ mod tests {
         // One row, because the grid the screen shares is coarser than the
         // minute's own range. It is still a minute that traded.
         let bar = Bar { time: 0, levels: vec![(100.0, 2.0, 1.0)], ..Default::default() };
-        paint(&mut f, &view, &[(0.0, &bar)], Options { mode: Mode::Split, value_area: false, stats: false, profile: false }, 1.0);
+        paint(&mut f, &view, &[(0.0, &bar)], Options { mode: Mode::Split, value_area: false, stats: false, profile: false, ..Default::default() }, 1.0);
         assert!(f.vertex_count() > 0, "a hole where there was trade is worse than a coarse row");
     }
 
@@ -690,7 +859,7 @@ mod tests {
         let view = View { plot, bar_spacing: 80.0, table: 0.0, char_width: 6.0, theme: &theme, x: &x, y: &y };
         // One level traded a hundred coins, the next a fiftieth of that.
         let bar = Bar { time: 0, levels: vec![(100.0, 100.0, 0.02), (101.0, 0.02, 0.02)], ..Default::default() };
-        paint(&mut f, &view, &[(0.0, &bar)], Options { mode: Mode::Split, value_area: false, stats: false, profile: false }, 1.0);
+        paint(&mut f, &view, &[(0.0, &bar)], Options { mode: Mode::Split, value_area: false, stats: false, profile: false, ..Default::default() }, 1.0);
         let colour_of = |text: &str| f.texts.iter().find(|t| t.text == text).map(|t| t.color);
         let black = Color::hex(0x0f0f0f);
         let white = Color::hex(0xf2f5f2);
@@ -744,7 +913,7 @@ mod tests {
         // One bar trades in hundreds, the next in tenths.
         let busy = Bar { time: 0, levels: vec![(100.0, 400.0, 100.0), (101.0, 50.0, 200.0)], ..Default::default() };
         let quiet = Bar { time: 60_000, levels: vec![(100.0, 0.4, 0.1), (101.0, 0.05, 0.2)], ..Default::default() };
-        paint(&mut f, &view, &[(0.0, &busy), (1.0, &quiet)], Options { mode: Mode::Split, value_area: false, stats: false, profile: false }, 1.0);
+        paint(&mut f, &view, &[(0.0, &busy), (1.0, &quiet)], Options { mode: Mode::Split, value_area: false, stats: false, profile: false, ..Default::default() }, 1.0);
         // The strongest cell of each bar carries the same weight on screen.
         let alphas: Vec<u8> = f.colors.chunks_exact(4).map(|c| c[3]).collect();
         let strongest = *alphas.iter().max().unwrap();
@@ -764,7 +933,7 @@ mod tests {
             let x = |l: f64| 200.0 + l as f32;
             let y = |p: f64| 300.0 - (p as f32 - 99.0) * 100.0;
             let view = View { plot, bar_spacing: 80.0, table: 0.0, char_width: 6.0, theme: &theme, x: &x, y: &y };
-            paint(&mut f, &view, &[(0.0, &bar())], Options { mode, value_area: false, stats: false, profile: false }, 1.0);
+            paint(&mut f, &view, &[(0.0, &bar())], Options { mode, value_area: false, stats: false, profile: false, ..Default::default() }, 1.0);
             f.texts.iter().map(|t| t.text.clone()).collect::<Vec<_>>()
         };
         // The lowest level was 1 bought against 4 sold.
@@ -785,7 +954,7 @@ mod tests {
         let y = |p: f64| 300.0 - (p as f32 - 99.0) * 70.0;
         let view = View { plot, bar_spacing: 80.0, table: 0.0, char_width: 6.0, theme: &theme, x: &x, y: &y };
         let (one, two) = (bar(), bar());
-        paint(&mut f, &view, &[(0.0, &one), (1.0, &two)], Options { mode: Mode::Delta, value_area: false, stats: false, profile: true }, 1.0);
+        paint(&mut f, &view, &[(0.0, &one), (1.0, &two)], Options { mode: Mode::Delta, value_area: false, stats: false, profile: true, ..Default::default() }, 1.0);
         // Both bars summed: 10, 6 and 17 by price, against the right edge.
         for total in [10.0, 6.0, 17.0] {
             let text = short(total);
@@ -802,7 +971,7 @@ mod tests {
         let x = |l: f64| 200.0 + l as f32;
         let y = |p: f64| 300.0 - (p as f32 - 99.0) * 100.0;
         let view = View { plot, bar_spacing: 80.0, table: 0.0, char_width: 6.0, theme: &theme, x: &x, y: &y };
-        paint(&mut f, &view, &[(0.0, &bar())], Options { mode: Mode::Cluster, value_area: false, stats: false, profile: false }, 1.0);
+        paint(&mut f, &view, &[(0.0, &bar())], Options { mode: Mode::Cluster, value_area: false, stats: false, profile: false, ..Default::default() }, 1.0);
         let s = slot(200.0, 80.0);
         let loudest = bar().levels.iter().map(|(_, b, s)| b + s).fold(0.0_f64, f64::max);
         for (_, buy, sell) in &bar().levels {
@@ -827,7 +996,7 @@ mod tests {
             // A hundred pixels to the price, so the rows are tall.
             let y = |p: f64| 300.0 - (p as f32 - 99.0) * 100.0;
             let view = View { plot, bar_spacing: spacing, table: 0.0, char_width: 6.0, theme: &theme, x: &x, y: &y };
-            paint(&mut f, &view, &[(0.0, &bar())], Options { mode: Mode::Split, value_area: false, stats: false, profile: false }, 1.0);
+            paint(&mut f, &view, &[(0.0, &bar())], Options { mode: Mode::Split, value_area: false, stats: false, profile: false, ..Default::default() }, 1.0);
             f
         };
         let wide = paint_at(80.0);
@@ -887,7 +1056,7 @@ mod tests {
         let view = View { plot, bar_spacing: 80.0, table: table_height(TABLE_ROW, plot.h), char_width: 6.0, theme: &theme, x: &x, y: &y };
         // Eleven bought and five and a half sold; on the way the delta reached six and fell to minus one.
         let bar = Bar { max_delta: 6.0, min_delta: -1.0, ..bar() };
-        paint(&mut f, &view, &[(0.0, &bar)], Options { mode: Mode::Delta, value_area: false, stats: true, profile: false }, 1.0);
+        paint(&mut f, &view, &[(0.0, &bar)], Options { mode: Mode::Delta, value_area: false, stats: true, profile: false, ..Default::default() }, 1.0);
         let texts: Vec<&str> = f.texts.iter().map(|t| t.text.as_str()).collect();
         for name in TABLE_ROWS {
             assert!(texts.contains(&name), "the row {name} is named: {texts:?}");
@@ -915,7 +1084,7 @@ mod tests {
         let y = |p: f64| top - (p as f32 - 101.0) * 24.0;
         let view = View { plot, bar_spacing: 80.0, table, char_width: 6.0, theme: &theme, x: &x, y: &y };
         let bar = Bar { levels: vec![(98.0, 7.0, 1.0), (99.0, 6.0, 1.0), (100.0, 5.0, 1.0), (101.0, 4.0, 1.0), (102.0, 3.0, 1.0)], ..Default::default() };
-        paint(&mut f, &view, &[(0.0, &bar)], Options { mode: Mode::Total, value_area: false, stats: true, profile: true }, 1.0);
+        paint(&mut f, &view, &[(0.0, &bar)], Options { mode: Mode::Total, value_area: false, stats: true, profile: true, ..Default::default() }, 1.0);
         let table_text = |t: &&crate::paint::TextCmd| t.clip == Some(plot);
         assert_eq!(f.texts.iter().filter(table_text).count(), TABLE_ROWS.len() * 2, "a name and a figure a row, in the table");
         for text in f.texts.iter().filter(|t| !table_text(t)) {
@@ -944,10 +1113,51 @@ mod tests {
             let x = |l: f64| 200.0 + l as f32;
             let y = |p: f64| 200.0 - (p as f32 - 99.0) * 40.0;
             let view = View { plot, bar_spacing: 90.0, table: table_height(row, plot.h), char_width: 6.0, theme: &theme, x: &x, y: &y };
-            paint(&mut f, &view, &[(0.0, &bar())], Options { mode: Mode::Delta, value_area: false, stats: true, profile: false }, 1.0);
+            paint(&mut f, &view, &[(0.0, &bar())], Options { mode: Mode::Delta, value_area: false, stats: true, profile: false, ..Default::default() }, 1.0);
             f.texts.iter().find(|t| t.text == "Volume").map(|t| t.size).expect("the row is named")
         };
         assert!(sizes(30.0) > sizes(18.0) && sizes(18.0) > sizes(12.0));
         assert_eq!(sizes(40.0), TABLE_TEXT, "however tall the row");
+    }
+
+    #[test]
+    fn detect_trap_identifies_rejected_wick_aggressors_and_flow_stats_preset() {
+        let candle = tradoor_core::Candle { open_time: 0, open: 100.0, high: 112.0, low: 98.0, close: 99.0, volume: 200.0, quote_volume: None, taker_buy: None };
+        let fp = Bar {
+            time: 0,
+            levels: vec![(99.0, 5.0, 20.0), (102.0, 40.0, 2.0), (106.0, 60.0, 5.0), (110.0, 50.0, 2.0)],
+            ..Default::default()
+        };
+        let trap = detect_trap(&fp, &candle, 50.0, 4.0).expect("trapped buyers in upper wick");
+        assert!(trap.trapped_buyers);
+        assert_eq!((trap.bottom, trap.top), (100.0, 112.0));
+        assert!(trap.net_delta > 100.0);
+        // No trap if ATR threshold is larger than VWAP-to-close distance.
+        assert!(detect_trap(&fp, &candle, 50.0, 20.0).is_none());
+
+        // Flow stats preset renders Buy Vol, Sell Vol, Delta, Imb #, Stacked.
+        let theme = Theme::default();
+        let plot = Rect { x: 0.0, y: 0.0, w: 400.0, h: 400.0 };
+        let mut f = Frame::default();
+        f.begin(400.0, 400.0, 1.0, theme.background);
+        let x = |l: f64| 200.0 + l as f32;
+        let y = |p: f64| 200.0 - (p as f32 - 99.0) * 15.0;
+        let view = View { plot, bar_spacing: 90.0, table: table_height_for(TABLE_ROW, plot.h, 1), char_width: 6.0, theme: &theme, x: &x, y: &y };
+        paint(&mut f, &view, &[(0.0, &fp)], Options { mode: Mode::Delta, value_area: false, stats: true, profile: false, traps: true, stats_preset: 1 }, 1.0);
+        let texts: Vec<&str> = f.texts.iter().map(|t| t.text.as_str()).collect();
+        for row in ["Buy Vol", "Sell Vol", "Delta", "Imb #", "Stacked"] {
+            assert!(texts.contains(&row), "missing {row} in {texts:?}");
+        }
+        // LMF preset renders POC, POC Δ, Effort, Δ vs Bar, Imb #, Stacked.
+        let mut f2 = Frame::default();
+        f2.begin(400.0, 400.0, 1.0, theme.background);
+        let view2 = View { plot, bar_spacing: 90.0, table: table_height_for(TABLE_ROW, plot.h, 2), char_width: 6.0, theme: &theme, x: &x, y: &y };
+        paint(&mut f2, &view2, &[(0.0, &fp)], Options { mode: Mode::Delta, value_area: false, stats: true, profile: false, traps: true, stats_preset: 2 }, 1.0);
+        let texts2: Vec<&str> = f2.texts.iter().map(|t| t.text.as_str()).collect();
+        for row in ["POC", "POC Δ", "Effort", "Δ vs Bar"] {
+            assert!(texts2.contains(&row), "missing {row} in {texts2:?}");
+        }
+        paint_traps(&mut f, &view, &[(0.0, &fp, candle)], 4.0, 1.0);
+        assert!(f.texts.iter().any(|t| t.text == "TRAP"), "trap label painted");
     }
 }

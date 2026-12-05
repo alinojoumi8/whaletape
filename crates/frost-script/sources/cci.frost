@@ -1,0 +1,10 @@
+// Commodity Channel Index (Flowsurface catalog.cci)
+// Distance of typical price from its SMA in units of mean deviation.
+pane own
+input length = 20 min 2 max 500 "Length"
+val = cci(hlc3, length)
+
+hline(100, "Upper", gray)
+hline(0, "Zero", gray)
+hline(-100, "Lower", gray)
+plot(val, "CCI", aqua)

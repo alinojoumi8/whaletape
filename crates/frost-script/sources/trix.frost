@@ -1,0 +1,15 @@
+// TRIX (Flowsurface catalog.trix)
+// 1-bar percentage rate of change of a triple-smoothed EMA, with signal line.
+pane own
+input length = 15 min 2 max 200 "Length"
+input signalLen = 9 min 1 max 100 "Signal"
+
+e1 = ema(close, length)
+e2 = ema(e1, length)
+e3 = ema(e2, length)
+trixVal = e3[1] > 0 ? 100 * (e3 / e3[1] - 1) : 0
+sig = ema(trixVal, signalLen)
+
+hline(0, "Zero", gray)
+plot(trixVal, "TRIX", aqua)
+plot(sig, "Signal", orange)

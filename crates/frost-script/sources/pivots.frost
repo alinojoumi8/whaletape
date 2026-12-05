@@ -1,0 +1,44 @@
+// Standard Pivot Points (Flowsurface catalog.pivot-points-standard)
+// Classic floor-trader PP, R1-R3 and S1-S3 computed from the previous day, week, or month.
+input timeframe = "Day" from "Day", "Week", "Month" "Anchor"
+input showR3 = true "Show R3 / S3"
+
+period = timeframe == "Day" ? day : timeframe == "Week" ? week : month
+isNew = changed(period)
+
+state curH = high
+state curL = low
+state curC = close
+state prevH = na
+state prevL = na
+state prevC = na
+
+if isNew and not isfirst {
+  prevH = curH
+  prevL = curL
+  prevC = curC
+  curH = high
+  curL = low
+  curC = close
+} else {
+  curH = max(nz(curH, high), high)
+  curL = min(nz(curL, low), low)
+  curC = close
+}
+
+pp = (prevH + prevL + prevC) / 3
+rng = prevH - prevL
+r1 = 2 * pp - prevL
+s1 = 2 * pp - prevH
+r2 = pp + rng
+s2 = pp - rng
+r3 = prevH + 2 * (pp - prevL)
+s3 = prevL - 2 * (prevH - pp)
+
+plot(pp, "PP", yellow, 1, steps)
+plot(r1, "R1", red, 1, steps)
+plot(s1, "S1", green, 1, steps)
+plot(r2, "R2", orange, 1, steps)
+plot(s2, "S2", teal, 1, steps)
+plot(showR3 ? r3 : na, "R3", pink, 1, steps)
+plot(showR3 ? s3 : na, "S3", lime, 1, steps)

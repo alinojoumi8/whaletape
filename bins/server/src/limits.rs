@@ -171,7 +171,7 @@ pub async fn middleware(State(state): State<AppState>, req: Request, next: Next)
             Some(RELAY_OPENS)
         } else if path.starts_with("/open-interest") {
             Some(OPEN_INTEREST)
-        } else if path.starts_with("/long-short") {
+        } else if path.starts_with("/long-short") || path.starts_with("/funding") {
             Some(LONG_SHORT)
         } else if matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH | Method::DELETE) {
             Some(WRITES)

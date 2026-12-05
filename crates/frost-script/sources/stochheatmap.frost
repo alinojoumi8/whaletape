@@ -1,0 +1,56 @@
+// Stochastic Heat Map (LMF starter.ts HEATMAP_SOURCE)
+// Sixteen smoothed stochastic oscillators (lengths 4 to 210) rendered as color-coded rows
+// from coral-red (0) through neutral grey (50) to sky-blue (100), plus their average line.
+pane own
+input smooth = 3 min 1 max 20 "EMA smoothing"
+input showAvg = true "Show average line"
+input colorBars = false "Color price candles"
+
+fn heatColor(k) {
+  x = clamp(nz(k, 50), 0, 100)
+  t = x < 50 ? x / 50 : (x - 50) / 50
+  r = x < 50 ? round(244 + (46 - 244) * t) : round(46 + (121 - 46) * t)
+  g = x < 50 ? round(152 + (46 - 152) * t) : round(46 + (185 - 46) * t)
+  b = x < 50 ? round(132 + (46 - 132) * t) : round(46 + (251 - 46) * t)
+  return isna(k) ? na : rgb(r, g, b)
+}
+
+k1 = ema(stoch(close, high, low, 4), smooth)
+k2 = ema(stoch(close, high, low, 5), smooth)
+k3 = ema(stoch(close, high, low, 7), smooth)
+k4 = ema(stoch(close, high, low, 9), smooth)
+k5 = ema(stoch(close, high, low, 12), smooth)
+k6 = ema(stoch(close, high, low, 15), smooth)
+k7 = ema(stoch(close, high, low, 20), smooth)
+k8 = ema(stoch(close, high, low, 26), smooth)
+k9 = ema(stoch(close, high, low, 34), smooth)
+k10 = ema(stoch(close, high, low, 44), smooth)
+k11 = ema(stoch(close, high, low, 57), smooth)
+k12 = ema(stoch(close, high, low, 74), smooth)
+k13 = ema(stoch(close, high, low, 96), smooth)
+k14 = ema(stoch(close, high, low, 125), smooth)
+k15 = ema(stoch(close, high, low, 162), smooth)
+k16 = ema(stoch(close, high, low, 210), smooth)
+
+sumK = nz(k1) + nz(k2) + nz(k3) + nz(k4) + nz(k5) + nz(k6) + nz(k7) + nz(k8) + nz(k9) + nz(k10) + nz(k11) + nz(k12) + nz(k13) + nz(k14) + nz(k15) + nz(k16)
+cntK = (isna(k1) ? 0 : 1) + (isna(k2) ? 0 : 1) + (isna(k3) ? 0 : 1) + (isna(k4) ? 0 : 1) + (isna(k5) ? 0 : 1) + (isna(k6) ? 0 : 1) + (isna(k7) ? 0 : 1) + (isna(k8) ? 0 : 1) + (isna(k9) ? 0 : 1) + (isna(k10) ? 0 : 1) + (isna(k11) ? 0 : 1) + (isna(k12) ? 0 : 1) + (isna(k13) ? 0 : 1) + (isna(k14) ? 0 : 1) + (isna(k15) ? 0 : 1) + (isna(k16) ? 0 : 1)
+avgK = cntK > 0 ? sumK / cntK : na
+
+plot(3.1, "L4", heatColor(k1), 5)
+plot(9.4, "L5", heatColor(k2), 5)
+plot(15.6, "L7", heatColor(k3), 5)
+plot(21.9, "L9", heatColor(k4), 5)
+plot(28.1, "L12", heatColor(k5), 5)
+plot(34.4, "L15", heatColor(k6), 5)
+plot(40.6, "L20", heatColor(k7), 5)
+plot(46.9, "L26", heatColor(k8), 5)
+plot(53.1, "L34", heatColor(k9), 5)
+plot(59.4, "L44", heatColor(k10), 5)
+plot(65.6, "L57", heatColor(k11), 5)
+plot(71.9, "L74", heatColor(k12), 5)
+plot(78.1, "L96", heatColor(k13), 5)
+plot(84.4, "L125", heatColor(k14), 5)
+plot(90.6, "L162", heatColor(k15), 5)
+plot(96.9, "L210", heatColor(k16), 5)
+plot(showAvg ? avgK : na, "Average", white, 2)
+barcolor(colorBars ? heatColor(avgK) : na)

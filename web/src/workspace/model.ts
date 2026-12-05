@@ -14,7 +14,7 @@ const isSectionItem = (v: unknown): v is string => typeof v === 'string' && isSe
 import { allTimeframes, FAVORITE_TIMEFRAMES, isTimeframe, TIMEFRAMES, tfLonger, tfMs } from '../lib/timeframes';
 
 /** What a new panel can be. `tpo` is a preset: a chart drawn as TPO profiles. */
-export type PanelType = 'chart' | 'watchlist' | 'tpo' | 'values' | 'liquidations' | 'flow' | 'whales' | 'signals' | 'alerts' | 'dom' | 'tape' | 'econ' | 'trade' | 'positions';
+export type PanelType = 'chart' | 'watchlist' | 'tpo' | 'values' | 'liquidations' | 'flow' | 'flowcol' | 'whales' | 'signals' | 'alerts' | 'dom' | 'tape' | 'econ' | 'trade' | 'positions';
 
 /** How a footprint level reads, named as every footprint chart names them. */
 export const FOOTPRINT_MODES: readonly { value: string; label: string }[] = [
@@ -64,8 +64,8 @@ export function tpoFits(period: string, timeframe: string): boolean {
 export type LinkColor = 'green' | 'blue' | 'red' | 'yellow';
 
 export const LINK_COLORS: readonly LinkColor[] = ['green', 'blue', 'red', 'yellow'];
-export const PANEL_TYPES: readonly PanelType[] = ['chart', 'watchlist', 'tpo', 'values', 'dom', 'tape', 'trade', 'positions', 'liquidations', 'flow', 'whales', 'signals', 'alerts', 'econ'];
-export const PANEL_TITLE: Record<PanelType, string> = { chart: 'Chart', watchlist: 'Watchlist', tpo: 'TPO', values: 'Values', liquidations: 'Liquidations', flow: 'Flow', whales: 'Whales', signals: 'Signal', alerts: 'Alerts', dom: 'DOM', tape: 'Tape', econ: 'US Economic Calendar', trade: 'Trade · Testnet', positions: 'Positions · Testnet' };
+export const PANEL_TYPES: readonly PanelType[] = ['chart', 'watchlist', 'tpo', 'values', 'dom', 'tape', 'trade', 'positions', 'liquidations', 'flow', 'flowcol', 'whales', 'signals', 'alerts', 'econ'];
+export const PANEL_TITLE: Record<PanelType, string> = { chart: 'Chart', watchlist: 'Watchlist', tpo: 'TPO', values: 'Values', liquidations: 'Liquidations', flow: 'Flow', flowcol: 'Flow Column', whales: 'Whales', signals: 'Signal', alerts: 'Alerts', dom: 'DOM', tape: 'Tape', econ: 'US Economic Calendar', trade: 'Trade · Testnet', positions: 'Positions · Testnet' };
 
 interface PanelBase {
   id: string;
@@ -108,6 +108,10 @@ export interface ChartPanelState extends PanelBase {
   footprintStats: boolean;
   /** How tall a row of that table stands, once its top edge has been dragged. */
   footprintStatsRow?: number;
+  /** Stats table preset: 0 Default, 1 Flow (Buy/Sell/Imb/Stacked), 2 Full. */
+  footprintStatsPreset?: number;
+  /** Highlight trapped aggressive buyers/sellers in long footprint wicks (default true). */
+  footprintTraps?: boolean;
   /** Every visible bar summed by price, against the right edge. */
   footprintProfile: boolean;
   /** TPO options changed from MMT's defaults; see lib/tpo-settings. */
@@ -132,6 +136,8 @@ export interface ChartPanelState extends PanelBase {
   whalesSettings?: string;
   /** Optional Top-Trader Long/Short Ratio sub-pane beneath the chart. */
   lsRatio?: boolean;
+  /** Comma-separated synchronized microstructure sub-panes & overlays (`nlns,depth,spread,sizeflow,funding,tradecount,baranalysis,depthbands,absprofile`). */
+  ofPanes?: string;
   /** The strategy tester under the chart, where it has been opened: kept as stored, and read
    *  with every value checked by lib/backtest-state readBacktest before anything uses it. */
   backtest?: unknown;
@@ -202,6 +208,12 @@ export interface FlowPanelState extends PanelBase {
 export type FlowSortKey = 'market' | 'minute' | 'h1' | 'h4' | 'h12' | 'day';
 const FLOW_SORT_KEYS: readonly FlowSortKey[] = ['market', 'minute', 'h1', 'h4', 'h12', 'day'];
 
+export interface FlowColumnPanelState extends PanelBase {
+  type: 'flowcol';
+  windowMin?: 15 | 60 | 240 | 1440;
+  side?: 'both' | 'spot' | 'perp';
+}
+
 export interface WhalesPanelState extends PanelBase {
   type: 'whales';
   /** Filter and alert settings, read and validated lazily by WhalesPanel (`lib/whale-types`). */
@@ -244,7 +256,7 @@ export interface PositionsPanelState extends PanelBase {
   type: 'positions';
 }
 
-export type Panel = ChartPanelState | WatchlistPanelState | ValuesPanelState | LiquidationsPanelState | FlowPanelState | WhalesPanelState | SignalsPanelState | AlertsPanelState | DomPanelState | TapePanelState | EconPanelState | TradePanelState | PositionsPanelState;
+export type Panel = ChartPanelState | WatchlistPanelState | ValuesPanelState | LiquidationsPanelState | FlowPanelState | FlowColumnPanelState | WhalesPanelState | SignalsPanelState | AlertsPanelState | DomPanelState | TapePanelState | EconPanelState | TradePanelState | PositionsPanelState;
 
 export interface SplitNode {
   kind: 'split';
@@ -348,6 +360,8 @@ export function newPanel(type: PanelType, from?: Partial<Pick<PanelBase, 'link' 
       return { ...base, type, minUsd: 0 };
     case 'flow':
       return { ...base, type, coin: 'BTC', order: [] };
+    case 'flowcol':
+      return { ...base, type, windowMin: 60, side: 'both' };
     case 'signals':
       return { ...base, type, side: 'all', view: 'list' };
     case 'alerts':
@@ -462,6 +476,7 @@ function readPanel(id: string, raw: unknown): Panel | null {
     p.whales = raw.whales === true;
     if (typeof raw.whalesSettings === 'string' && raw.whalesSettings.length <= 400) p.whalesSettings = raw.whalesSettings;
     if (raw.lsRatio === true) p.lsRatio = true;
+    if (typeof raw.ofPanes === 'string' && raw.ofPanes.length <= 200 && /^[a-z,]*$/.test(raw.ofPanes)) p.ofPanes = raw.ofPanes;
     p.paneWeights = str(raw.paneWeights, '');
     // A TPO panel from before TPO was a chart style keeps its weekly split, as
     // does a chart saved while TPO was an on/off switch.
@@ -478,6 +493,9 @@ function readPanel(id: string, raw: unknown): Panel | null {
       }
       const row = Number(raw.footprintStatsRow);
       if (Number.isFinite(row) && row >= 12 && row <= 40) p.footprintStatsRow = row;
+      if (raw.footprintTraps === false) p.footprintTraps = false;
+      const preset = Number(raw.footprintStatsPreset);
+      if (preset === 1 || preset === 2 || preset === 3) p.footprintStatsPreset = preset;
       if (isObj(raw.backtest) && JSON.stringify(raw.backtest).length <= 64_000) p.backtest = raw.backtest;
     }
     else p.tpo = '1w';
@@ -517,6 +535,9 @@ function readPanel(id: string, raw: unknown): Panel | null {
     if (Array.isArray(raw.order)) p.order = [...new Set(raw.order.filter((c: unknown): c is string => typeof c === 'string' && /^[A-Z0-9]{1,20}$/.test(c)))].slice(0, 20);
     const sort = raw.sort as { by?: unknown; dir?: unknown } | undefined;
     if (isObj(sort) && FLOW_SORT_KEYS.includes(sort.by as FlowSortKey) && (sort.dir === 1 || sort.dir === -1)) p.sort = { by: sort.by as FlowSortKey, dir: sort.dir };
+  } else if (p.type === 'flowcol') {
+    if (raw.windowMin === 15 || raw.windowMin === 60 || raw.windowMin === 240 || raw.windowMin === 1440) p.windowMin = raw.windowMin;
+    if (raw.side === 'both' || raw.side === 'spot' || raw.side === 'perp') p.side = raw.side;
   } else if (p.type === 'whales' && typeof raw.cfg === 'string' && raw.cfg.length <= 600) {
     p.cfg = raw.cfg;
   } else if (p.type === 'signals') {

@@ -32,8 +32,9 @@ const STUDIES: Record<string, Described> = {
   bb: { name: 'Bollinger Bands', category: 'Volatility', keywords: 'deviation squeeze', about: 'An SMA with a band at N standard deviations, shaded between them. Narrow bands mark the quiet before an expansion.' },
   keltner: { name: 'Keltner Channels', category: 'Volatility', keywords: 'kc atr bands channel squeeze', about: 'An EMA with a band at a multiple of ATR, shaded between them. Smoother than Bollinger Bands, as it follows range rather than closes.' },
   atr: { name: 'Average True Range', category: 'Volatility', keywords: 'stop distance', about: 'Average range of a bar, in the instrument’s own price units. A stop distance, not a direction.' },
-  keylevels: { name: 'Historical Key Levels', category: 'Levels and structure', keywords: 'weekly monthly yearly open monday high low', about: 'Weekly, monthly and yearly opens plus Monday’s high and low: the prices the week is measured against.' },
+  keylevels: { name: 'Historical Key Levels', category: 'Levels and structure', keywords: 'weekly monthly yearly open monday high low pdh pdl pdm pwh pwl pwm pmh pml pmm previous', about: 'Weekly, monthly and yearly opens, Monday’s range, plus Previous Day, Week and Month High, Low and Midpoint (PDH/PDL/PDM, PWH/PWL/PWM, PMH/PML/PMM).' },
   vpvr: { name: 'Volume Profile, Visible Range', category: 'Levels and structure', keywords: 'vp vrvp vpvr poc value area vah val', about: 'Volume by price over the bars on screen, split by whether each bar closed up or down, with its point of control and value area. It redraws as you scroll. Each bar’s volume is spread evenly over its range, so the levels are zones.' },
+  sessionvp: { name: 'Session Volume Profile + nPOC', category: 'Levels and structure', keywords: 'session volume profile vp svp poc npoc naked value area vah val daily weekly 4h', about: 'Recurring per-session Value Area boxes (1D, 1W or 4h) with Point of Control lines that extend rightward as Naked POCs (nPOC) until subsequent price action mitigates them.' },
   swingmap: { name: 'Range Swing Structure Map', category: 'Levels and structure', keywords: 'pivot zigzag hh hl lh ll market structure', about: 'Zigzag of confirmed pivots tagged HH/HL/LH/LL, with each leg’s move and duration, and the averages across the window.' },
   flow: { name: 'Net Taker Flow Marks', category: 'Flow and positioning', keywords: 'delta orderflow buyers sellers', about: 'Minutes whose net taker flow ran hard one way, marked where they traded, the dot larger the harder it ran. What counts as hard is the size set per market in the Flow panel, and the server keeps two days of them.' },
   volumedelta: { name: 'Volume Delta', category: 'Flow and positioning', keywords: 'cvd cumulative taker buyers sellers orderflow', about: 'What market buyers took less what market sellers did, in coins, bar by bar or added up. Exact where the exchange reports its buyers, as Binance does. Any other bar is estimated from where it closed in its range, and the legend says how many are.' },
@@ -177,7 +178,7 @@ export function searchEntries<T extends Pick<Entry, 'id' | 'name' | 'short' | 'k
 }
 
 /** The inputs a study gained after its first ones are written only where set, so the ids charts already hold still name it (`StudySpec::id` in tradoor-core). */
-const WRITTEN: Record<string, number> = { vwap: 4 };
+const WRITTEN: Record<string, number> = { vwap: 4, volumedelta: 1, keylevels: 0 };
 
 /** A study's id with these inputs. */
 export function studyId(def: Pick<StudyDefinition, 'kind' | 'params'>, values: readonly number[]): string {
@@ -208,7 +209,7 @@ export function anotherId(def: StudyDefinition, active: readonly string[], start
   const first = def.params[0];
   if (!first || def.kind === 'oi' || def.kind === 'vpvr') return null;
   const rest = start.slice(1);
-  const values = def.kind === 'vwap' ? [1, 2, 3] : def.kind === 'volumedelta' ? [0, 1] : def.kind === 'cvd' ? [0, 1, 2, 3, 5, 4] : def.kind === 'ema' || def.kind === 'sma' ? ANOTHER_AVERAGE : [2, 3, 4, 5, 6, 7, 8].map((k) => first.default * k);
+  const values = def.kind === 'vwap' ? [1, 2, 3] : def.kind === 'sessionvp' ? [0, 1, 2] : def.kind === 'volumedelta' ? [0, 1] : def.kind === 'cvd' ? [0, 1, 2, 3, 5, 4] : def.kind === 'ema' || def.kind === 'sma' ? ANOTHER_AVERAGE : [2, 3, 4, 5, 6, 7, 8].map((k) => first.default * k);
   for (const v of values) {
     const id = studyId(def, [v, ...rest]);
     if (v <= first.max && !active.includes(id)) return id;
@@ -220,7 +221,7 @@ export function anotherId(def: StudyDefinition, active: readonly string[], start
 export function instanceLabel(id: string): string {
   const [kind, ...params] = id.split(':');
   // A script's settings run to a score of numbers that say nothing read in a row.
-  return params.length === 0 || kind!.startsWith('fx-') || ['vwap', 'vwaplevels', 'oi', 'vpvr', 'volumedelta', 'cvd'].includes(kind!) ? 'On chart' : params.join(' ');
+  return params.length === 0 || kind!.startsWith('fx-') || ['vwap', 'vwaplevels', 'oi', 'vpvr', 'sessionvp', 'keylevels', 'volumedelta', 'cvd'].includes(kind!) ? 'On chart' : params.join(' ');
 }
 
 // ---------------------------------------------------------------- inputs
@@ -256,7 +257,19 @@ const PARAMS: Record<string, Record<string, ParamUi>> = {
   keltner: { mult: { label: 'Multiplier', hint: 'ATRs from the average to each band' }, atr: { label: 'ATR length' } },
   ichimoku: { conversion: { label: 'Conversion length' }, base: { label: 'Base length' }, span: { label: 'Leading span B length' }, shift: { label: 'Displacement', hint: 'How far the spans run ahead and price runs behind, counted the usual way: 26 moves them 25 bars' } },
   vpvr: { rows: { label: 'Rows' }, va: { label: 'Value area, %' }, width: { label: 'Width, % of pane' }, side: { label: 'Side', options: ['Right', 'Left'] } },
-  volumedelta: { view: { label: 'View', options: ['Each bar', 'Cumulative'] } },
+  sessionvp: {
+    period: { label: 'Session', options: ['Daily (1D)', 'Weekly (1W)', '4-Hour (4h)'] },
+    rows: { label: 'Rows' },
+    va: { label: 'Value area, %' },
+    npoc: { label: 'Naked POC (nPOC)', toggle: true, hint: 'Extends untouched session POCs rightward until mitigated by price' },
+  },
+  keylevels: {
+    ranges: { label: 'Previous H/L/Mid (PD/PW/PM)', toggle: true, hint: 'Draw Previous Day, Week and Month High, Low and Midpoint segments' },
+  },
+  volumedelta: {
+    view: { label: 'View', options: ['Each bar', 'Cumulative'] },
+    highlights: { label: '2σ Highlights', toggle: true, hint: 'Marks bars where |delta| exceeds the 72-bar mean + 2σ' },
+  },
   cvd: {
     reset: { label: 'Reset', options: ['None', 'Session', 'Week', 'Month', 'Year', 'Quarter'], order: [0, 1, 2, 3, 5, 4], hint: 'Where the sum starts again from zero, as the VWAP’s anchor does. A session is a UTC day' },
     view: { label: 'Display', options: ['Line', 'Candles'], hint: 'A line through each bar’s sum, or a candle from the sum before the bar to the sum after it' },
@@ -285,7 +298,7 @@ const PARAMS: Record<string, Record<string, ParamUi>> = {
   oi: {
     venues: { label: 'Venues', bits: OI_VENUES.map((v) => OI_LABELS[v]) },
     measure: { label: 'Measure', options: ['Coins', 'USD'] },
-    view: { label: 'View', options: ['Candles', 'Line'] },
+    view: { label: 'View', options: ['Candles', 'Line', 'Delta (ΔOI)'] },
   },
 };
 
@@ -307,7 +320,7 @@ const KEY_LEVEL_NUMBERS: readonly NumberInput[] = [
   { key: 'ahead', label: 'Line past the last bar', default: 8, min: 0, max: 500, hint: 'How many bars a level still in force runs on into the space ahead; 0 stops it at the last bar' },
 ];
 
-export const studyNumbers = (kind: string): readonly NumberInput[] => (kind === 'rsi' || kind === 'stochrsi' ? PANE_GUIDES : kind === 'keylevels' ? KEY_LEVEL_NUMBERS : []);
+export const studyNumbers = (kind: string): readonly NumberInput[] => (kind === 'rsi' || kind === 'stochrsi' ? PANE_GUIDES : kind === 'keylevels' || kind === 'sessionvp' ? KEY_LEVEL_NUMBERS : []);
 /** The owners besides a study's own that its settings change. */
 export const otherOwners = (kind: string): readonly string[] => (kind === 'rsi' || kind === 'stochrsi' ? ['pct'] : []);
 
@@ -319,11 +332,12 @@ export const NOTES: Record<string, string> = {
 // ---------------------------------------------------------------- styles
 
 const LABELS: Record<string, Record<string, string>> = {
-  keylevels: { wo: 'Weekly open', mo: 'Monthly open', yo: 'Yearly open', monH: 'Monday high', monL: 'Monday low' },
+  keylevels: { wo: 'Weekly open', mo: 'Monthly open', yo: 'Yearly open', monH: 'Monday high', monL: 'Monday low', pdh: 'Prev Day High', pdm: 'Prev Day Mid', pdl: 'Prev Day Low', pwh: 'Prev Week High', pwm: 'Prev Week Mid', pwl: 'Prev Week Low', pmh: 'Prev Month High', pmm: 'Prev Month Mid', pml: 'Prev Month Low' },
   macd: { histogram: 'Histogram, above zero' },
   vwap: { upper1: 'Value Area High', lower1: 'Value Area Low', prevVwap: 'Previous VWAP', prevVah: 'Previous VAH', prevVal: 'Previous VAL', upper2: 'Upper band 2', lower2: 'Lower band 2', upper3: 'Upper band 3', lower3: 'Lower band 3' },
   swingmap: { zigzag: 'Zigzag' },
-  volumedelta: { histogram: 'Delta, above zero', cvd: 'Cumulative delta' },
+  volumedelta: { histogram: 'Delta, above zero', cvd: 'Cumulative delta', highlights: '2σ Highlights' },
+  oi: { delta: 'OI Δ, positive' },
   cvd: { cvd: 'CVD', ema: 'EMA of CVD' },
   ichimoku: { conversion: 'Conversion line', base: 'Base line', lagging: 'Lagging span', leadA: 'Leading span A', leadB: 'Leading span B' },
 };
@@ -331,6 +345,7 @@ const LABELS: Record<string, Record<string, string>> = {
 const LINE_STYLE: Record<string, Record<string, Partial<StylePlot>>> = {
   macd: { histogram: { theme: 'bull', alpha: '80', noWidth: true } },
   volumedelta: { histogram: { theme: 'bull', alpha: '80', noWidth: true } },
+  oi: { delta: { theme: 'bull', alpha: '80', noWidth: true } },
   vwap: { vwap: { pattern: '2' }, prevVwap: { noWidth: true }, prevVah: { noWidth: true }, prevVal: { noWidth: true } },
 };
 
@@ -367,6 +382,7 @@ export function studyPlots(id: string, lines: readonly StudyLine[]): StylePlot[]
   if (kind === 'sessions') out.push({ key: 'asia', label: 'Asia', color: '#e3cd2a', noWidth: true }, { key: 'london', label: 'London', color: '#c8202e', noWidth: true }, { key: 'ny', label: 'New York', color: '#2f5bd8', noWidth: true });
   if (kind === 'moon') out.push({ key: 'full', label: 'Full moon', color: '#f5efc8', noWidth: true }, { key: 'new', label: 'New moon', color: '#9aa0a6', noWidth: true });
   if (kind === 'vpvr') out.push({ key: 'up', label: 'Bars that closed up', theme: 'bull', noWidth: true }, { key: 'down', label: 'Bars that closed down', theme: 'bear', noWidth: true }, { key: 'poc', label: 'Point of control', theme: 'tpoPoc', width: 1, noPattern: true }, { key: 'va', label: 'Value area edges', theme: 'text', width: 1, noPattern: true });
+  if (kind === 'sessionvp') out.push({ key: 'va', label: 'Value area box', color: '#5c6bc0', noWidth: true }, { key: 'poc', label: 'Session / mitigated POC', color: '#e6f5d3', width: 1, noPattern: true }, { key: 'npoc', label: 'Naked POC (nPOC)', color: '#ffca28', width: 1, noPattern: true });
   if (kind === 'swingmap') out.push({ key: 'labels', label: 'Swing labels', onlyToggle: true }, { key: 'stats', label: 'Averages in the legend', onlyToggle: true });
   if (kind === 'flow') out.push({ key: 'bought', label: 'Bought', theme: 'bull', noWidth: true }, { key: 'sold', label: 'Sold', theme: 'bear', noWidth: true });
   if (kind === 'cvd') {
@@ -374,7 +390,11 @@ export function studyPlots(id: string, lines: readonly StudyLine[]): StylePlot[]
     if (id.split(':')[2] === '1') out.push({ key: 'up', label: 'Rising', theme: 'bull', noToggle: true, noWidth: true }, { key: 'down', label: 'Falling', theme: 'bear', noToggle: true, noWidth: true });
     out.push({ key: 'zero', label: 'Zero line', theme: 'text', alpha: '66', width: 1, pattern: '1' });
   }
-  if (kind === 'oi' && id.split(':')[3] !== '1') out.push({ key: 'up', label: 'Rising', theme: 'bull', noToggle: true, noWidth: true }, { key: 'down', label: 'Falling', theme: 'bear', noToggle: true, noWidth: true });
+  if (kind === 'oi') {
+    const view = id.split(':')[3];
+    if (view === '2') out.push({ key: 'histogramDown', label: 'OI Δ, negative', theme: 'bear', alpha: '80', noToggle: true, noWidth: true, indent: true });
+    else if (view !== '1') out.push({ key: 'up', label: 'Rising', theme: 'bull', noToggle: true, noWidth: true }, { key: 'down', label: 'Falling', theme: 'bear', noToggle: true, noWidth: true });
+  }
   if (kind === 'rsi' || kind === 'stochrsi') out.push(GUIDES_PLOT);
   return out;
 }

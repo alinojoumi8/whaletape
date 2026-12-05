@@ -1,0 +1,71 @@
+// RSI + Auto Divergences (Flowsurface core.rsi)
+// Wilder RSI with optional signal MA plus automatic Regular & Hidden bullish/bearish divergence segments.
+pane own
+input length = 14 min 2 max 200 "RSI length"
+input signalLen = 14 min 1 max 200 "Signal SMA"
+input pivotL = 5 min 2 max 30 "Pivot left"
+input pivotR = 3 min 1 max 20 "Pivot right"
+input showHidden = true "Show hidden divergences"
+
+r = rsi(close, length)
+sig = sma(r, signalLen)
+
+phRsi = pivothigh(r, pivotL, pivotR)
+plRsi = pivotlow(r, pivotL, pivotR)
+
+state prevHighRsi = na
+state prevHighPx = na
+state prevHighBar = na
+state prevLowRsi = na
+state prevLowPx = na
+state prevLowBar = na
+
+regBear = false
+hidBear = false
+regBull = false
+hidBull = false
+
+if not isna(phRsi) {
+  px = high[pivotR]
+  b = bar - pivotR
+  if not isna(prevHighRsi) and (b - prevHighBar) <= 60 {
+    if px > prevHighPx and phRsi < prevHighRsi {
+      regBear = true
+      seg = line(prevHighBar, prevHighRsi, b, phRsi, color = red, width = 2)
+      lbl = label(b, phRsi, "Bear", color = alpha(red, 0.85), textcolor = white, place = above, size = tiny)
+    } else if showHidden and px < prevHighPx and phRsi > prevHighRsi {
+      hidBear = true
+      seg = line(prevHighBar, prevHighRsi, b, phRsi, color = orange, width = 1, style = dashed)
+      lbl = label(b, phRsi, "H Bear", color = alpha(orange, 0.85), textcolor = white, place = above, size = tiny)
+    }
+  }
+  prevHighRsi = phRsi
+  prevHighPx = px
+  prevHighBar = b
+}
+
+if not isna(plRsi) {
+  px = low[pivotR]
+  b = bar - pivotR
+  if not isna(prevLowRsi) and (b - prevLowBar) <= 60 {
+    if px < prevLowPx and plRsi > prevLowRsi {
+      regBull = true
+      seg = line(prevLowBar, prevLowRsi, b, plRsi, color = green, width = 2)
+      lbl = label(b, plRsi, "Bull", color = alpha(green, 0.85), textcolor = white, place = below, size = tiny)
+    } else if showHidden and px > prevLowPx and plRsi < prevLowRsi {
+      hidBull = true
+      seg = line(prevLowBar, prevLowRsi, b, plRsi, color = aqua, width = 1, style = dashed)
+      lbl = label(b, plRsi, "H Bull", color = alpha(aqua, 0.85), textcolor = white, place = below, size = tiny)
+    }
+  }
+  prevLowRsi = plRsi
+  prevLowPx = px
+  prevLowBar = b
+}
+
+hline(70, "Overbought", gray)
+hline(30, "Oversold", gray)
+plot(r, "RSI", purple, 2)
+plot(sig, "Signal", yellow)
+mark(regBull, "Bull", below, green)
+mark(regBear, "Bear", above, red)

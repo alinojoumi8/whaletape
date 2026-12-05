@@ -1,0 +1,367 @@
+/* Lazy styles for synchronized microstructure sub-panes, price overlays & Flow Column. */
+
+.of-dock {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+}
+
+.of-pane {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: .6875rem;
+  user-select: none;
+}
+
+.of-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 23px;
+  padding: 2px 4px 2px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  white-space: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.of-head::-webkit-scrollbar { display: none; }
+
+.of-title {
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: .01em;
+}
+
+.of-meta {
+  color: var(--dim);
+  font-size: .625rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.of-seg {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.of-seg button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: .625rem;
+  padding: 1px 6px;
+  height: 18px;
+  cursor: pointer;
+}
+.of-seg button:hover { color: var(--text); }
+.of-seg button.on {
+  background: color-mix(in oklab, var(--bull) 14%, var(--surface));
+  color: var(--text);
+  font-weight: 600;
+}
+
+.of-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 5px;
+  height: 18px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: .625rem;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.of-chip:hover { color: var(--text); }
+.of-chip.on {
+  color: var(--text);
+  border-color: color-mix(in oklab, var(--text) 30%, var(--border));
+}
+.of-chip.off { opacity: 0.36; text-decoration: line-through; }
+
+.of-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.of-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: var(--surface);
+  font-size: .625rem;
+  font-variant-numeric: tabular-nums;
+}
+.of-pill.bull {
+  border-color: color-mix(in oklab, var(--bull) 40%, var(--border));
+  color: var(--bull);
+}
+.of-pill.bear {
+  border-color: color-mix(in oklab, var(--bear) 40%, var(--border));
+  color: var(--bear);
+}
+
+.of-close {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  color: var(--dim);
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  border-radius: 2px;
+}
+.of-close:hover {
+  color: var(--text);
+  background: color-mix(in oklab, var(--text) 10%, transparent);
+}
+
+.of-body {
+  position: relative;
+  height: 92px;
+  min-height: 68px;
+  overflow: hidden;
+}
+.of-body.compact { height: 74px; min-height: 60px; }
+.of-body.table { height: 96px; min-height: 82px; }
+
+.of-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.of-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dim);
+  font-size: .6875rem;
+  pointer-events: none;
+}
+
+.of-hover {
+  position: absolute;
+  top: 4px;
+  left: 8px;
+  z-index: 4;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--surface) 92%, transparent);
+  font-size: .625rem;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+.of-hover .bull { color: var(--bull); }
+.of-hover .bear { color: var(--bear); }
+.of-hover .warn { color: var(--warn); }
+
+/* LED dot-lamp rows (LMF Flow Column & Size Flow header strip) */
+.of-dots-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 8px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in oklab, var(--surface) 88%, var(--bg));
+  overflow-x: auto;
+  scrollbar-width: none;
+  font-size: .625rem;
+  font-variant-numeric: tabular-nums;
+}
+.of-dots-strip::-webkit-scrollbar { display: none; }
+
+.of-dot-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.of-dot-lbl { color: var(--dim); min-width: 24px; }
+.of-lamps {
+  display: inline-flex;
+  gap: 2px;
+  align-items: center;
+}
+.of-lamp {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--border);
+}
+.of-lamp.bull { background: var(--bull); }
+.of-lamp.bear { background: var(--bear); }
+.of-lamp.dim { opacity: 0.28; }
+
+/* Chart price overlay (Depth Bands + Absorption/Liquidation Profiles + Absorption Squares) */
+.of-overlay {
+  position: absolute;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 3;
+}
+.of-overlay-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.of-abs-sq {
+  cursor: pointer;
+  pointer-events: auto;
+}
+.of-abs-sq.bull {
+  fill: color-mix(in oklab, var(--bull) 36%, transparent);
+  stroke: var(--bull);
+}
+.of-abs-sq.bear {
+  fill: color-mix(in oklab, var(--bear) 36%, transparent);
+  stroke: var(--bear);
+}
+.of-abs-lbl {
+  font-size: 9px;
+  font-family: var(--font);
+  font-weight: 600;
+  pointer-events: none;
+}
+
+/* Chart toolbar Flow+ popover */
+.of-menu {
+  position: fixed;
+  z-index: 120;
+  width: 270px;
+  max-height: 70vh;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  font-size: .75rem;
+}
+.of-menu-head {
+  font-size: .625rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  color: var(--dim);
+  padding: 4px 6px 2px;
+}
+.of-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text);
+  font-size: .72rem;
+  text-align: left;
+  cursor: pointer;
+}
+.of-menu-item:hover { background: var(--surface-2); }
+.of-menu-item.on {
+  color: var(--bull);
+  background: color-mix(in oklab, var(--bull) 8%, transparent);
+}
+.of-menu-where {
+  font-size: .625rem;
+  color: var(--dim);
+}
+
+/* Ranked Multi-Exchange Spot-vs-Perp Flow Column Panel */
+.fcol-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--surface);
+  color: var(--text);
+  font-size: .6875rem;
+  overflow: hidden;
+}
+.fcol-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  flex: none;
+}
+.fcol-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+.fcol-row {
+  display: grid;
+  grid-template-columns: 96px 1fr;
+  gap: 6px;
+  align-items: center;
+  padding: 5px 8px;
+  border-bottom: 1px solid color-mix(in oklab, var(--border) 60%, transparent);
+}
+.fcol-row.agg {
+  background: color-mix(in oklab, var(--surface-2) 60%, var(--surface));
+  border-bottom-color: var(--border);
+}
+.fcol-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.fcol-name {
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fcol-stale {
+  color: var(--warn);
+  font-size: .6rem;
+}
+.fcol-vals {
+  display: flex;
+  flex-direction: column;
+  font-size: .625rem;
+  font-variant-numeric: tabular-nums;
+}
+.fcol-spot { color: #38bdf8; }
+.fcol-perp { color: #f59e0b; }
+.fcol-spark {
+  width: 100%;
+  height: 36px;
+  display: block;
+}

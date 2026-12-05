@@ -1,0 +1,11 @@
+// Donchian Channels (Flowsurface catalog.donchian-channels)
+// Highest high, lowest low, and their midpoint over the chosen lookback.
+input length = 20 min 2 max 500 "Length"
+upper = highest(high, length)
+lower = lowest(low, length)
+middle = (upper + lower) / 2
+
+plot(upper, "Upper", blue)
+plot(middle, "Middle", orange, 1, dashed)
+plot(lower, "Lower", blue)
+fill("Upper", "Lower", alpha(blue, 0.12))

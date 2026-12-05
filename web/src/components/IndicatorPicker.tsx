@@ -18,6 +18,7 @@ import { session } from '../lib/owner';
 import { readPref, writePref } from '../lib/prefs';
 import { anotherId, CATEGORIES, entries, instanceLabel, savedDefault, searchEntries, startingStyles, startingValues, studyId, type Entry } from '../lib/study-schema';
 import { BUILT_IN, builtIn } from '../lib/formula-sources';
+import { ORDERFLOW_PANES, parseOfPanes, toggleOfPane, type OrderflowPaneId } from '../lib/microstructure';
 import { splitList, withLayer, type StudyStyles } from '../lib/study-style';
 import { toast } from '../lib/toasts';
 import type { ChartPanelState } from '../workspace/model';
@@ -35,7 +36,7 @@ const TABS: readonly { id: Tab; label: string }[] = [
   { id: 'mine', label: 'My scripts' },
 ];
 /** A row: an entry, with its author's username for one from the Community, or whether one's own is public. */
-type Listed = Entry & { by?: string; tag?: 'public' | 'private' };
+type Listed = Entry & { by?: string; tag?: 'public' | 'private'; ofPane?: OrderflowPaneId };
 
 export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void }) {
   const [query, setQuery] = createSignal('');
@@ -61,10 +62,21 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
   const active = () => splitList(props.panel.studies);
   const hidden = () => splitList(props.panel.hidden);
   const removed = () => splitList(props.panel.removed);
+  const activeOfPanes = () => parseOfPanes(props.panel.ofPanes);
   const on = (kind: string) => active().filter((id) => id.split(':')[0] === kind);
   /** tradoor's own scripts, listed and starred as the indicators they sit beside: no author's mark, nothing to copy. */
-  const ours = Object.entries(BUILT_IN).map(([id, b]): Listed => ({ id: `fx-${id}`, name: b.name, short: b.name, category: 'Flow and positioning', keywords: b.keywords, about: b.about, where: b.where, def: { kind: `fx-${id}`, short: b.name, group: 'formula', params: [] } }));
-  const builtins = createMemo(() => [...(defs.state === 'ready' ? entries(defs()!) : []).filter((e) => !(props.panel.tpo && e.layer?.candles)), ...(defs.state === 'ready' ? ours : [])]);
+  const ours = Object.entries(BUILT_IN).map(([id, b]): Listed => ({ id: `fx-${id}`, name: b.name, short: b.name, category: b.category ?? 'Flow and positioning', keywords: b.keywords, about: b.about, where: b.where, def: { kind: `fx-${id}`, short: b.name, group: 'formula', params: [] } }));
+  const ofEntries: Listed[] = ORDERFLOW_PANES.map((p): Listed => ({
+    id: `of-${p.id}`,
+    name: p.name,
+    short: p.short,
+    category: 'Flow and positioning',
+    keywords: p.keywords,
+    about: p.about,
+    where: p.where,
+    ofPane: p.id,
+  }));
+  const builtins = createMemo(() => [...(defs.state === 'ready' ? entries(defs()!) : []).filter((e) => !(props.panel.tpo && e.layer?.candles)), ...(defs.state === 'ready' ? [...ours, ...ofEntries] : [])]);
   /** The reader's own scripts: added as any indicator is, with the settings they write. */
   const mine = createMemo(() =>
     formulas().map((f): Listed => {
@@ -174,9 +186,11 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
   const toggleLayer = (id: string) => patchPanel(props.panel.id, { hidden: hidden().includes(id) ? hidden().filter((h) => h !== id).join(',') : [...hidden(), id].join(',') });
 
   /** A click on a row, or Enter on the one highlighted. */
-  const pick = (e: Entry | undefined) => {
+  const pick = (e: Listed | undefined) => {
     if (!e) return;
-    if (e.layer) {
+    if (e.ofPane) {
+      patchPanel(props.panel.id, { ofPanes: toggleOfPane(props.panel.ofPanes, e.ofPane) });
+    } else if (e.layer) {
       if (removed().includes(e.id)) patchPanel(props.panel.id, withLayer(props.panel, e.id));
       else if (hidden().includes(e.id)) toggleLayer(e.id);
       else settings(e.id);
@@ -192,7 +206,7 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
 
   const Row = (p: { entry: Listed; index: number }) => {
     const e = p.entry;
-    const shown = () => (e.layer ? !hidden().includes(e.id) : on(e.id).length > 0);
+    const shown = () => (e.ofPane ? activeOfPanes().includes(e.ofPane) : e.layer ? !hidden().includes(e.id) : on(e.id).length > 0);
     const starred = () => favourites().includes(e.id);
     return (
       <div class="ind" classList={{ cur: cur() === p.index, on: shown() }} role="option" aria-selected={cur() === p.index} onPointerMove={() => setCur(p.index)} onPointerDown={() => setCur(p.index)} onClick={() => pick(e)}>
@@ -289,7 +303,7 @@ export function IndicatorPicker(props: { panel: ChartPanelState; onClose(): void
           </Show>
         </Show>
         {/* A script's settings are read when it is added: another is offered, and set otherwise then. */}
-        <Show when={e.layer ? removed().includes(e.id) : on(e.id).length === 0 || isFormulaKind(e.id) || (e.def && anotherId(e.def, active()))}>
+        <Show when={e.ofPane ? !shown() : e.layer ? removed().includes(e.id) : on(e.id).length === 0 || isFormulaKind(e.id) || (e.def && anotherId(e.def, active()))}>
           <button
             class="iadd"
             aria-label={on(e.id).length > 0 ? tlf('Add another {0}', e.short) : `Add ${e.short}`}

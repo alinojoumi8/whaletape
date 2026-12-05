@@ -1,0 +1,13 @@
+// Chaikin Money Flow (Flowsurface catalog.chaikin-money-flow)
+// Ratio of accumulated money-flow volume to total volume over the chosen window.
+pane own
+input length = 20 min 2 max 200 "Length"
+
+rng = high - low
+mfm = rng > 0 ? ((close - low) - (high - close)) / rng : 0
+mfv = mfm * volume
+volSum = sum(volume, length)
+cmfVal = volSum > 0 ? sum(mfv, length) / volSum : 0
+
+hline(0, "Zero", gray)
+plot(cmfVal, "CMF", cmfVal >= 0 ? green : red, 2)

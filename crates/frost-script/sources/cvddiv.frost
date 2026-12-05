@@ -1,0 +1,68 @@
+// CVD + Auto Divergences (LiquidityMapperFast delta/divergence.ts)
+// Cumulative Volume Delta with automatic pivot-confirmed bullish & bearish divergence segments.
+pane own
+input reset = "None" from "None", "Session", "Week", "Month" "Reset"
+input pivot = 3 min 2 max 15 "Pivot bars"
+input emaLen = 20 min 0 max 200 "EMA (0 = off)"
+
+period = reset == "Session" ? day : reset == "Week" ? week : reset == "Month" ? month : 0
+restarted = changed(period)
+total = cvd(restarted)
+avgCvd = ema(total, emaLen > 0 ? emaLen : 1)
+
+phPx = pivothigh(high, pivot, pivot)
+plPx = pivotlow(low, pivot, pivot)
+
+state runId = 0
+if restarted {
+  runId = runId + 1
+}
+state lastHiPx = na
+state lastHiCvd = na
+state lastHiBar = na
+state lastHiRun = -1
+state lastLoPx = na
+state lastLoCvd = na
+state lastLoBar = na
+state lastLoRun = -1
+
+bearDiv = false
+bullDiv = false
+
+if not isna(phPx) {
+  b = bar - pivot
+  cVal = total[pivot]
+  if not isna(lastHiPx) and lastHiRun == runId and (b - lastHiBar) <= 80 {
+    if phPx > lastHiPx and cVal < lastHiCvd {
+      bearDiv = true
+      seg = line(lastHiBar, lastHiCvd, b, cVal, color = red, width = 2)
+      lbl = label(b, cVal, "CVD Bear", color = alpha(red, 0.85), textcolor = white, place = above, size = tiny)
+    }
+  }
+  lastHiPx = phPx
+  lastHiCvd = cVal
+  lastHiBar = b
+  lastHiRun = runId
+}
+
+if not isna(plPx) {
+  b = bar - pivot
+  cVal = total[pivot]
+  if not isna(lastLoPx) and lastLoRun == runId and (b - lastLoBar) <= 80 {
+    if plPx < lastLoPx and cVal > lastLoCvd {
+      bullDiv = true
+      seg = line(lastLoBar, lastLoCvd, b, cVal, color = green, width = 2)
+      lbl = label(b, cVal, "CVD Bull", color = alpha(green, 0.85), textcolor = white, place = below, size = tiny)
+    }
+  }
+  lastLoPx = plPx
+  lastLoCvd = cVal
+  lastLoBar = b
+  lastLoRun = runId
+}
+
+hline(0, "Zero", gray)
+plot(total, "CVD", blue, 2)
+plot(emaLen > 0 ? avgCvd : na, "EMA", orange)
+mark(bullDiv, "Bull", below, green)
+mark(bearDiv, "Bear", above, red)

@@ -1,0 +1,12 @@
+// Williams %R (Flowsurface catalog.williams-r)
+// Close position relative to the period's highest high, scaled -100 to 0.
+pane own
+input length = 14 min 2 max 200 "Length"
+hi = highest(high, length)
+lo = lowest(low, length)
+rng = hi - lo
+wr = rng > 0 ? -100 * (hi - close) / rng : -50
+
+hline(-20, "Overbought", gray)
+hline(-80, "Oversold", gray)
+plot(wr, "%R", pink)

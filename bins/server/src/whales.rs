@@ -40,7 +40,9 @@ use crate::liquidations::{self, Answer};
 use crate::telegram::{self, Telegram};
 use crate::trade_hub::{NormalizedTrade, TradeHub};
 use crate::whale_context::{
-    load_heatmap_seed, query_nlns, query_session_whale_vwap_seed, DepthContextTracker, SizeFlowTracker,
+    load_heatmap_seed, query_liq_levels, query_nlns, query_nlns_series, query_price_profiles,
+    query_session_whale_vwap_seed, StandingLiqInput,
+    DepthContextTracker, SizeFlowTracker,
 };
 use crate::whale_signals::{
     market_order_to_event, CrossVenueCoincidenceTracker, MarketOrder, OrderBuilder, PassiveAbsorptionDetector,
@@ -1087,7 +1089,7 @@ impl Whales {
         }
     }
 
-    async fn refresh_watches(&self) -> Vec<String> {
+    pub(crate) async fn refresh_watches(&self) -> Vec<String> {
         if let Ok(client) = self.pool.get().await {
             let sql = if self.telegram.is_some() {
                 "SELECT DISTINCT w.owner, w.coin, w.threshold_usd, w.notify
@@ -1123,7 +1125,7 @@ impl Whales {
         coins
     }
 
-    async fn sync_markets(&self) {
+    pub(crate) async fn sync_markets(&self) {
         let _guard = self.market_sync.lock().await;
         let coins = self.tracked_coins();
         let markets = self.catalog.markets_for_coins(&coins).await;
@@ -2042,10 +2044,176 @@ pub async fn context(State(state): State<AppState>, headers: HeaderMap, Query(q)
     if let Some(hit) = whales.cached_answer_ttl(&cache_key, BUCKET_QUERY_FRESH) {
         return Ok(hit.send(&headers));
     }
-    let body = whales.build_context(&state.pool, &coin, window_min).await;
+        let body = whales.build_context(&state.pool, &coin, window_min).await;
     let ans = Answer::new(body.to_string().into_bytes());
     whales.store_answer(cache_key, ans.clone());
     Ok(ans.send(&headers))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeriesQuery {
+    pub coin: Option<String>,
+    pub step: Option<i64>,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    pub window_min: Option<i64>,
+    pub bins: Option<usize>,
+}
+
+fn parse_coin_opt(raw: Option<&str>) -> ApiResult<String> {
+    let coin = raw
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "BTC".to_string());
+    if !valid_coin(&coin) {
+        return Err(ApiError::bad_request("coin must be 1 to 20 uppercase letters/digits, like BTC"));
+    }
+    Ok(coin)
+}
+
+/// `GET /api/whales/series/nlns?coin=BTC&step=300000&from=&to=`
+pub async fn series_nlns(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<SeriesQuery>) -> ApiResult<Response> {
+    let coin = parse_coin_opt(q.coin.as_deref())?;
+    let step = q.step.unwrap_or(5 * 60_000).clamp(60_000, 4 * 3_600_000);
+    let now = now_ms();
+    let Some(whales) = state.whales.as_ref() else {
+        return Ok(Json(json!({ "coin": coin, "stepMs": step, "venuesCovered": 0, "points": [] })).into_response());
+    };
+    let cache_key = format!("s-nlns|{coin}|{step}|{}|{}", q.from.unwrap_or(0) / step, q.to.unwrap_or(0) / step);
+    if let Some(hit) = whales.cached_answer_ttl(&cache_key, BUCKET_QUERY_FRESH) {
+        return Ok(hit.send(&headers));
+    }
+    let gate = whales.key_lock(&cache_key);
+    let _guard = gate.lock().await;
+    if let Some(hit) = whales.cached_answer_ttl(&cache_key, BUCKET_QUERY_FRESH) {
+        return Ok(hit.send(&headers));
+    }
+    let since_ms = q.from.unwrap_or(now - 24 * 3_600_000) - 60_000;
+    let (live_deltas, live_prices, last_price) = whales
+        .flow_ctx
+        .lock()
+        .map(|f| {
+            let (d, p) = f.live_perp_minutes(&coin, since_ms);
+            (d, p, f.last_price(&coin))
+        })
+        .unwrap_or_else(|_| (HashMap::new(), HashMap::new(), None));
+    let series = query_nlns_series(&state.pool, &coin, step, q.from, q.to, now, live_deltas, live_prices, last_price).await;
+    let bytes = serde_json::to_vec(&series).unwrap_or_default();
+    let ans = Answer::new(bytes);
+    whales.store_answer(cache_key, ans.clone());
+    Ok(ans.send(&headers))
+}
+
+/// `GET /api/whales/series/depth?coin=BTC&step=300000&from=&to=`
+pub async fn series_depth(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<SeriesQuery>) -> ApiResult<Response> {
+    let coin = parse_coin_opt(q.coin.as_deref())?;
+    let step = q.step.unwrap_or(5 * 60_000).clamp(60_000, 4 * 3_600_000);
+    let now = now_ms();
+    let Some(whales) = state.whales.as_ref() else {
+        return Ok(Json(json!({ "coin": coin, "market": "", "stepMs": step, "bandBps": [50, 100, 250], "ltHalfLivesBp": [10, 50, 250], "envelopeUsd": [10000000, 50000000, 100000000], "points": [] })).into_response());
+    };
+    let series = whales
+        .depth_ctx
+        .lock()
+        .map(|d| d.series(&coin, step, q.from, q.to, now))
+        .unwrap_or_else(|_| DepthContextTracker::default().series(&coin, step, q.from, q.to, now));
+    let bytes = serde_json::to_vec(&series).unwrap_or_default();
+    Ok(Answer::new(bytes).send(&headers))
+}
+
+/// `GET /api/whales/series/size-flow?coin=BTC&step=300000&from=&to=`
+pub async fn series_size_flow(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<SeriesQuery>) -> ApiResult<Response> {
+    let coin = parse_coin_opt(q.coin.as_deref())?;
+    let step = q.step.unwrap_or(5 * 60_000).clamp(60_000, 4 * 3_600_000);
+    let now = now_ms();
+    let Some(whales) = state.whales.as_ref() else {
+        return Ok(Json(json!({ "coin": coin, "stepMs": step, "midCutoffUsd": 25000, "whaleCutoffUsd": 100000, "dotRows": [], "sizeDots": [], "points": [] })).into_response());
+    };
+    let series = whales
+        .flow_ctx
+        .lock()
+        .map(|f| f.series(&coin, step, q.from, q.to, now))
+        .unwrap_or_else(|_| SizeFlowTracker::default().series(&coin, step, q.from, q.to, now));
+    let bytes = serde_json::to_vec(&series).unwrap_or_default();
+    Ok(Answer::new(bytes).send(&headers))
+}
+
+/// `GET /api/whales/series/venue-flow?coin=BTC&windowMin=60`
+pub async fn series_venue_flow(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<SeriesQuery>) -> ApiResult<Response> {
+    let coin = parse_coin_opt(q.coin.as_deref())?;
+    let win = q.window_min.unwrap_or(60).clamp(5, 1_440);
+    let now = now_ms();
+    let Some(whales) = state.whales.as_ref() else {
+        return Ok(Json(json!({ "coin": coin, "windowMin": win, "now": now, "dotRows": [], "sizeDots": [], "aggregate": null, "venues": [] })).into_response());
+    };
+    let series = whales
+        .flow_ctx
+        .lock()
+        .map(|f| f.venue_flow_series(&coin, win, now))
+        .unwrap_or_else(|_| SizeFlowTracker::default().venue_flow_series(&coin, win, now));
+    let bytes = serde_json::to_vec(&series).unwrap_or_default();
+    Ok(Answer::new(bytes).send(&headers))
+}
+
+/// `GET /api/whales/profiles?coin=BTC&from=&to=&bins=60`
+pub async fn price_profiles(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<SeriesQuery>) -> ApiResult<Response> {
+    let coin = parse_coin_opt(q.coin.as_deref())?;
+    let now = now_ms();
+    let to = q.to.unwrap_or(now).min(now + 60_000);
+    let from = q.from.unwrap_or(to - 24 * 3_600_000).max(to - 7 * 24 * 3_600_000);
+    let bins = q.bins.unwrap_or(60).clamp(12, 160);
+    let profiles = query_price_profiles(&state.pool, &coin, from, to, bins).await;
+    let bytes = serde_json::to_vec(&profiles).unwrap_or_default();
+    Ok(Answer::new(bytes).send(&headers))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiqLevelsQuery {
+    pub coin: Option<String>,
+    pub mark: Option<f64>,
+    pub reach_pct: Option<f64>,
+    pub bins: Option<usize>,
+}
+
+/// `GET /api/whales/liq-levels?coin=BTC&mark=&reachPct=25&bins=80`
+pub async fn liq_levels(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<LiqLevelsQuery>) -> ApiResult<Response> {
+    let coin = parse_coin_opt(q.coin.as_deref())?;
+    let reach = q.reach_pct.unwrap_or(25.0).clamp(2.0, 35.0);
+    let bins = q.bins.unwrap_or(80).clamp(20, 160);
+    let now = now_ms();
+    let mut hl_pos = Vec::new();
+    if let Some(hl) = state.hl_whales.as_ref() {
+        let snap = hl.snapshot(Some(&coin));
+        if let Some(arr) = snap.get("positions").and_then(|v| v.as_array()) {
+            for p in arr {
+                let side = p.get("side").and_then(|v| v.as_str()).unwrap_or("");
+                let liq = p.get("liquidationPx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let usd = p.get("notionalUsd").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                if liq > 0.0 && usd > 0.0 {
+                    hl_pos.push(StandingLiqInput {
+                        is_long: side == "long",
+                        liq_px: liq,
+                        notional_usd: usd,
+                        from_hl: true,
+                    });
+                }
+            }
+        }
+    }
+    let fallback_mark = q.mark.filter(|m| m.is_finite() && *m > 0.0).or_else(|| {
+        state.whales.as_ref().and_then(|w| {
+            w.depth_ctx
+                .lock()
+                .ok()
+                .and_then(|d| d.snapshot(&coin).map(|s| s.mid))
+                .or_else(|| w.flow_ctx.lock().ok().and_then(|f| f.snapshot(&coin, 15, now, None).price))
+        })
+    });
+    let res = query_liq_levels(&state.pool, &coin, fallback_mark, reach, bins, &hl_pos, now).await;
+    let bytes = serde_json::to_vec(&res).unwrap_or_default();
+    Ok(Answer::new(bytes).send(&headers))
 }
 
 #[derive(Deserialize)]

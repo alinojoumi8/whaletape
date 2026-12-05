@@ -13,7 +13,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tradoor_store::DataDir;
 
-use crate::{account, alerts, catalog::Catalog, discord, drawings, econ, favourites, flow, footprint, footprint_history, heatmap, indices, journal, limits, liquidations, llm, long_short, notify, open_interest, push, relay, seconds, session, signals, telegram, training, whale_alerts, whale_brief, whale_hyperliquid, whales, workspaces};
+use crate::{account, alerts, catalog::Catalog, discord, drawings, econ, favourites, flow, footprint, footprint_history, funding, heatmap, indices, journal, limits, liquidations, llm, long_short, notify, open_interest, push, relay, seconds, session, signals, telegram, training, whale_alerts, whale_brief, whale_hyperliquid, whales, workspaces};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -41,6 +41,8 @@ pub struct AppState {
     pub hl_whales: Option<Arc<whale_hyperliquid::HyperliquidWhales>>,
     /// Multi-venue Top-Trader Long/Short Account Ratio aggregator.
     pub long_short: Arc<long_short::LongShort>,
+    /// Multi-venue 8h-normalized perpetual funding rate & premium aggregator.
+    pub funding: Arc<funding::Funding>,
     /// Multi-provider server-side LLM router for confluence alert takes & in-app AI Q&A.
     pub llm: Arc<llm::LlmRouter>,
     /// Event-driven multi-pillar confluence alert tracker & ring buffer.
@@ -215,6 +217,12 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/whales/live", get(whales::live))
         .route("/whales/signals", get(whales::signals))
         .route("/whales/context", get(whales::context))
+        .route("/whales/series/nlns", get(whales::series_nlns))
+        .route("/whales/series/depth", get(whales::series_depth))
+        .route("/whales/series/size-flow", get(whales::series_size_flow))
+        .route("/whales/series/venue-flow", get(whales::series_venue_flow))
+        .route("/whales/profiles", get(whales::price_profiles))
+        .route("/whales/liq-levels", get(whales::liq_levels))
         .route("/whales/brief", get(whale_brief::brief))
         .route("/whales/scan", get(whale_brief::scan))
         .route("/whales/ai/status", get(whale_alerts::get_ai_status))
@@ -226,6 +234,7 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/whales/watch", get(whales::get_watches))
         .route("/whales/watch/{coin}", axum::routing::put(whales::set_watch))
         .route("/long-short", get(long_short_ratio))
+        .route("/funding", get(funding_rates))
         .route("/open-interest", get(open_interest::candles))
         .route("/index/candles", get(indices::candles))
         .route("/index/latest", get(indices::latest))
@@ -366,6 +375,16 @@ async fn long_short_ratio(State(state): State<AppState>, headers: HeaderMap, Que
     let coin = q.coin.as_deref().unwrap_or("").trim().to_ascii_uppercase();
     let period = q.period.as_deref().unwrap_or("5m").trim();
     state.long_short.fetch_cached(&coin, period, &state.catalog, &headers).await
+}
+
+#[derive(serde::Deserialize)]
+struct FundingQuery {
+    coin: Option<String>,
+}
+
+async fn funding_rates(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<FundingQuery>) -> ApiResult<Response> {
+    let coin = q.coin.as_deref().unwrap_or("").trim().to_ascii_uppercase();
+    state.funding.fetch_cached(&coin, &state.catalog, &headers).await
 }
 
 #[cfg(test)]

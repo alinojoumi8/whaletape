@@ -1,0 +1,23 @@
+// Volume + Candle/Delta Divergence (Flowsurface core.volume + LMF Highlights)
+// Volume histogram colored by taker flow with amber highlights when candle direction conflicts
+// with taker delta or when volume exceeds its rolling mean + k*sigma baseline.
+pane own
+input sigmaLen = 72 min 12 max 300 "Sigma window"
+input sigmaMult = 2.0 min 1.0 max 4.0 step 0.25 "Sigma mult"
+
+d = delta()
+candleUp = close >= open
+deltaUp = d >= 0
+conflict = (candleUp and d < 0) or (not candleUp and d > 0)
+
+volMean = sma(volume, sigmaLen)
+volSd = stdev(volume, sigmaLen)
+baseMean = volMean[1]
+baseSd = volSd[1]
+thr = baseMean + sigmaMult * baseSd
+isSpike = not isna(thr) and volume > thr
+
+col = conflict ? yellow : isSpike ? (deltaUp ? lime : pink) : (deltaUp ? alpha(green, 0.72) : alpha(red, 0.72))
+histogram(volume, "Volume", col)
+plot(thr, "Sigma Threshold", orange, 1, dashed)
+mark(conflict and isSpike, "Div!", above, yellow)

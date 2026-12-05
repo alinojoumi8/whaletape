@@ -64,6 +64,12 @@ const RESET_PROFILE: readonly { value: number; label: string }[] = [
   { value: 240, label: '4h' },
   { value: 1440, label: 'Day' },
 ];
+const PULL_WINDOWS: readonly { value: number; label: string }[] = [
+  { value: 15_000, label: '15s' },
+  { value: 30_000, label: '30s' },
+  { value: 60_000, label: '1m' },
+  { value: 300_000, label: '5m' },
+];
 
 /** What Clear can empty. */
 type Part = 'trades' | 'profile' | 'pulls';
@@ -142,6 +148,7 @@ export function DomPanel(props: { panel: DomPanelState; trade?: DomTrade; patch?
   const [menu, setMenu] = createSignal<{ x: number; y: number; price: number; decimals: number } | null>(null);
   const [columnsOpen, setColumnsOpen] = createSignal(false);
   const [clearOpen, setClearOpen] = createSignal(false);
+  const [pullHalfLife, setPullHalfLife] = createSignal(30_000);
   const [tickNow, setTickNow] = createSignal(0);
   useDismiss(menu, () => setMenu(null));
   useDismiss(columnsOpen, () => setColumnsOpen(false));
@@ -316,7 +323,8 @@ export function DomPanel(props: { panel: DomPanelState; trade?: DomTrade; patch?
       for (const [p, q] of profile.bought) into(profBought, up(p), sized(q, p, unit));
     }
     const now = Date.now();
-    if (cols.some((col) => col.key === 'pulls')) for (const p of book.pulls.keys()) into(pulls, p <= bb ? down(p) : up(p), sized(t.pull(book, p, now), p, unit));
+    const hl = pullHalfLife();
+    if (cols.some((col) => col.key === 'pulls')) for (const p of book.pulls.keys()) into(pulls, p <= bb ? down(p) : up(p), sized(t.pull(book, p, now, hl), p, unit));
     const most = (...arrs: Float64Array[]) => Math.max(1e-12, ...arrs.map((a) => a.reduce((m, v) => Math.max(m, Math.abs(v)), 0)));
     const bookMax = most(bids, asks);
     const tradeMax = most(sold, bought);
@@ -403,11 +411,13 @@ export function DomPanel(props: { panel: DomPanelState; trade?: DomTrade; patch?
             const v = pulls[r]!;
             if (Math.abs(v) < bookMax * 1e-4) break;
             const color = v < 0 ? c.warn : c.bull;
-            ctx.globalAlpha = 0.25 * Math.min(1, Math.abs(v) / pullMax);
+            const ratio = Math.min(1, Math.abs(v) / pullMax);
+            ctx.globalAlpha = 0.25 * ratio;
             ctx.fillStyle = color;
             ctx.fillRect(col.x + 1, y + 1, col.w - 2, ROW - 2);
             ctx.globalAlpha = 1;
-            text(`${v > 0 ? '+' : '−'}${compact(Math.abs(v))}`, col, y, 'center', color, Math.abs(v) >= pullMax * 0.5);
+            const cue = ratio >= 0.6 ? (v > 0 ? '▲ ' : '▼ ') : '';
+            text(`${cue}${v > 0 ? '+' : '−'}${compact(Math.abs(v))}`, col, y, 'center', color, ratio >= 0.5);
             break;
           }
           case 'price': {
@@ -620,6 +630,7 @@ export function DomPanel(props: { panel: DomPanelState; trade?: DomTrade; patch?
           </For>
           <Resets label="Volume profile starts again" tip="On the clock: 1h at the top of each hour, 4h at 00:00, 04:00… UTC, Day at 00:00 UTC" choices={RESET_PROFILE} value={props.panel.resetProfile} pick={(v) => patch({ resetProfile: v })} />
           <Resets label="Bought & sold start again" tip="On the clock: 5m at :00, :05, :10…" choices={RESET_TRADES} value={props.panel.resetTrades} pick={(v) => patch({ resetTrades: v })} />
+          <Resets label="Pull/Stack half-life" tip="How quickly stacked and pulled orderbook changes fade in the Pull/Stack column" choices={PULL_WINDOWS} value={pullHalfLife()} pick={(v) => { setPullHalfLife(v); view.redraw(); }} />
         </div>
       </Show>
       {acting()?.bar()}

@@ -1,0 +1,13 @@
+// Accumulation / Distribution Line (Flowsurface catalog.accumulation-distribution)
+// Cumulative close-location-value weighted volume with optional EMA smoothing.
+pane own
+input emaLen = 20 min 2 max 500 "EMA length"
+input showEma = true "Show EMA"
+
+rng = high - low
+mfm = rng > 0 ? ((close - low) - (high - close)) / rng : 0
+ad = cum(mfm * volume)
+avgAd = ema(ad, emaLen)
+
+plot(ad, "A/D", blue)
+plot(showEma ? avgAd : na, "EMA", orange)
