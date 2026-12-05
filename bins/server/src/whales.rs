@@ -937,6 +937,15 @@ impl Whales {
         self.watched_coins.lock().map(|c| c.clone()).unwrap_or_default()
     }
 
+    pub fn latest_price(&self, coin: &str, now: i64) -> Option<f64> {
+        self.depth_ctx
+            .lock()
+            .ok()
+            .and_then(|d| d.snapshot(coin).map(|s| s.mid))
+            .or_else(|| self.flow_ctx.lock().ok().and_then(|f| f.snapshot(coin, 15, now, None).price))
+            .filter(|p| p.is_finite() && *p > 0.0)
+    }
+
     fn handle_order(&self, order: MarketOrder) {
         if let Ok(mut f) = self.flow_ctx.lock() {
             f.push_order(&order);
@@ -2202,15 +2211,10 @@ pub async fn liq_levels(State(state): State<AppState>, headers: HeaderMap, Query
             }
         }
     }
-    let fallback_mark = q.mark.filter(|m| m.is_finite() && *m > 0.0).or_else(|| {
-        state.whales.as_ref().and_then(|w| {
-            w.depth_ctx
-                .lock()
-                .ok()
-                .and_then(|d| d.snapshot(&coin).map(|s| s.mid))
-                .or_else(|| w.flow_ctx.lock().ok().and_then(|f| f.snapshot(&coin, 15, now, None).price))
-        })
-    });
+    let fallback_mark = q
+        .mark
+        .filter(|m| m.is_finite() && *m > 0.0)
+        .or_else(|| state.whales.as_ref().and_then(|w| w.latest_price(&coin, now)));
     let res = query_liq_levels(&state.pool, &coin, fallback_mark, reach, bins, &hl_pos, now).await;
     let bytes = serde_json::to_vec(&res).unwrap_or_default();
     Ok(Answer::new(bytes).send(&headers))

@@ -115,9 +115,9 @@ impl Telegram {
     async fn register_commands(&self) {
         let body = json!({
             "commands": [
-                { "command": "brief", "description": "Live whale microstructure brief (e.g. /brief BTC 15m)" },
+                { "command": "brief", "description": "Live whale, funding & liq-map brief (e.g. /brief BTC 15m)" },
                 { "command": "scan", "description": "Rank all watched coins by confluence score" },
-                { "command": "levels", "description": "Nearby Whale VWAPs, walls, icebergs & HL levels" },
+                { "command": "levels", "description": "Whale VWAPs, walls, OI buildup & standing liq magnets" },
                 { "command": "watch", "description": "View or edit alert coins (e.g. /watch BTC 250k)" },
                 { "command": "model", "description": "View or switch AI provider (auto, claude, openai, venice)" },
                 { "command": "clear", "description": "Reset AI chat memory for this chat" },

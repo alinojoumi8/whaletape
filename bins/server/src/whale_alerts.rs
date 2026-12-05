@@ -365,7 +365,8 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
     }
 
     for coin in coins {
-        let brief = build_coin_brief(state, &coin, 15, false).await;
+        let include_ext = watchers.contains_key(&coin) || matches!(coin.as_str(), "BTC" | "ETH" | "SOL");
+        let brief = build_coin_brief(state, &coin, 15, include_ext).await;
         let conf = &brief["confluence"];
         let bias = conf["bias"].as_str().unwrap_or("neutral");
         let score = conf["score"].as_i64().unwrap_or(0) as i32;
@@ -1020,9 +1021,9 @@ fn telegram_help_text(state: &AppState, chat_provider: Option<LlmProvider>) -> S
          • \"ETH 1h squeeze risk and invalidation levels\"\n\
          • \"scan all coins — where is the cleanest setup?\"\n\n\
          Fast commands (instant, zero AI latency):\n\
-         /brief [COIN] [15m|1h|4h] — Live orderflow brief\n\
+         /brief [COIN] [15m|1h|4h] — Live orderflow, funding & liq-map brief\n\
          /scan [15m|1h|4h] — Rank all watched coins\n\
-         /levels [COIN] — Whale VWAPs, walls, icebergs & HL levels\n\
+         /levels [COIN] — Whale VWAPs, walls, OI buildup & standing liq magnets\n\
          /watch [COIN] [250k|500k|1m|off] — View or edit alert coins\n\
          /model [auto|claude|openai|openrouter|venice] — Switch AI model\n\
          /clear — Reset chat memory\n\
@@ -1049,10 +1050,11 @@ pub fn format_telegram_brief(brief: &Value) -> String {
     // Whale Flow + Session Whale VWAPs
     let flow = &brief["flow"];
     if flow.is_object() {
-        let ws = flow["whaleSpot"]["netUsd"].as_f64().unwrap_or(0.0);
-        let wp = flow["whalePerp"]["netUsd"].as_f64().unwrap_or(0.0);
-        let ws_z = flow["whaleSpot"]["nonZeroZ"].as_f64();
-        let wp_z = flow["whalePerp"]["nonZeroZ"].as_f64();
+        let tiers = if flow["tiers"].is_object() { &flow["tiers"] } else { flow };
+        let ws = tiers["whaleSpot"]["netUsd"].as_f64().unwrap_or(0.0);
+        let wp = tiers["whalePerp"]["netUsd"].as_f64().unwrap_or(0.0);
+        let ws_z = tiers["whaleSpot"]["nonZeroZ"].as_f64();
+        let wp_z = tiers["whalePerp"]["nonZeroZ"].as_f64();
         let share = flow["whaleSharePct"].as_f64().unwrap_or(0.0);
         let mut flow_line = format!(
             "Whale Flow: Spot {}",
@@ -1102,6 +1104,33 @@ pub fn format_telegram_brief(brief: &Value) -> String {
                 .unwrap_or_default();
             let cov_note = if cov == "reaches_bounds" { "" } else { " [COVERAGE SHORT]" };
             lines.push(format!("±1% Book: {imb:+.1}% imbalance{pct}{cov_note}"));
+        }
+    }
+
+    // Cross-Exchange Funding (8h)
+    if let Some(f) = brief["funding"].as_object() {
+        if let Some(rate8h) = f.get("rate8h").and_then(Value::as_f64) {
+            let ann = f.get("annualizedPct").and_then(Value::as_f64).unwrap_or(0.0);
+            let venues = f.get("venues").and_then(Value::as_u64).unwrap_or(0);
+            let regime = f.get("regime").and_then(Value::as_str).unwrap_or("neutral").replace('_', " ");
+            lines.push(format!(
+                "Funding (8h): {:+.4}% ({ann:+.1}% APR · {regime}, {venues} venues)",
+                rate8h * 100.0
+            ));
+        }
+    }
+
+    // Standing Liquidation Map (±5% immediate magnets)
+    if let Some(lm) = brief["liqMap"].as_object() {
+        let ns = lm.get("nearShort5pctUsd").and_then(Value::as_f64).unwrap_or(0.0);
+        let nl = lm.get("nearLong5pctUsd").and_then(Value::as_f64).unwrap_or(0.0);
+        if ns > 0.0 || nl > 0.0 {
+            let skew = lm.get("skew5pct").and_then(Value::as_f64).unwrap_or(0.0) * 100.0;
+            lines.push(format!(
+                "Liq Map (±5%): Short ${} above · Long ${} below (skew {skew:+.0}%)",
+                format_turnover(ns),
+                format_turnover(nl),
+            ));
         }
     }
 
@@ -1215,13 +1244,18 @@ pub fn format_telegram_levels(brief: &Value) -> String {
         da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    for lvl in sorted.into_iter().take(12) {
+    for lvl in sorted.into_iter().take(16) {
         let p = lvl["price"].as_f64().map_or_else(|| "n/a".into(), fmt_alert_price);
+        let kind = lvl["kind"].as_str().unwrap_or("");
         let side = lvl["side"].as_str().unwrap_or("");
-        let side_tag = match side {
-            "buy" | "long" => "🟢",
-            "sell" | "short" => "🔴",
-            _ => "⚪",
+        let side_tag = match kind {
+            "liq_cluster_short" | "liq_cluster_long" => "🎯",
+            "oi_buildup_zone" => "📊",
+            _ => match side {
+                "buy" | "long" => "🟢",
+                "sell" | "short" => "🔴",
+                _ => "⚪",
+            },
         };
         let dist = lvl["distancePct"]
             .as_f64()
@@ -1688,27 +1722,38 @@ mod tests {
                 "bearishFactors": [],
                 "keyLevels": [
                     { "price": 68200.0, "side": "buy", "kind": "whale_buy_vwap", "usd": 12000000.0, "distancePct": -0.44, "label": "Session Whale Buy VWAP ($12M bought)" },
-                    { "price": 69100.0, "side": "sell", "kind": "wall", "usd": 4500000.0, "distancePct": 0.88, "label": "Ask wall $4.5M" }
+                    { "price": 69100.0, "side": "sell", "kind": "wall", "usd": 4500000.0, "distancePct": 0.88, "label": "Ask wall $4.5M" },
+                    { "price": 70200.0, "side": "buy", "kind": "liq_cluster_short", "usd": 48000000.0, "distancePct": 2.48, "label": "Short Liq Magnet ($48.0M)" },
+                    { "price": 68050.0, "side": "neutral", "kind": "oi_buildup_zone", "usd": 22000000.0, "distancePct": -0.66, "label": "24h OI Buildup zone (+$22.0M net)" }
                 ]
             },
             "flow": {
-                "whaleSpot": { "netUsd": 2_400_000.0, "nonZeroZ": 2.5 },
-                "whalePerp": { "netUsd": -500_000.0, "nonZeroZ": -0.7 },
+                "tiers": {
+                    "whaleSpot": { "netUsd": 2_400_000.0, "nonZeroZ": 2.5 },
+                    "whalePerp": { "netUsd": -500_000.0, "nonZeroZ": -0.7 }
+                },
                 "whaleSharePct": 41.2,
                 "whaleVwapSession": { "buyVwap": 68200.0, "sellVwap": 68800.0 }
             },
             "nlns": { "regime": "short_covering", "netOiChangeUsd": -1_800_000.0, "takerAttributedPct": 82.0 },
             "depth": { "bands": [{ "bandBp": 100.0, "imbalance": 0.22, "coverage": "reaches_bounds", "imbalancePctRank": 91.0 }] },
+            "funding": { "rate8h": -0.00035, "annualizedPct": -38.3, "venues": 6, "regime": "crowded_short" },
+            "liqMap": { "nearShort5pctUsd": 85_000_000.0, "nearLong5pctUsd": 21_000_000.0, "skew5pct": 0.60 },
             "slicers": [{ "venue": "coinbase-spot" }]
         });
         let b_txt = format_telegram_brief(&brief);
         assert!(b_txt.contains("🟢 BTC 15m Brief — BULLISH (+4, 3 signals)"));
+        assert!(b_txt.contains("Whale Flow: Spot +$2.4M (+2.5σ)"));
         assert!(b_txt.contains("Session Whale VWAP: Buy 68,200.00 · Sell 68,800.00"));
+        assert!(b_txt.contains("Funding (8h): -0.0350%"));
+        assert!(b_txt.contains("Liq Map (±5%): Short $85.0M above"));
         assert!(b_txt.contains("Active TWAP Slicers: 1"));
 
         let l_txt = format_telegram_levels(&brief);
         assert!(l_txt.contains("BTC Structural Levels (Mark: 68,500.25)"));
         assert!(l_txt.contains("68,200.00 (-0.44%)"));
+        assert!(l_txt.contains("🎯 70,200.00 (+2.48%)"));
+        assert!(l_txt.contains("📊 68,050.00 (-0.66%)"));
 
         let scan = json!({
             "windowMin": 15,

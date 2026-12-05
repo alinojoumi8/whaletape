@@ -74,9 +74,86 @@ pub struct FundingResponse {
     pub composite: Vec<FundingCompositePoint>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FundingVenueBrief {
+    pub id: &'static str,
+    pub rate8h: f64,
+}
+
+/// Compact cross-venue funding snapshot for AI confluence scoring, `/api/whales/brief`, MCP, and Telegram.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FundingSummary {
+    /// Mean latest 8h-normalized funding rate across all responding venues (decimal, e.g. `0.0001` = `+0.01% / 8h`).
+    pub rate8h: f64,
+    /// Annualized percentage (`rate8h * 3 * 365 * 100`).
+    pub annualized_pct: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub premium8h: Option<f64>,
+    pub venues: usize,
+    /// `"crowded_long" | "elevated_long" | "neutral" | "elevated_short" | "crowded_short"`
+    pub regime: &'static str,
+    pub per_venue: Vec<FundingVenueBrief>,
+}
+
+/// Classify 8h-normalized perpetual funding rate into positioning regimes.
+pub fn classify_funding_regime(rate8h: f64) -> &'static str {
+    if rate8h >= 0.0005 {
+        "crowded_long"
+    } else if rate8h >= 0.00025 {
+        "elevated_long"
+    } else if rate8h <= -0.0003 {
+        "crowded_short"
+    } else if rate8h <= -0.0001 {
+        "elevated_short"
+    } else {
+        "neutral"
+    }
+}
+
+/// Distill a full `FundingResponse` into a live cross-venue `FundingSummary` using each
+/// responding venue's latest 8h-normalized observation (avoiding 1h-vs-8h settlement skew).
+pub fn summarize_funding(resp: &FundingResponse) -> Option<FundingSummary> {
+    let mut sum_r = 0.0;
+    let mut n = 0usize;
+    let mut sum_p = 0.0;
+    let mut np = 0usize;
+    let mut per_venue = Vec::new();
+    for v in &resp.venues {
+        if !v.ok {
+            continue;
+        }
+        let Some(latest) = &v.latest else { continue };
+        if !latest.rate8h.is_finite() {
+            continue;
+        }
+        sum_r += latest.rate8h;
+        n += 1;
+        per_venue.push(FundingVenueBrief { id: v.id, rate8h: latest.rate8h });
+        if let Some(p) = latest.premium8h.filter(|x| x.is_finite()) {
+            sum_p += p;
+            np += 1;
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let rate8h = sum_r / (n as f64);
+    Some(FundingSummary {
+        rate8h,
+        annualized_pct: rate8h * 3.0 * 365.0 * 100.0,
+        premium8h: (np > 0).then(|| sum_p / (np as f64)),
+        venues: n,
+        regime: classify_funding_regime(rate8h),
+        per_venue,
+    })
+}
+
 pub struct Funding {
     http: reqwest::Client,
     cache: tokio::sync::Mutex<HashMap<String, Answer>>,
+    summary_cache: tokio::sync::Mutex<HashMap<String, (std::time::Instant, FundingSummary)>>,
     inflight: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -91,8 +168,28 @@ impl Funding {
         Arc::new(Self {
             http,
             cache: tokio::sync::Mutex::new(HashMap::new()),
+            summary_cache: tokio::sync::Mutex::new(HashMap::new()),
             inflight: tokio::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Return a fresh cached funding summary without performing network I/O (used by fast multi-coin scans).
+    pub async fn cached_summary(&self, coin: &str) -> Option<FundingSummary> {
+        let cache = self.summary_cache.lock().await;
+        cache.get(coin).filter(|(at, _)| at.elapsed() < CACHE_TTL).map(|(_, s)| s.clone())
+    }
+
+    /// Return the latest cross-venue funding summary for `coin`, using the shared 120s cache
+    /// and singleflight deduplication so chart & AI/MCP callers never double-fetch.
+    pub async fn latest_summary(&self, coin: &str, catalog: &crate::catalog::Catalog) -> Option<FundingSummary> {
+        if !is_valid_coin(coin) || !catalog.lists_coin(coin).await {
+            return None;
+        }
+        if let Some(s) = self.cached_summary(coin).await {
+            return Some(s);
+        }
+        let (_, summary) = self.fetch_and_cache(coin).await.ok()?;
+        summary
     }
 
     pub async fn fetch_cached(
@@ -108,14 +205,20 @@ impl Funding {
             return Err(ApiError::bad_request(format!("unlisted coin: {coin}")));
         }
 
-        let key = coin.to_string();
-        if let Some(hit) = self.get_fresh(&key).await {
+        if let Some(hit) = self.get_fresh(coin).await {
             return Ok(hit.send(headers));
         }
+        let (answer, _) = self.fetch_and_cache(coin).await?;
+        Ok(answer.send(headers))
+    }
+
+    async fn fetch_and_cache(&self, coin: &str) -> ApiResult<(Answer, Option<FundingSummary>)> {
+        let key = coin.to_string();
         let gate = self.key_lock(&key).await;
         let _guard = gate.lock().await;
         if let Some(hit) = self.get_fresh(&key).await {
-            return Ok(hit.send(headers));
+            let summary = self.cached_summary(&key).await;
+            return Ok((hit, summary));
         }
 
         let now = now_ms();
@@ -129,6 +232,7 @@ impl Funding {
         );
 
         let payload = assemble_response(coin, now, vec![hl, binance, bybit, okx, bitget, deribit]);
+        let summary = summarize_funding(&payload);
         let bytes = serde_json::to_vec(&payload).map_err(|e| anyhow::anyhow!("serializing funding response: {e}"))?;
         let answer = Answer::new(bytes);
 
@@ -142,10 +246,17 @@ impl Funding {
                     }
                 }
             }
-            cache.insert(key, answer.clone());
+            cache.insert(key.clone(), answer.clone());
+        }
+        if let Some(ref s) = summary {
+            let mut sc = self.summary_cache.lock().await;
+            if sc.len() >= MAX_CACHE_KEYS {
+                sc.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+            }
+            sc.insert(key, (std::time::Instant::now(), s.clone()));
         }
 
-        Ok(answer.send(headers))
+        Ok((answer, summary))
     }
 
     async fn get_fresh(&self, key: &str) -> Option<Answer> {
@@ -479,6 +590,7 @@ pub fn assemble_response(coin: &str, now: i64, venues: Vec<FundingVenueSeries>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    const EIGHT_HOURS_MS: i64 = 8 * HOUR_MS;
 
     #[test]
     fn funding_8h_normalization_and_interval_inference() {
@@ -518,5 +630,13 @@ mod tests {
         assert_eq!(resp.composite[0].venues, 2);
         assert!((resp.composite[0].rate8h - 0.0003).abs() < 1e-12);
         assert!((resp.composite[0].premium8h.unwrap() - 0.0003).abs() < 1e-12);
+
+        let summary = summarize_funding(&resp).expect("summary");
+        assert_eq!(summary.venues, 2);
+        assert!((summary.rate8h - 0.0003).abs() < 1e-12);
+        assert_eq!(summary.regime, "elevated_long");
+        assert_eq!(classify_funding_regime(0.00055), "crowded_long");
+        assert_eq!(classify_funding_regime(-0.00035), "crowded_short");
+        assert_eq!(classify_funding_regime(0.0001), "neutral");
     }
 }

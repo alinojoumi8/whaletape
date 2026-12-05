@@ -2492,6 +2492,278 @@ pub async fn query_liq_levels(
     build_liq_levels(coin, mark, reach_pct, bins, hl_positions, &oi_entries)
 }
 
+/// Compact OI-by-Price zone for AI briefs, MCP, and Telegram `/levels`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OiZone {
+    pub price: f64,
+    pub opened_usd: f64,
+    pub closed_usd: f64,
+    pub net_usd: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance_pct: Option<f64>,
+}
+
+/// Compact 24h OI-by-Price summary derived from binned `(price, opened, closed)` samples.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OiProfileSummary {
+    pub total_opened_24h_usd: f64,
+    pub total_closed_24h_usd: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poc_price: Option<f64>,
+    pub top_buildup_zones: Vec<OiZone>,
+    pub top_unwind_zones: Vec<OiZone>,
+}
+
+/// Compact standing liquidation cluster for AI briefs, MCP, and Telegram `/levels`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiqCluster {
+    pub price: f64,
+    pub usd: f64,
+    pub hl_tracked_usd: f64,
+    pub distance_pct: f64,
+}
+
+/// Compact ±25% Standing Liquidation Map summary highlighting immediate ±5% magnet skew
+/// and the strongest short (above mark) and long (below mark) liquidation clusters.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiqMapSummary {
+    pub mark: f64,
+    pub reach_pct: f64,
+    pub hl_positions_count: usize,
+    pub long_total_usd: f64,
+    pub short_total_usd: f64,
+    pub near_long_5pct_usd: f64,
+    pub near_short_5pct_usd: f64,
+    /// `(near_short_5pct - near_long_5pct) / (near_short_5pct + near_long_5pct)` in `[-1.0, 1.0]`.
+    pub skew_5pct: f64,
+    pub top_short_clusters: Vec<LiqCluster>,
+    pub top_long_clusters: Vec<LiqCluster>,
+}
+
+/// Distill raw `(price, opened_usd, closed_usd)` OI-by-Price samples into compact top buildup/unwind zones.
+pub fn summarize_oi_profile(
+    mark: Option<f64>,
+    samples: &[(f64, f64, f64)],
+    bin_count: usize,
+) -> Option<OiProfileSummary> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    let mut total_opened = 0.0;
+    let mut total_closed = 0.0;
+    for &(px, op, cl) in samples {
+        if !(px.is_finite() && px > 0.0) {
+            continue;
+        }
+        lo = lo.min(px);
+        hi = hi.max(px);
+        if op.is_finite() && op > 0.0 {
+            total_opened += op;
+        }
+        if cl.is_finite() && cl > 0.0 {
+            total_closed += cl;
+        }
+    }
+    if !(lo.is_finite() && hi.is_finite() && (total_opened > 0.0 || total_closed > 0.0)) {
+        return None;
+    }
+    let bins = bin_count.clamp(12, 80);
+    let span = (hi - lo).max(lo * 0.002);
+    let step = span / (bins as f64);
+    let mut map: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+    for &(px, op, cl) in samples {
+        if !(px.is_finite() && px > 0.0) {
+            continue;
+        }
+        let idx = ((px - lo) / step).floor() as i64;
+        let e = map.entry(idx).or_insert((0.0, 0.0));
+        if op.is_finite() && op > 0.0 {
+            e.0 += op;
+        }
+        if cl.is_finite() && cl > 0.0 {
+            e.1 += cl;
+        }
+    }
+
+    let dist_pct = |px: f64| -> Option<f64> {
+        let m = mark.filter(|v| v.is_finite() && *v > 0.0)?;
+        Some(((px - m) / m) * 100.0)
+    };
+
+    let mut poc_price = None;
+    let mut poc_vol = 0.0;
+    let mut zones: Vec<OiZone> = Vec::with_capacity(map.len());
+    for (idx, (op, cl)) in map {
+        let price = lo + (idx as f64 + 0.5) * step;
+        let tot = op + cl;
+        if tot > poc_vol {
+            poc_vol = tot;
+            poc_price = Some(price);
+        }
+        zones.push(OiZone {
+            price,
+            opened_usd: op,
+            closed_usd: cl,
+            net_usd: op - cl,
+            distance_pct: dist_pct(price),
+        });
+    }
+
+    let mut buildup: Vec<OiZone> = zones.iter().filter(|z| z.net_usd > 0.0).cloned().collect();
+    buildup.sort_by(|a, b| b.net_usd.total_cmp(&a.net_usd));
+    buildup.truncate(3);
+
+    let mut unwind: Vec<OiZone> = zones.into_iter().filter(|z| z.net_usd < 0.0).collect();
+    unwind.sort_by(|a, b| a.net_usd.total_cmp(&b.net_usd));
+    unwind.truncate(2);
+
+    Some(OiProfileSummary {
+        total_opened_24h_usd: total_opened,
+        total_closed_24h_usd: total_closed,
+        poc_price,
+        top_buildup_zones: buildup,
+        top_unwind_zones: unwind,
+    })
+}
+
+/// Distill a `LiqLevelsResponse` into a compact AI-ready magnet summary (`±5%` skew + top clusters).
+pub fn summarize_liq_map(resp: &LiqLevelsResponse) -> Option<LiqMapSummary> {
+    if !(resp.mark.is_finite() && resp.mark > 0.0) || resp.bins.is_empty() {
+        return None;
+    }
+    if resp.long_total_usd <= 0.0 && resp.short_total_usd <= 0.0 {
+        return None;
+    }
+    let mark = resp.mark;
+    let mut near_long_5pct = 0.0;
+    let mut near_short_5pct = 0.0;
+    let mut short_clusters = Vec::new();
+    let mut long_clusters = Vec::new();
+
+    for b in &resp.bins {
+        let d_pct = ((b.price - mark) / mark) * 100.0;
+        if b.short_liq_usd > 0.0 && d_pct > 0.0 {
+            if d_pct <= 5.0 {
+                near_short_5pct += b.short_liq_usd;
+            }
+            if d_pct <= 15.0 {
+                short_clusters.push(LiqCluster {
+                    price: b.price,
+                    usd: b.short_liq_usd,
+                    hl_tracked_usd: b.hl_tracked_usd,
+                    distance_pct: d_pct,
+                });
+            }
+        }
+        if b.long_liq_usd > 0.0 && d_pct < 0.0 {
+            if d_pct >= -5.0 {
+                near_long_5pct += b.long_liq_usd;
+            }
+            if d_pct >= -15.0 {
+                long_clusters.push(LiqCluster {
+                    price: b.price,
+                    usd: b.long_liq_usd,
+                    hl_tracked_usd: b.hl_tracked_usd,
+                    distance_pct: d_pct,
+                });
+            }
+        }
+    }
+
+    short_clusters.sort_by(|a, b| b.usd.total_cmp(&a.usd));
+    short_clusters.truncate(3);
+    long_clusters.sort_by(|a, b| b.usd.total_cmp(&a.usd));
+    long_clusters.truncate(3);
+
+    let near_tot = near_short_5pct + near_long_5pct;
+    let skew_5pct = if near_tot > 0.0 {
+        (near_short_5pct - near_long_5pct) / near_tot
+    } else {
+        0.0
+    };
+
+    Some(LiqMapSummary {
+        mark,
+        reach_pct: resp.reach_pct,
+        hl_positions_count: resp.hl_positions_count,
+        long_total_usd: resp.long_total_usd,
+        short_total_usd: resp.short_total_usd,
+        near_long_5pct_usd: near_long_5pct,
+        near_short_5pct_usd: near_short_5pct,
+        skew_5pct,
+        top_short_clusters: short_clusters,
+        top_long_clusters: long_clusters,
+    })
+}
+
+/// Single-pass 24h DB query deriving both the compact OI-by-Price summary and the ±25% Standing
+/// Liquidation Map summary for AI briefs, confluence scoring, MCP, and Telegram.
+pub async fn query_oi_and_liq_summary(
+    pool: &deadpool_postgres::Pool,
+    coin: &str,
+    mark_hint: Option<f64>,
+    reach_pct: f64,
+    hl_positions: &[StandingLiqInput],
+    now: i64,
+) -> (Option<OiProfileSummary>, Option<LiqMapSummary>) {
+    let since = now - DAY_MS;
+    let mut oi_by_venue: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+    let mut prices: BTreeMap<i64, f64> = BTreeMap::new();
+    if let Ok(client) = pool.get().await {
+        let oi_rows = client
+            .query(
+                "SELECT venue, time, oi FROM open_interest WHERE coin = $1 AND time >= $2 AND time <= $3 ORDER BY venue, time ASC",
+                &[&coin, &since, &now],
+            )
+            .await
+            .unwrap_or_default();
+        for r in &oi_rows {
+            let venue: String = r.get(0);
+            let time: i64 = r.get(1);
+            let oi: f64 = r.get(2);
+            if oi.is_finite() && oi >= 0.0 {
+                oi_by_venue.entry(venue).or_default().push((time, oi));
+            }
+        }
+        let px_rows = client
+            .query(
+                "SELECT market, minute, price FROM flow_minute WHERE minute >= $1 AND minute <= $2 AND price > 0",
+                &[&since, &now],
+            )
+            .await
+            .unwrap_or_default();
+        for r in &px_rows {
+            let market: &str = r.get(0);
+            let minute: i64 = r.get(1);
+            let price: f64 = r.get(2);
+            if MarketRef::parse(market).is_some_and(|mr| coin_of_symbol(&mr.symbol) == coin) && price.is_finite() && price > 0.0 {
+                prices.entry(minute).or_insert(price);
+            }
+        }
+    }
+    let mark = mark_hint
+        .filter(|m| m.is_finite() && *m > 0.0)
+        .or_else(|| prices.values().next_back().copied());
+    let oi_samples = extract_oi_price_samples(&oi_by_venue, &prices);
+    let oi_summary = summarize_oi_profile(mark, &oi_samples, 48);
+    let liq_summary = mark.and_then(|m| {
+        let oi_entries: Vec<(f64, f64)> = oi_samples
+            .iter()
+            .filter(|&&(_, opened, _)| opened > 0.0)
+            .map(|&(px, opened, _)| (px, opened))
+            .collect();
+        let resp = build_liq_levels(coin, m, reach_pct, 60, hl_positions, &oi_entries);
+        summarize_liq_map(&resp)
+    });
+    (oi_summary, liq_summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2692,5 +2964,17 @@ mod tests {
         assert_eq!(liq.hl_positions_count, 2);
         assert!(liq.long_total_usd > 4_000_000.0 && liq.short_total_usd > 3_500_000.0);
         assert!(liq.bins.iter().any(|b| b.hl_tracked_usd >= 2_000_000.0));
+
+        let oi_sum = summarize_oi_profile(Some(100_000.0), &oi_samples, 24).expect("oi summary");
+        assert!((oi_sum.total_opened_24h_usd - 500_000.0).abs() < 1.0);
+        assert!((oi_sum.total_closed_24h_usd - 300_000.0).abs() < 1.0);
+        assert_eq!(oi_sum.top_buildup_zones.len(), 1);
+        assert!(oi_sum.poc_price.is_some());
+
+        let liq_sum = summarize_liq_map(&liq).expect("liq summary");
+        assert_eq!(liq_sum.hl_positions_count, 2);
+        assert!(!liq_sum.top_short_clusters.is_empty());
+        assert!(!liq_sum.top_long_clusters.is_empty());
+        assert!(liq_sum.near_short_5pct_usd > 0.0 && liq_sum.near_long_5pct_usd > 0.0);
     }
 }

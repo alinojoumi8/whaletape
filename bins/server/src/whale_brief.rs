@@ -7,15 +7,17 @@
 //!    - ±X% orderbook depth imbalance percentile + LT skew with `DepthCoverage` guard (Step 2)
 //!    - 10ms hidden passive iceberg absorptions & 5ms cross-venue SOR sweeps (Step 1)
 //!    - 1h on-chain CEX flows & realized liquidations (`whale_event`)
+//!    - Cross-exchange 8h-normalized perpetual funding rate extremes (`funding`)
+//!    - ±25% Standing Liquidation Map magnet skew & 24h OI-by-Price buildup zones (`whale_context`)
 //!    - Cross-venue composite Long/Short account ratio (`long_short`)
 //!    - Tracked Hyperliquid whale positions, nearest liquidation clusters & resting open orders
 //! 2. Compact REST endpoints:
 //!    - `GET /api/whales/brief?coin=BTC&windowMin=15&format=json|markdown`
 //!    - `GET /api/whales/scan?windowMin=15` (multi-coin confluence scanner)
 //! 3. Native Read-Only Streamable HTTP MCP JSON-RPC 2.0 server (`POST /api/mcp` & `GET /api/mcp`):
-//!    Exposes 6 strictly read-only tools for Claude, Codex, Gemini, Cursor, T3 Code, or custom
+//!    Exposes 7 strictly read-only tools for Claude, Codex, Gemini, Cursor, T3 Code, or custom
 //!    LLM bots: `get_market_brief`, `scan_confluence`, `list_active_slicers`, `get_whale_levels`,
-//!    `get_oi_nlns`, and `get_recent_whale_events`.
+//!    `get_oi_nlns`, `get_funding_and_liq_map`, and `get_recent_whale_events`.
 
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -27,7 +29,10 @@ use tradoor_core::format::{format_price, format_turnover};
 use tradoor_store::now_ms;
 
 use crate::api::{ApiError, ApiResult, AppState};
+use crate::funding::FundingSummary;
 use crate::liquidations::Answer;
+use crate::whale_context::{query_oi_and_liq_summary, LiqMapSummary, OiProfileSummary, StandingLiqInput};
+use crate::whale_signals::coin_scale;
 use crate::whales::{valid_coin, CAPTURE_MIN_USD};
 
 const BRIEF_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(8);
@@ -85,7 +90,16 @@ pub struct LiquidationsSummary1h {
     pub events: i64,
 }
 
-/// Deterministic, side-effect-free multi-pillar confluence scorer over Step 1 + Step 2 JSON state.
+/// Additional Phase 4 microstructure context fed into `score_confluence`:
+/// cross-exchange 8h funding, 24h OI-by-Price zones, and ±25% Standing Liquidation Map clusters.
+#[derive(Clone, Debug, Default)]
+pub struct MicrostructureExtras {
+    pub funding: Option<FundingSummary>,
+    pub oi_profile: Option<OiProfileSummary>,
+    pub liq_map: Option<LiqMapSummary>,
+}
+
+/// Deterministic, side-effect-free multi-pillar confluence scorer over Step 1 + Step 2 + Phase 4 state.
 pub fn score_confluence(
     coin: &str,
     price: Option<f64>,
@@ -94,6 +108,7 @@ pub fn score_confluence(
     hl: &Value,
     onchain: &OnchainSummary1h,
     liqs: &LiquidationsSummary1h,
+    extras: &MicrostructureExtras,
 ) -> ConfluenceSummary {
     let mut bull_pts = 0i32;
     let mut bear_pts = 0i32;
@@ -414,12 +429,115 @@ pub fn score_confluence(
             }
         }
     }
-    // Sort key levels closest to mark first (or highest USD if mark unavailable), capped to top 12.
+    // 8. Cross-Exchange 8h Perpetual Funding Extremes (contrarian crowding / squeeze fuel)
+    if let Some(ref f) = extras.funding {
+        if f.venues >= 2 {
+            let rate_pct = f.rate8h * 100.0;
+            if f.regime == "crowded_short" {
+                bull_pts += 1;
+                bull_factors.push(format!(
+                    "Funding crowded short ({rate_pct:+.4}%/8h avg across {} venues, {:+.1}% APR — short-squeeze fuel)",
+                    f.venues, f.annualized_pct
+                ));
+            } else if f.regime == "crowded_long" {
+                bear_pts += 1;
+                bear_factors.push(format!(
+                    "Funding crowded long ({rate_pct:+.4}%/8h avg across {} venues, {:+.1}% APR — long-squeeze risk)",
+                    f.venues, f.annualized_pct
+                ));
+            }
+        }
+    }
+
+    // 9. Standing Liquidation Map (±5% Magnet Skew) & Cluster Levels
+    if let Some(ref lm) = extras.liq_map {
+        let min_pool = 5_000_000.0 * coin_scale(coin);
+        let near_tot = lm.near_short_5pct_usd + lm.near_long_5pct_usd;
+        if near_tot >= min_pool {
+            if lm.skew_5pct >= 0.33 && lm.near_short_5pct_usd >= lm.near_long_5pct_usd * 2.0 {
+                let top_note = lm
+                    .top_short_clusters
+                    .first()
+                    .map(|c| format!(" (top @ {}, {:+.1}%)", format_brief_price(c.price), c.distance_pct))
+                    .unwrap_or_default();
+                bull_pts += 1;
+                bull_factors.push(format!(
+                    "Standing Liq Magnet above: ${} short liqs within +5%{top_note} vs ${} long liqs within -5%",
+                    format_turnover(lm.near_short_5pct_usd),
+                    format_turnover(lm.near_long_5pct_usd),
+                ));
+            } else if lm.skew_5pct <= -0.33 && lm.near_long_5pct_usd >= lm.near_short_5pct_usd * 2.0 {
+                let top_note = lm
+                    .top_long_clusters
+                    .first()
+                    .map(|c| format!(" (top @ {}, {:+.1}%)", format_brief_price(c.price), c.distance_pct))
+                    .unwrap_or_default();
+                bear_pts += 1;
+                bear_factors.push(format!(
+                    "Standing Liq Magnet below: ${} long liqs within -5%{top_note} vs ${} short liqs within +5%",
+                    format_turnover(lm.near_long_5pct_usd),
+                    format_turnover(lm.near_short_5pct_usd),
+                ));
+            }
+        }
+        for c in lm.top_short_clusters.iter().take(2) {
+            let hl_tag = if c.hl_tracked_usd > 0.0 {
+                format!(", HL ${}", format_turnover(c.hl_tracked_usd))
+            } else {
+                String::new()
+            };
+            levels.push(KeyLevel {
+                price: c.price,
+                side: "buy",
+                kind: "liq_cluster_short",
+                usd: c.usd,
+                distance_pct: Some(c.distance_pct),
+                label: format!("Short Liq Magnet (${}{hl_tag})", format_turnover(c.usd)),
+            });
+        }
+        for c in lm.top_long_clusters.iter().take(2) {
+            let hl_tag = if c.hl_tracked_usd > 0.0 {
+                format!(", HL ${}", format_turnover(c.hl_tracked_usd))
+            } else {
+                String::new()
+            };
+            levels.push(KeyLevel {
+                price: c.price,
+                side: "sell",
+                kind: "liq_cluster_long",
+                usd: c.usd,
+                distance_pct: Some(c.distance_pct),
+                label: format!("Long Liq Magnet (${}{hl_tag})", format_turnover(c.usd)),
+            });
+        }
+    }
+
+    // Add top 24h OI-by-Price buildup zones into structural key_levels.
+    if let Some(ref op) = extras.oi_profile {
+        for z in op.top_buildup_zones.iter().take(2) {
+            if z.price > 0.0 && z.net_usd > 0.0 && z.distance_pct.is_none_or(|d| d.abs() <= 15.0) {
+                levels.push(KeyLevel {
+                    price: z.price,
+                    side: "neutral",
+                    kind: "oi_buildup_zone",
+                    usd: z.net_usd,
+                    distance_pct: z.distance_pct,
+                    label: format!(
+                        "24h OI Buildup zone (+${} net, ${} opened)",
+                        format_turnover(z.net_usd),
+                        format_turnover(z.opened_usd)
+                    ),
+                });
+            }
+        }
+    }
+
+    // Sort key levels closest to mark first (or highest USD if mark unavailable), capped to top 16.
     levels.sort_by(|a, b| match (a.distance_pct, b.distance_pct) {
         (Some(da), Some(db)) => da.abs().total_cmp(&db.abs()),
         _ => b.usd.total_cmp(&a.usd),
     });
-    levels.truncate(12);
+    levels.truncate(16);
 
     // Realized liquidations note (adds factor only on significant 1h cascades >= $2M)
     if liqs.short_liq_usd >= 2_000_000.0 && liqs.short_liq_usd > liqs.long_liq_usd * 2.0 {
@@ -577,6 +695,107 @@ pub fn render_brief_markdown(brief: &Value) -> String {
         }
     }
 
+    if let Some(f) = brief["funding"].as_object() {
+        if let Some(rate8h) = f.get("rate8h").and_then(Value::as_f64) {
+            let ann = f.get("annualizedPct").and_then(Value::as_f64).unwrap_or(0.0);
+            let venues = f.get("venues").and_then(Value::as_u64).unwrap_or(0);
+            let regime = f.get("regime").and_then(Value::as_str).unwrap_or("neutral");
+            md.push_str(&format!(
+                "\n## Cross-Exchange Funding (8h-Normalized · {venues} venues)\n\
+                 - **Composite:** `{:+.4}% / 8h` (`{ann:+.1}%` APR) | **Regime:** `{regime}`\n",
+                rate8h * 100.0
+            ));
+            if let Some(pv) = f.get("perVenue").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+                let parts: Vec<String> = pv
+                    .iter()
+                    .filter_map(|v| {
+                        let id = v["id"].as_str()?;
+                        let r = v["rate8h"].as_f64()?;
+                        Some(format!("{id} `{:+.4}%`", r * 100.0))
+                    })
+                    .collect();
+                if !parts.is_empty() {
+                    md.push_str(&format!("- **By Venue:** {}\n", parts.join(" · ")));
+                }
+            }
+        }
+    }
+
+    let lm = &brief["liqMap"];
+    let op = &brief["oiProfile"];
+    if lm.is_object() || op.is_object() {
+        md.push_str("\n## Standing Liquidation Map (±25%) & OI-by-Price Zones\n");
+        if lm.is_object() {
+            let ns = lm["nearShort5pctUsd"].as_f64().unwrap_or(0.0);
+            let nl = lm["nearLong5pctUsd"].as_f64().unwrap_or(0.0);
+            let ts = lm["shortTotalUsd"].as_f64().unwrap_or(0.0);
+            let tl = lm["longTotalUsd"].as_f64().unwrap_or(0.0);
+            let skew = lm["skew5pct"].as_f64().unwrap_or(0.0) * 100.0;
+            md.push_str(&format!(
+                "- **±5% Immediate Liq Fuel:** Short `${}` above vs Long `${}` below (skew `{skew:+.0}%`) | **±25% Total:** Short `${}` / Long `${}`\n",
+                format_turnover(ns),
+                format_turnover(nl),
+                format_turnover(ts),
+                format_turnover(tl),
+            ));
+            if let Some(arr) = lm["topShortClusters"].as_array().filter(|a| !a.is_empty()) {
+                let parts: Vec<String> = arr
+                    .iter()
+                    .take(3)
+                    .filter_map(|c| {
+                        let p = c["price"].as_f64()?;
+                        let u = c["usd"].as_f64()?;
+                        let d = c["distancePct"].as_f64()?;
+                        Some(format!("`{}` ({d:+.1}%, ${})", format_brief_price(p), format_turnover(u)))
+                    })
+                    .collect();
+                if !parts.is_empty() {
+                    md.push_str(&format!("- **Top Short Liq Magnets (above):** {}\n", parts.join(" · ")));
+                }
+            }
+            if let Some(arr) = lm["topLongClusters"].as_array().filter(|a| !a.is_empty()) {
+                let parts: Vec<String> = arr
+                    .iter()
+                    .take(3)
+                    .filter_map(|c| {
+                        let p = c["price"].as_f64()?;
+                        let u = c["usd"].as_f64()?;
+                        let d = c["distancePct"].as_f64()?;
+                        Some(format!("`{}` ({d:+.1}%, ${})", format_brief_price(p), format_turnover(u)))
+                    })
+                    .collect();
+                if !parts.is_empty() {
+                    md.push_str(&format!("- **Top Long Liq Magnets (below):** {}\n", parts.join(" · ")));
+                }
+            }
+        }
+        if op.is_object() {
+            let tot_op = op["totalOpened24hUsd"].as_f64().unwrap_or(0.0);
+            let tot_cl = op["totalClosed24hUsd"].as_f64().unwrap_or(0.0);
+            let poc = op["pocPrice"].as_f64().map(|p| format!(" | **OI POC:** `{}`", format_brief_price(p))).unwrap_or_default();
+            md.push_str(&format!(
+                "- **24h OI-by-Price:** Opened `${}` / Closed `${}`{poc}\n",
+                format_turnover(tot_op),
+                format_turnover(tot_cl),
+            ));
+            if let Some(arr) = op["topBuildupZones"].as_array().filter(|a| !a.is_empty()) {
+                let parts: Vec<String> = arr
+                    .iter()
+                    .take(3)
+                    .filter_map(|z| {
+                        let p = z["price"].as_f64()?;
+                        let net = z["netUsd"].as_f64()?;
+                        let d = z["distancePct"].as_f64().map(|v| format!(" ({v:+.1}%)")).unwrap_or_default();
+                        Some(format!("`{}`{d} +${}", format_brief_price(p), format_turnover(net)))
+                    })
+                    .collect();
+                if !parts.is_empty() {
+                    md.push_str(&format!("- **Top OI Buildup Zones:** {}\n", parts.join(" · ")));
+                }
+            }
+        }
+    }
+
     if let Some(ls) = brief["longShort"].as_object() {
         if let Some(ratio) = ls.get("ratio").and_then(Value::as_f64) {
             md.push_str(&format!(
@@ -588,7 +807,7 @@ pub fn render_brief_markdown(brief: &Value) -> String {
 
     if let Some(lvls) = conf["keyLevels"].as_array().filter(|a| !a.is_empty()) {
         md.push_str("\n## Nearby Structural Levels\n");
-        for l in lvls.iter().take(8) {
+        for l in lvls.iter().take(10) {
             let p = l["price"].as_f64().unwrap_or(0.0);
             let d = l["distancePct"].as_f64().map(|v| format!(" ({v:+.2}%)")).unwrap_or_default();
             md.push_str(&format!("- `{}`{d} — {}\n", format_brief_price(p), l["label"].as_str().unwrap_or("")));
@@ -679,7 +898,30 @@ pub(crate) async fn build_coin_brief(state: &AppState, coin: &str, window_min: i
         .as_ref()
         .map(|h| h.snapshot(Some(coin)))
         .unwrap_or_else(|| json!({ "trackedWallets": 0, "positions": [], "orders": [] }));
-    let ((onchain, liqs), ls) = tokio::join!(
+    let price_hint = context["flow"]["price"]
+        .as_f64()
+        .or_else(|| context["depth"]["mid"].as_f64())
+        .filter(|p| p.is_finite() && *p > 0.0);
+    let hl_liq_inputs: Vec<StandingLiqInput> = hl["positions"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    let liq_px = p["liquidationPx"].as_f64()?;
+                    let notional_usd = p["notionalUsd"].as_f64()?;
+                    let is_long = p["side"].as_str()? == "long";
+                    (liq_px.is_finite() && liq_px > 0.0 && notional_usd.is_finite() && notional_usd > 0.0).then_some(StandingLiqInput {
+                        is_long,
+                        liq_px,
+                        notional_usd,
+                        from_hl: true,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let ((onchain, liqs), ls, funding, (oi_profile, liq_map)) = tokio::join!(
         query_1h_onchain_and_liqs(&state.pool, coin, now),
         async {
             if include_long_short {
@@ -688,16 +930,22 @@ pub(crate) async fn build_coin_brief(state: &AppState, coin: &str, window_min: i
             } else {
                 None
             }
-        }
+        },
+        async {
+            if include_long_short {
+                state.funding.latest_summary(coin, &state.catalog).await
+            } else {
+                state.funding.cached_summary(coin).await
+            }
+        },
+        query_oi_and_liq_summary(&state.pool, coin, price_hint, 25.0, &hl_liq_inputs, now),
     );
 
-    let price = context["flow"]["price"]
-        .as_f64()
-        .or_else(|| context["depth"]["mid"].as_f64())
-        .filter(|p| p.is_finite() && *p > 0.0);
+    let price = price_hint.or_else(|| liq_map.as_ref().map(|m| m.mark).filter(|p| p.is_finite() && *p > 0.0));
+    let extras = MicrostructureExtras { funding, oi_profile, liq_map };
 
-    let confluence = score_confluence(coin, price, &signals, &context, &hl, &onchain, &liqs);
-    // Keep HL section compact (top 5 positions & top 5 orders) so total JSON stays ~2 KB.
+    let confluence = score_confluence(coin, price, &signals, &context, &hl, &onchain, &liqs, &extras);
+    // Keep HL section compact (top 5 positions & top 5 orders) so total JSON stays compact.
     let top_hl_positions: Vec<Value> = hl["positions"].as_array().map(|a| a.iter().take(5).cloned().collect()).unwrap_or_default();
     let top_hl_orders: Vec<Value> = hl["orders"].as_array().map(|a| a.iter().take(5).cloned().collect()).unwrap_or_default();
 
@@ -711,6 +959,9 @@ pub(crate) async fn build_coin_brief(state: &AppState, coin: &str, window_min: i
         "flow": context["flow"],
         "nlns": context["nlns"],
         "depth": context["depth"],
+        "funding": extras.funding,
+        "oiProfile": extras.oi_profile,
+        "liqMap": extras.liq_map,
         "microstructure": {
             "walls": signals["walls"],
             "coincidences": signals["coincidences"],
@@ -868,7 +1119,7 @@ pub fn mcp_tools_schema() -> Value {
     json!([
         {
             "name": "get_market_brief",
-            "description": "Get a compact, LLM-ready crypto market microstructure brief for one coin: deterministic confluence score, active TWAP slicers, Session Whale Buy/Sell VWAP, Retail/Mid/Whale Spot-vs-Perp CVD with non-zero z-scores, minute-by-minute NL/NS OI attribution, ±X% orderbook depth percentiles, Hyperliquid whale positions/orders, 1h on-chain CEX flows, liquidations, and cross-venue L/S ratio.",
+            "description": "Get a compact, LLM-ready crypto market microstructure brief for one coin: deterministic confluence score, active TWAP slicers, Session Whale Buy/Sell VWAP, Retail/Mid/Whale Spot-vs-Perp CVD with non-zero z-scores, minute-by-minute NL/NS OI attribution, ±X% orderbook depth percentiles, cross-exchange 8h funding rates, 24h OI-by-Price buildup zones, ±25% Standing Liquidation Map magnets, Hyperliquid whale positions/orders, 1h on-chain CEX flows, liquidations, and cross-venue L/S ratio.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -900,7 +1151,7 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "get_whale_levels",
-            "description": "Get exact nearby structural price levels for trade/invalidation framing: Session Whale Buy/Sell VWAP, standing/moved L2 walls, recent iceberg prices, and Hyperliquid whale entries, liquidation clusters, and resting TP/SL/limit open orders.",
+            "description": "Get exact nearby structural price levels for trade/invalidation framing: Session Whale Buy/Sell VWAP, standing/moved L2 walls, recent iceberg prices, 24h OI-by-Price buildup zones, ±25% Standing Liquidation Map magnets, and Hyperliquid whale entries, liquidation clusters, and resting TP/SL/limit open orders.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -916,6 +1167,17 @@ pub fn mcp_tools_schema() -> Value {
                 "properties": {
                     "coin": { "type": "string", "description": "Base asset ticker (default BTC)." },
                     "windowMin": { "type": "integer", "minimum": 1, "maximum": 1440, "description": "Lookback window in minutes (default 15)." }
+                }
+            }
+        },
+        {
+            "name": "get_funding_and_liq_map",
+            "description": "Get live cross-exchange 8h-normalized perpetual funding rates (Hyperliquid, Binance, Bybit, OKX, Bitget, Deribit), 24h OI-by-Price buildup & unwind zones, and the Standing Liquidation Map (±reachPct%, default ±25%) with ±5% magnet skew and top short/long liquidation clusters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "coin": { "type": "string", "description": "Base asset ticker such as BTC, ETH, SOL (default BTC)." },
+                    "reachPct": { "type": "number", "minimum": 2, "maximum": 35, "description": "Standing liquidation map distance from mark in % (default 25)." }
                 }
             }
         },
@@ -981,8 +1243,55 @@ async fn call_mcp_tool(state: &AppState, name: &str, args: &Value) -> Result<(St
                 "price": brief["price"],
                 "whaleVwapSession": brief["flow"]["whaleVwapSession"],
                 "keyLevels": brief["confluence"]["keyLevels"],
+                "oiProfile": brief["oiProfile"],
+                "liqMap": brief["liqMap"],
                 "l2Walls": brief["microstructure"]["walls"],
                 "hyperliquid": brief["hyperliquid"],
+            });
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        "get_funding_and_liq_map" => {
+            let coin = parse_coin_arg(args, true)?.unwrap();
+            let reach = args.get("reachPct").and_then(Value::as_f64).unwrap_or(25.0).clamp(2.0, 35.0);
+            let now = now_ms();
+            let hl = state
+                .hl_whales
+                .as_ref()
+                .map(|h| h.snapshot(Some(&coin)))
+                .unwrap_or_else(|| json!({ "positions": [] }));
+            let hl_liq_inputs: Vec<StandingLiqInput> = hl["positions"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            let liq_px = p["liquidationPx"].as_f64()?;
+                            let notional_usd = p["notionalUsd"].as_f64()?;
+                            let is_long = p["side"].as_str()? == "long";
+                            (liq_px.is_finite() && liq_px > 0.0 && notional_usd.is_finite() && notional_usd > 0.0).then_some(StandingLiqInput {
+                                is_long,
+                                liq_px,
+                                notional_usd,
+                                from_hl: true,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let price_hint = state
+                .whales
+                .as_ref()
+                .and_then(|w| w.latest_price(&coin, now));
+            let (funding, (oi_profile, liq_map)) = tokio::join!(
+                state.funding.latest_summary(&coin, &state.catalog),
+                query_oi_and_liq_summary(&state.pool, &coin, price_hint, reach, &hl_liq_inputs, now),
+            );
+            let res = json!({
+                "now": now,
+                "coin": coin,
+                "reachPct": reach,
+                "funding": funding,
+                "oiProfile": oi_profile,
+                "liqMap": liq_map,
             });
             Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
         }
@@ -1092,7 +1401,7 @@ pub async fn mcp_rpc(State(state): State<AppState>, Json(req): Json<RpcRequest>)
                     "name": SERVER_NAME,
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "Read-only crypto market microstructure intelligence from Tradoor (Whale Watcher, TWAP slicers, Whale Buy/Sell VWAP, Spot/Perp tiered CVD, NL/NS OI attribution, ±X% depth percentiles, Hyperliquid whale positions/orders, and on-chain CEX flows). Start with scan_confluence or get_market_brief."
+                "instructions": "Read-only crypto market microstructure intelligence from WhaleTape (Whale Watcher, TWAP slicers, Whale Buy/Sell VWAP, Spot/Perp tiered CVD, NL/NS OI attribution, ±X% depth percentiles, cross-exchange 8h funding rates, 24h OI-by-Price buildup zones, ±25% Standing Liquidation Map clusters, Hyperliquid whale positions/orders, and on-chain CEX flows). Start with scan_confluence, get_market_brief, or get_funding_and_liq_map."
             }),
         ),
         "ping" => rpc_ok(id, json!({})),
@@ -1163,13 +1472,67 @@ mod tests {
         let onchain = OnchainSummary1h { coin_cex_outflow_usd: 12_000_000.0, net_bullish_usd: 12_000_000.0, events: 2, ..Default::default() };
         let liqs = LiquidationsSummary1h::default();
 
-        let bull = score_confluence("BTC", Some(95_100.0), &signals, &context, &hl, &onchain, &liqs);
+        let bull = score_confluence("BTC", Some(95_100.0), &signals, &context, &hl, &onchain, &liqs, &MicrostructureExtras::default());
         assert_eq!(bull.bias, "bullish");
         assert!(bull.score >= 7, "score was {}", bull.score);
         assert!(bull.llm_recommended);
         assert!(bull.key_levels.iter().any(|l| l.kind == "whale_buy_vwap"));
         assert!(bull.key_levels.iter().any(|l| l.kind == "hl_liquidation"));
         assert!(bull.key_levels.iter().any(|l| l.kind == "hl_open_order"));
+
+        // Verify Pillar 8 (Funding extremes) + Pillar 9 (Standing Liq Map ±5% magnet) + OI buildup zones
+        let extras = MicrostructureExtras {
+            funding: Some(FundingSummary {
+                rate8h: -0.00038,
+                annualized_pct: -41.61,
+                premium8h: Some(-0.0004),
+                venues: 6,
+                regime: "crowded_short",
+                per_venue: vec![],
+            }),
+            oi_profile: Some(OiProfileSummary {
+                total_opened_24h_usd: 150_000_000.0,
+                total_closed_24h_usd: 80_000_000.0,
+                poc_price: Some(94_500.0),
+                top_buildup_zones: vec![crate::whale_context::OiZone {
+                    price: 94_500.0,
+                    opened_usd: 45_000_000.0,
+                    closed_usd: 10_000_000.0,
+                    net_usd: 35_000_000.0,
+                    distance_pct: Some(-0.63),
+                }],
+                top_unwind_zones: vec![],
+            }),
+            liq_map: Some(LiqMapSummary {
+                mark: 95_100.0,
+                reach_pct: 25.0,
+                hl_positions_count: 3,
+                long_total_usd: 90_000_000.0,
+                short_total_usd: 260_000_000.0,
+                near_long_5pct_usd: 18_000_000.0,
+                near_short_5pct_usd: 72_000_000.0,
+                skew_5pct: 0.60,
+                top_short_clusters: vec![crate::whale_context::LiqCluster {
+                    price: 97_200.0,
+                    usd: 42_000_000.0,
+                    hl_tracked_usd: 4_000_000.0,
+                    distance_pct: 2.21,
+                }],
+                top_long_clusters: vec![crate::whale_context::LiqCluster {
+                    price: 92_400.0,
+                    usd: 12_000_000.0,
+                    hl_tracked_usd: 0.0,
+                    distance_pct: -2.84,
+                }],
+            }),
+        };
+        let squeeze = score_confluence("BTC", Some(95_100.0), &json!({}), &json!({}), &json!({}), &OnchainSummary1h::default(), &liqs, &extras);
+        assert_eq!(squeeze.bias, "bullish");
+        assert_eq!(squeeze.score, 2);
+        assert!(squeeze.bullish_factors.iter().any(|f| f.contains("Funding crowded short")));
+        assert!(squeeze.bullish_factors.iter().any(|f| f.contains("Standing Liq Magnet above")));
+        assert!(squeeze.key_levels.iter().any(|l| l.kind == "liq_cluster_short"));
+        assert!(squeeze.key_levels.iter().any(|l| l.kind == "oi_buildup_zone"));
 
         // Conflicted regime: bullish TWAP (+2) vs bearish perp whale anomaly (-2) + short buildup (-1) -> score -1, both sides >= 2 -> conflicted!
         let conflict_sig = json!({ "slicers": signals["slicers"], "coincidences": [], "icebergs": [], "walls": [] });
@@ -1184,7 +1547,7 @@ mod tests {
             "nlns": { "regime": "short_buildup", "newShortsUsd": 22000000.0, "netOiChangeUsd": 18000000.0, "takerAttributedPct": 90.0 },
             "depth": null,
         });
-        let conf = score_confluence("BTC", Some(95_100.0), &conflict_sig, &conflict_ctx, &json!({}), &OnchainSummary1h::default(), &liqs);
+        let conf = score_confluence("BTC", Some(95_100.0), &conflict_sig, &conflict_ctx, &json!({}), &OnchainSummary1h::default(), &liqs, &MicrostructureExtras::default());
         assert_eq!(conf.bias, "conflicted");
         assert!(conf.llm_recommended);
     }
@@ -1193,9 +1556,10 @@ mod tests {
     fn brief_markdown_and_mcp_tool_schema_are_well_formed() {
         let tools = mcp_tools_schema();
         let arr = tools.as_array().expect("tools schema array");
-        assert_eq!(arr.len(), 6);
+        assert_eq!(arr.len(), 7);
         assert!(arr.iter().any(|t| t["name"] == "get_market_brief"));
         assert!(arr.iter().any(|t| t["name"] == "scan_confluence"));
+        assert!(arr.iter().any(|t| t["name"] == "get_funding_and_liq_map"));
 
         let sample = json!({
             "coin": "BTC",
@@ -1224,6 +1588,30 @@ mod tests {
             },
             "nlns": { "venuesCovered": 9, "takerAttributedPct": 100.0, "regime": "long_buildup", "netOiChangeUsd": -9000000.0, "netOiChangePct": -0.08, "newLongsUsd": 15000000.0, "newShortsUsd": 5000000.0, "shortsClosedUsd": 6000000.0, "longsClosedUsd": 5000000.0 },
             "depth": { "spreadBps": 0.02, "historySamples": 120, "historySpanHours": 88.0, "bands": [{ "bandBp": 100.0, "bidUsd": 80000000.0, "askUsd": 55000000.0, "imbalance": 0.185, "imbalancePctRank": 89.0, "coverage": "reaches_bounds" }] },
+            "funding": {
+                "rate8h": -0.00035,
+                "annualizedPct": -38.325,
+                "venues": 6,
+                "regime": "crowded_short",
+                "perVenue": [{ "id": "binance", "rate8h": -0.0003 }, { "id": "bybit", "rate8h": -0.0004 }]
+            },
+            "oiProfile": {
+                "totalOpened24hUsd": 180000000.0,
+                "totalClosed24hUsd": 110000000.0,
+                "pocPrice": 94500.0,
+                "topBuildupZones": [{ "price": 94500.0, "netUsd": 35000000.0, "distancePct": -0.65 }]
+            },
+            "liqMap": {
+                "mark": 95120.0,
+                "reachPct": 25.0,
+                "longTotalUsd": 120000000.0,
+                "shortTotalUsd": 290000000.0,
+                "nearLong5pctUsd": 25000000.0,
+                "nearShort5pctUsd": 85000000.0,
+                "skew5pct": 0.545,
+                "topShortClusters": [{ "price": 97400.0, "usd": 48000000.0, "distancePct": 2.4 }],
+                "topLongClusters": [{ "price": 92500.0, "usd": 14000000.0, "distancePct": -2.75 }]
+            },
             "longShort": { "ratio": 0.84, "venues": 4 }
         });
         let md = render_brief_markdown(&sample);
@@ -1232,6 +1620,10 @@ mod tests {
         assert!(md.contains("`94,680.12`"));
         assert!(md.contains("`-$9.0M`"));
         assert!(md.contains("New Longs `+$15.0M`"));
+        assert!(md.contains("Cross-Exchange Funding (8h-Normalized · 6 venues)"));
+        assert!(md.contains("Standing Liquidation Map (±25%) & OI-by-Price Zones"));
+        assert!(md.contains("Top Short Liq Magnets (above)"));
+        assert!(md.contains("Top OI Buildup Zones"));
         assert!(md.contains("Cross-Venue L/S Ratio"));
     }
 }
