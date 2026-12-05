@@ -1,0 +1,1902 @@
+//! System-1 Decision API Router & Shadow Calibration Ledger.
+//!
+//! Runs low-latency, zero-prose structured decision models in parallel over WhaleTape's
+//! compact Markdown microstructure brief:
+//! - **TypeSafe AI Jev** (`POST https://api.typesafe.ai/v1/systemone`, default `jev-latest`)
+//! - **OpenAI Decisions API** (`POST https://api.openai.com/v1/decisions`, default `gpt-6-luna`)
+//!
+//! Supports 5 operating modes (runtime-switchable via Telegram `/eval mode` or HTTP API):
+//! - `shadow` (default): calls both configured models in parallel, logs calibrated probabilities
+//!   into Postgres (`whale_decision_eval`), attaches System-1 telemetry to alerts & `/scan`,
+//!   and never suppresses alerts while collecting calibration data.
+//! - `gate`: calls both models in parallel (with automatic failover) and suppresses low-quality
+//!   alerts when `consensus_alert_p < alert_min_p` and `consensus_trap_p < trap_min_p` (or on
+//!   direct `bullish` vs `bearish` model opposition unless `trap_risk >= trap_min_p`).
+//! - `jev`: active gate using Jev primary (failover to OpenAI on error).
+//! - `openai`: active gate using OpenAI Decisions primary (failover to Jev on error).
+//! - `off`: disabled.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tradoor_store::now_ms;
+
+use crate::api::{ApiError, ApiResult, AppState};
+use crate::dns::Doh;
+use crate::limits::{self, AI_ASK, AI_GLOBAL};
+use crate::whale_brief::{build_coin_brief, render_brief_markdown};
+use crate::whales::valid_coin;
+
+const DECISION_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_JEV_MODEL: &str = "jev-latest";
+pub const DEFAULT_JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
+pub const DEFAULT_OPENAI_DECISION_MODEL: &str = "gpt-6-luna";
+pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+pub const DEFAULT_ALERT_MIN_P: f64 = 0.55;
+pub const DEFAULT_TRAP_MIN_P: f64 = 0.80;
+const LATEST_TTL_MS: i64 = 20 * 60_000;
+
+const ARCHETYPES: [(&str, &str); 7] = [
+    ("spot_led_breakout", "Aggressive spot whale buying driving price higher with supportive perp/OI flow."),
+    ("short_squeeze_primed", "Elevated short positioning, negative funding, or perp selling absorbed by spot bids/short covering risking an upside squeeze."),
+    ("long_squeeze_primed", "Crowded longs, elevated positive funding, or perp buying failing into ask supply/unwinding risking a downside flush."),
+    ("passive_absorption", "Passive bid/ask icebergs or walls absorbing aggressive opposite market orders near a key level."),
+    ("distribution_top", "Whale spot selling into retail/perp buying or weak rallies near resistance."),
+    ("trap_or_spoof", "Conflicting or misleading flow (pulled walls, HL whales fading breakout, shallow/short book coverage)."),
+    ("noisy_chop", "Mixed, low-conviction, or normal background flow with no clean institutional edge."),
+];
+
+const BIASES: [(&str, &str); 3] = [
+    ("bullish", "Net orderflow, funding, liq magnets, and positioning favor upside continuation or squeeze."),
+    ("bearish", "Net orderflow, funding, liq magnets, and positioning favor downside continuation or flush."),
+    ("wait", "Conflicting, weak, or low-coverage signals — no clear directional edge right now."),
+];
+
+const CONVICTION_LEVELS: [(&str, &str); 5] = [
+    ("0", "Noise / untradeable or insufficient coverage."),
+    ("1", "Weak single-pillar hint; not worth an alert."),
+    ("2", "Moderate setup with notable friction or conflicting signals."),
+    ("3", "Clean multi-pillar institutional alignment worth alerting a trader."),
+    ("4", "High-conviction, rare institutional confluence with tight invalidation."),
+];
+
+const Q_ALERT_WORTHY: &str = "Based strictly on this live crypto microstructure brief, is this a genuinely actionable institutional orderflow setup worth alerting an active trader right now (as opposed to choppy noise or [COVERAGE SHORT] artifacts)?";
+const Q_ARCHETYPE: &str = "Which single orderflow regime archetype best fits this live snapshot?";
+const Q_BIAS: &str = "What is the best immediate directional stance based on whale flow, OI regime, depth, funding, liq magnets, and positioning?";
+const Q_CONVICTION: &str = "Rate the overall institutional setup quality and cleanliness of this orderflow snapshot.";
+const Q_TRAP_RISK: &str = "Is there elevated risk that breakout or momentum traders are walking into a whale trap (spot-vs-perp divergence, heavy passive absorption against the move, pulled walls, or HL whales positioned opposite)?";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionMode {
+    Shadow,
+    Gate,
+    Jev,
+    OpenAi,
+    Off,
+}
+
+impl DecisionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shadow => "shadow",
+            Self::Gate => "gate",
+            Self::Jev => "jev",
+            Self::OpenAi => "openai",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "shadow" | "bakeoff" | "compare" => Some(Self::Shadow),
+            "gate" | "ensemble" | "consensus" => Some(Self::Gate),
+            "jev" | "typesafe" => Some(Self::Jev),
+            "openai" | "oai" | "luna" => Some(Self::OpenAi),
+            "off" | "disabled" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DecisionEnvInputs {
+    pub mode: String,
+    pub jev_key: String,
+    pub jev_model: String,
+    pub jev_url: String,
+    pub openai_key: String,
+    pub openai_model: String,
+    pub openai_base_url: String,
+    pub alert_min_p: Option<f64>,
+    pub trap_min_p: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct JevConfig {
+    api_key: String,
+    model: String,
+    url: String,
+}
+
+#[derive(Clone, Debug)]
+struct OpenAiDecisionConfig {
+    api_key: String,
+    model: String,
+    url: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelVerdict {
+    pub provider: &'static str,
+    pub model: String,
+    pub latency_ms: u64,
+    pub input_tokens: u64,
+    pub alert_worthy: f64,
+    pub archetype: String,
+    pub archetype_p: f64,
+    pub bias: String,
+    pub bull_p: f64,
+    pub bear_p: f64,
+    pub wait_p: f64,
+    pub conviction: f64,
+    pub trap_risk: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsensusVerdict {
+    pub alert_worthy: f64,
+    pub archetype: String,
+    pub archetype_p: f64,
+    pub bias: String,
+    pub bull_p: f64,
+    pub bear_p: f64,
+    pub wait_p: f64,
+    pub conviction: f64,
+    pub trap_risk: f64,
+    pub models_agreed: Option<bool>,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionBundle {
+    pub evaluated_at: i64,
+    pub mode: &'static str,
+    pub gate_passed: bool,
+    pub gate_reason: String,
+    pub consensus: ConsensusVerdict,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jev: Option<ModelVerdict>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub openai: Option<ModelVerdict>,
+}
+
+pub struct DecisionRouter {
+    http: reqwest::Client,
+    jev: Option<JevConfig>,
+    openai: Option<OpenAiDecisionConfig>,
+    mode: RwLock<DecisionMode>,
+    alert_min_p: f64,
+    trap_min_p: f64,
+    latest: Mutex<HashMap<String, DecisionBundle>>,
+}
+
+fn non_empty<'a>(primary: &'a str, fallback: &'a str) -> &'a str {
+    let p = primary.trim();
+    if !p.is_empty() { p } else { fallback.trim() }
+}
+
+fn redact_secrets(msg: &str, secrets: &[&str]) -> String {
+    let mut out = msg.to_string();
+    for s in secrets {
+        if !s.is_empty() {
+            out = out.replace(s, "…");
+        }
+    }
+    out
+}
+
+fn clamp_prob(v: f64) -> f64 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+pub fn humanize_archetype(raw: &str) -> String {
+    raw.split('_')
+        .filter(|s| !s.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl DecisionRouter {
+    pub fn start(inp: &DecisionEnvInputs, doh: &Arc<Doh>) -> anyhow::Result<Arc<Self>> {
+        let http = reqwest::Client::builder()
+            .dns_resolver(doh.resolver())
+            .timeout(DECISION_TIMEOUT)
+            .build()?;
+
+        let jev_key = inp.jev_key.trim();
+        let jev = (!jev_key.is_empty()).then(|| JevConfig {
+            api_key: jev_key.to_string(),
+            model: non_empty(&inp.jev_model, DEFAULT_JEV_MODEL).to_string(),
+            url: non_empty(&inp.jev_url, DEFAULT_JEV_URL).to_string(),
+        });
+
+        let oai_key = inp.openai_key.trim();
+        let openai = (!oai_key.is_empty()).then(|| {
+            let base = non_empty(&inp.openai_base_url, DEFAULT_OPENAI_BASE_URL).trim_end_matches('/');
+            OpenAiDecisionConfig {
+                api_key: oai_key.to_string(),
+                model: non_empty(&inp.openai_model, DEFAULT_OPENAI_DECISION_MODEL).to_string(),
+                url: format!("{base}/decisions"),
+            }
+        });
+
+        let configured = jev.is_some() || openai.is_some();
+        let mode = if !configured {
+            DecisionMode::Off
+        } else {
+            DecisionMode::parse(&inp.mode).unwrap_or(DecisionMode::Shadow)
+        };
+        let alert_min_p = inp.alert_min_p.unwrap_or(DEFAULT_ALERT_MIN_P).clamp(0.05, 0.99);
+        let trap_min_p = inp.trap_min_p.unwrap_or(DEFAULT_TRAP_MIN_P).clamp(0.05, 0.99);
+
+        if configured {
+            tracing::info!(
+                mode = mode.as_str(),
+                jev = jev.as_ref().map(|c| c.model.as_str()).unwrap_or("off"),
+                openai = openai.as_ref().map(|c| c.model.as_str()).unwrap_or("off"),
+                alert_min_p,
+                trap_min_p,
+                "system-1 decision router configured"
+            );
+        } else {
+            tracing::info!("system-1 decision router inactive (no Jev or OpenAI key)");
+        }
+
+        Ok(Arc::new(Self {
+            http,
+            jev,
+            openai,
+            mode: RwLock::new(mode),
+            alert_min_p,
+            trap_min_p,
+            latest: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.jev.is_some() || self.openai.is_some()
+    }
+
+    pub fn jev_configured(&self) -> bool {
+        self.jev.is_some()
+    }
+
+    pub fn openai_configured(&self) -> bool {
+        self.openai.is_some()
+    }
+
+    pub fn mode(&self) -> DecisionMode {
+        if !self.is_configured() {
+            return DecisionMode::Off;
+        }
+        self.mode.read().map(|m| *m).unwrap_or(DecisionMode::Shadow)
+    }
+
+    pub fn set_mode(&self, next: DecisionMode) -> DecisionMode {
+        let effective = if !self.is_configured() { DecisionMode::Off } else { next };
+        if let Ok(mut g) = self.mode.write() {
+            *g = effective;
+        }
+        effective
+    }
+
+    pub fn status_json(&self) -> Value {
+        json!({
+            "configured": self.is_configured(),
+            "mode": self.mode().as_str(),
+            "alertMinP": self.alert_min_p,
+            "trapMinP": self.trap_min_p,
+            "jev": {
+                "configured": self.jev.is_some(),
+                "model": self.jev.as_ref().map(|c| c.model.as_str()).unwrap_or(DEFAULT_JEV_MODEL),
+            },
+            "openai": {
+                "configured": self.openai.is_some(),
+                "model": self.openai.as_ref().map(|c| c.model.as_str()).unwrap_or(DEFAULT_OPENAI_DECISION_MODEL),
+            },
+        })
+    }
+
+    pub fn latest_for(&self, coin: &str) -> Option<DecisionBundle> {
+        let now = now_ms();
+        let guard = self.latest.lock().ok()?;
+        guard
+            .get(&coin.to_ascii_uppercase())
+            .filter(|b| now - b.evaluated_at <= LATEST_TTL_MS)
+            .cloned()
+    }
+
+    fn cache_latest(&self, coin: &str, bundle: &DecisionBundle) {
+        if let Ok(mut guard) = self.latest.lock() {
+            if guard.len() > 64 {
+                let cutoff = now_ms() - LATEST_TTL_MS;
+                guard.retain(|_, v| v.evaluated_at >= cutoff);
+            }
+            guard.insert(coin.to_ascii_uppercase(), bundle.clone());
+        }
+    }
+
+    fn secret_slice(&self) -> Vec<&str> {
+        let mut s = Vec::new();
+        if let Some(j) = &self.jev {
+            s.push(j.api_key.as_str());
+        }
+        if let Some(o) = &self.openai {
+            s.push(o.api_key.as_str());
+        }
+        s
+    }
+
+    /// Evaluate a compact Markdown microstructure brief using the active mode (or an explicit override).
+    pub async fn evaluate(&self, coin: &str, brief_md: &str, mode_override: Option<DecisionMode>) -> Option<DecisionBundle> {
+        if !self.is_configured() {
+            return None;
+        }
+        let mode = mode_override.unwrap_or_else(|| self.mode());
+        if mode == DecisionMode::Off {
+            return None;
+        }
+
+        let (jev_res, oai_res) = match mode {
+            DecisionMode::Shadow | DecisionMode::Gate => {
+                let (j, o) = tokio::join!(self.call_jev(brief_md), self.call_openai(brief_md));
+                (j, o)
+            }
+            DecisionMode::Jev => {
+                let j = self.call_jev(brief_md).await;
+                let o = if j.is_none() { self.call_openai(brief_md).await } else { None };
+                (j, o)
+            }
+            DecisionMode::OpenAi => {
+                let o = self.call_openai(brief_md).await;
+                let j = if o.is_none() { self.call_jev(brief_md).await } else { None };
+                (j, o)
+            }
+            DecisionMode::Off => (None, None),
+        };
+
+        let bundle = combine_verdicts(jev_res, oai_res, mode, self.alert_min_p, self.trap_min_p, now_ms())?;
+        self.cache_latest(coin, &bundle);
+        Some(bundle)
+    }
+
+    async fn call_jev(&self, brief_md: &str) -> Option<ModelVerdict> {
+        let cfg = self.jev.as_ref()?;
+        let body = build_jev_body(&cfg.model, brief_md);
+        let t0 = Instant::now();
+        let resp = match self
+            .http
+            .post(&cfg.url)
+            .header("authorization", format!("Bearer {}", cfg.api_key))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let clean = redact_secrets(&e.to_string(), &self.secret_slice());
+                tracing::warn!(provider = "jev", error = %clean, "decision API request failed");
+                return None;
+            }
+        };
+        let status = resp.status();
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(provider = "jev", error = %e, "reading jev response body");
+                return None;
+            }
+        };
+        let ms = t0.elapsed().as_millis() as u64;
+        if !status.is_success() {
+            let preview = String::from_utf8_lossy(&bytes);
+            let clean = redact_secrets(&preview.chars().take(280).collect::<String>(), &self.secret_slice());
+            tracing::warn!(provider = "jev", status = status.as_u16(), ms, body = %clean, "jev decision API error");
+            return None;
+        }
+        let val: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(provider = "jev", error = %e, "invalid jev JSON");
+                return None;
+            }
+        };
+        parse_jev_response(&val, &cfg.model, ms)
+    }
+
+    async fn call_openai(&self, brief_md: &str) -> Option<ModelVerdict> {
+        let cfg = self.openai.as_ref()?;
+        let body = build_openai_decisions_body(&cfg.model, brief_md);
+        let t0 = Instant::now();
+        let resp = match self
+            .http
+            .post(&cfg.url)
+            .header("authorization", format!("Bearer {}", cfg.api_key))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let clean = redact_secrets(&e.to_string(), &self.secret_slice());
+                tracing::warn!(provider = "openai-decisions", error = %clean, "decision API request failed");
+                return None;
+            }
+        };
+        let status = resp.status();
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(provider = "openai-decisions", error = %e, "reading openai decisions body");
+                return None;
+            }
+        };
+        let ms = t0.elapsed().as_millis() as u64;
+        if !status.is_success() {
+            let preview = String::from_utf8_lossy(&bytes);
+            let clean = redact_secrets(&preview.chars().take(280).collect::<String>(), &self.secret_slice());
+            tracing::warn!(provider = "openai-decisions", status = status.as_u16(), ms, body = %clean, "openai decisions API error");
+            return None;
+        }
+        let val: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(provider = "openai-decisions", error = %e, "invalid openai decisions JSON");
+                return None;
+            }
+        };
+        parse_openai_decisions_response(&val, &cfg.model, ms)
+    }
+}
+
+// ---------------------------------------------------------------- Payload Builders & Parsers
+
+pub fn build_jev_body(model: &str, brief_md: &str) -> Value {
+    let mut arch_criteria = serde_json::Map::new();
+    for (k, v) in ARCHETYPES {
+        arch_criteria.insert(k.to_string(), Value::String(v.to_string()));
+    }
+    let mut bias_criteria = serde_json::Map::new();
+    for (k, v) in BIASES {
+        bias_criteria.insert(k.to_string(), Value::String(v.to_string()));
+    }
+    let conv_criteria: Vec<Value> = CONVICTION_LEVELS
+        .iter()
+        .map(|(_, desc)| Value::String((*desc).to_string()))
+        .collect();
+
+    json!({
+        "model": model,
+        "state": brief_md,
+        "questions": {
+            "alert_worthy": {
+                "type": "noul",
+                "instructions": Q_ALERT_WORTHY,
+            },
+            "archetype": {
+                "type": "choice",
+                "instructions": Q_ARCHETYPE,
+                "criteria": Value::Object(arch_criteria),
+            },
+            "bias": {
+                "type": "choice",
+                "instructions": Q_BIAS,
+                "criteria": Value::Object(bias_criteria),
+            },
+            "conviction": {
+                "type": "score",
+                "instructions": Q_CONVICTION,
+                "criteria": conv_criteria,
+            },
+            "trap_risk": {
+                "type": "noul",
+                "instructions": Q_TRAP_RISK,
+            },
+        },
+    })
+}
+
+pub fn build_openai_decisions_body(model: &str, brief_md: &str) -> Value {
+    let arch_choices: Vec<Value> = ARCHETYPES
+        .iter()
+        .map(|(k, v)| json!({ "value": k, "description": v }))
+        .collect();
+    let bias_choices: Vec<Value> = BIASES
+        .iter()
+        .map(|(k, v)| json!({ "value": k, "description": v }))
+        .collect();
+    let conv_levels: Vec<Value> = CONVICTION_LEVELS
+        .iter()
+        .map(|(lbl, desc)| json!({ "label": lbl, "description": desc }))
+        .collect();
+
+    json!({
+        "model": model,
+        "input": brief_md,
+        "questions": [
+            { "type": "predicate", "name": "alert_worthy", "instructions": Q_ALERT_WORTHY },
+            { "type": "choice", "name": "archetype", "instructions": Q_ARCHETYPE, "choices": arch_choices },
+            { "type": "choice", "name": "bias", "instructions": Q_BIAS, "choices": bias_choices },
+            { "type": "score", "name": "conviction", "instructions": Q_CONVICTION, "levels": conv_levels },
+            { "type": "predicate", "name": "trap_risk", "instructions": Q_TRAP_RISK },
+        ],
+    })
+}
+
+fn extract_prob_map(val: &Value) -> HashMap<String, f64> {
+    let mut map = HashMap::new();
+    if let Some(obj) = val.as_object() {
+        for (k, v) in obj {
+            if let Some(p) = v.as_f64() {
+                map.insert(k.clone(), clamp_prob(p));
+            }
+        }
+    } else if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let (Some(k), Some(p)) = (
+                item["value"].as_str().or_else(|| item["label"].as_str()),
+                item["probability"].as_f64(),
+            ) {
+                map.insert(k.to_string(), clamp_prob(p));
+            }
+        }
+    }
+    map
+}
+
+pub fn parse_jev_response(val: &Value, fallback_model: &str, latency_ms: u64) -> Option<ModelVerdict> {
+    let ans = val.get("answers")?.as_object()?;
+    let model = val["model"].as_str().unwrap_or(fallback_model).to_string();
+    let input_tokens = val["usage"]["input_tokens"].as_u64().unwrap_or(0);
+
+    let alert_worthy = clamp_prob(ans.get("alert_worthy")?.get("noul")?.as_f64()?);
+    let trap_risk = clamp_prob(ans.get("trap_risk")?.get("noul")?.as_f64()?);
+
+    let arch_obj = ans.get("archetype")?;
+    let archetype = arch_obj["choice"].as_str().unwrap_or("noisy_chop").to_string();
+    let arch_probs = extract_prob_map(&arch_obj["probabilities"]);
+    let archetype_p = arch_probs.get(&archetype).copied().unwrap_or_else(|| clamp_prob(arch_obj["confidence"].as_f64().unwrap_or(0.0)));
+
+    let bias_obj = ans.get("bias")?;
+    let bias = bias_obj["choice"].as_str().unwrap_or("wait").to_string();
+    let bias_probs = extract_prob_map(&bias_obj["probabilities"]);
+    let bull_p = bias_probs.get("bullish").copied().unwrap_or(0.0);
+    let bear_p = bias_probs.get("bearish").copied().unwrap_or(0.0);
+    let wait_p = bias_probs.get("wait").copied().unwrap_or_else(|| (1.0 - bull_p - bear_p).max(0.0));
+
+    let conviction = ans
+        .get("conviction")
+        .and_then(|c| c["score"].as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 4.0);
+
+    Some(ModelVerdict {
+        provider: "jev",
+        model,
+        latency_ms,
+        input_tokens,
+        alert_worthy,
+        archetype,
+        archetype_p,
+        bias,
+        bull_p,
+        bear_p,
+        wait_p,
+        conviction,
+        trap_risk,
+    })
+}
+
+pub fn parse_openai_decisions_response(val: &Value, fallback_model: &str, latency_ms: u64) -> Option<ModelVerdict> {
+    let arr = val.get("answers")?.as_array()?;
+    let mut by_name: HashMap<&str, &Value> = HashMap::new();
+    for item in arr {
+        if let Some(name) = item["name"].as_str() {
+            by_name.insert(name, item);
+        }
+    }
+    let model = val["model"].as_str().unwrap_or(fallback_model).to_string();
+    let input_tokens = val["usage"]["input_tokens"].as_u64().unwrap_or(0);
+
+    let pred = |name: &str| -> Option<f64> {
+        let obj = by_name.get(name)?;
+        obj["probability"]
+            .as_f64()
+            .or_else(|| obj["predicate"].as_f64())
+            .map(clamp_prob)
+    };
+    let alert_worthy = pred("alert_worthy")?;
+    let trap_risk = pred("trap_risk")?;
+
+    let arch_obj = by_name.get("archetype")?;
+    let archetype = arch_obj["choice"].as_str().unwrap_or("noisy_chop").to_string();
+    let arch_probs = extract_prob_map(&arch_obj["probabilities"]);
+    let archetype_p = arch_probs.get(&archetype).copied().unwrap_or_else(|| clamp_prob(arch_obj["confidence"].as_f64().unwrap_or(0.0)));
+
+    let bias_obj = by_name.get("bias")?;
+    let bias = bias_obj["choice"].as_str().unwrap_or("wait").to_string();
+    let bias_probs = extract_prob_map(&bias_obj["probabilities"]);
+    let bull_p = bias_probs.get("bullish").copied().unwrap_or(0.0);
+    let bear_p = bias_probs.get("bearish").copied().unwrap_or(0.0);
+    let wait_p = bias_probs.get("wait").copied().unwrap_or_else(|| (1.0 - bull_p - bear_p).max(0.0));
+
+    let conviction = by_name
+        .get("conviction")
+        .and_then(|c| c["score"].as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 4.0);
+
+    Some(ModelVerdict {
+        provider: "openai",
+        model,
+        latency_ms,
+        input_tokens,
+        alert_worthy,
+        archetype,
+        archetype_p,
+        bias,
+        bull_p,
+        bear_p,
+        wait_p,
+        conviction,
+        trap_risk,
+    })
+}
+
+pub fn combine_verdicts(
+    jev: Option<ModelVerdict>,
+    openai: Option<ModelVerdict>,
+    mode: DecisionMode,
+    alert_min_p: f64,
+    trap_min_p: f64,
+    evaluated_at: i64,
+) -> Option<DecisionBundle> {
+    let consensus = match (&jev, &openai) {
+        (Some(j), Some(o)) => {
+            let alert_worthy = 0.5 * (j.alert_worthy + o.alert_worthy);
+            let bull_p = 0.5 * (j.bull_p + o.bull_p);
+            let bear_p = 0.5 * (j.bear_p + o.bear_p);
+            let wait_p = 0.5 * (j.wait_p + o.wait_p);
+            let conviction = 0.5 * (j.conviction + o.conviction);
+            let trap_risk = 0.5 * (j.trap_risk + o.trap_risk);
+            let bias = if bull_p >= bear_p && bull_p >= wait_p {
+                "bullish".to_string()
+            } else if bear_p >= bull_p && bear_p >= wait_p {
+                "bearish".to_string()
+            } else {
+                "wait".to_string()
+            };
+            let (archetype, archetype_p) = if j.archetype == o.archetype {
+                (j.archetype.clone(), 0.5 * (j.archetype_p + o.archetype_p))
+            } else if j.archetype_p >= o.archetype_p {
+                (j.archetype.clone(), j.archetype_p)
+            } else {
+                (o.archetype.clone(), o.archetype_p)
+            };
+            let agreed = j.bias == o.bias;
+            let label = if agreed { "2/2 Consensus" } else { "Split Decision" }.to_string();
+            ConsensusVerdict {
+                alert_worthy,
+                archetype,
+                archetype_p,
+                bias,
+                bull_p,
+                bear_p,
+                wait_p,
+                conviction,
+                trap_risk,
+                models_agreed: Some(agreed),
+                label,
+            }
+        }
+        (Some(j), None) => ConsensusVerdict {
+            alert_worthy: j.alert_worthy,
+            archetype: j.archetype.clone(),
+            archetype_p: j.archetype_p,
+            bias: j.bias.clone(),
+            bull_p: j.bull_p,
+            bear_p: j.bear_p,
+            wait_p: j.wait_p,
+            conviction: j.conviction,
+            trap_risk: j.trap_risk,
+            models_agreed: None,
+            label: "Jev only".to_string(),
+        },
+        (None, Some(o)) => ConsensusVerdict {
+            alert_worthy: o.alert_worthy,
+            archetype: o.archetype.clone(),
+            archetype_p: o.archetype_p,
+            bias: o.bias.clone(),
+            bull_p: o.bull_p,
+            bear_p: o.bear_p,
+            wait_p: o.wait_p,
+            conviction: o.conviction,
+            trap_risk: o.trap_risk,
+            models_agreed: None,
+            label: "OpenAI only".to_string(),
+        },
+        (None, None) => return None,
+    };
+
+    let direct_opposition = matches!(
+        (jev.as_ref().map(|v| v.bias.as_str()), openai.as_ref().map(|v| v.bias.as_str())),
+        (Some("bullish"), Some("bearish")) | (Some("bearish"), Some("bullish"))
+    );
+
+    let (gate_passed, gate_reason) = match mode {
+        DecisionMode::Shadow => (true, "shadow mode (logging both models)".to_string()),
+        DecisionMode::Off => (true, "decision gate off".to_string()),
+        DecisionMode::Gate | DecisionMode::Jev | DecisionMode::OpenAi => {
+            if consensus.trap_risk >= trap_min_p {
+                (
+                    true,
+                    format!(
+                        "high trap risk ({:.0}% >= {:.0}%)",
+                        consensus.trap_risk * 100.0,
+                        trap_min_p * 100.0
+                    ),
+                )
+            } else if direct_opposition && mode == DecisionMode::Gate {
+                (false, "suppressed: Jev vs OpenAI directional opposition".to_string())
+            } else if consensus.alert_worthy >= alert_min_p {
+                (
+                    true,
+                    format!(
+                        "alert_worthy {:.0}% >= {:.0}%",
+                        consensus.alert_worthy * 100.0,
+                        alert_min_p * 100.0
+                    ),
+                )
+            } else {
+                (
+                    false,
+                    format!(
+                        "suppressed: alert {:.0}% < {:.0}%, trap {:.0}% < {:.0}%",
+                        consensus.alert_worthy * 100.0,
+                        alert_min_p * 100.0,
+                        consensus.trap_risk * 100.0,
+                        trap_min_p * 100.0
+                    ),
+                )
+            }
+        }
+    };
+
+    Some(DecisionBundle {
+        evaluated_at,
+        mode: mode.as_str(),
+        gate_passed,
+        gate_reason,
+        consensus,
+        jev,
+        openai,
+    })
+}
+
+/// Compact 2-line System-1 readout for Telegram alerts.
+pub fn format_alert_decision_lines(b: &DecisionBundle) -> String {
+    let c = &b.consensus;
+    let mode_tag = if b.mode == "shadow" { " · Shadow" } else { "" };
+    let line1 = format!(
+        "System-1: {} · {} ({:.0}% alert · {:.0}% trap · {:.1}/4) [{}{mode_tag}]",
+        humanize_archetype(&c.archetype),
+        c.bias.to_uppercase(),
+        c.alert_worthy * 100.0,
+        c.trap_risk * 100.0,
+        c.conviction,
+        c.label,
+    );
+    let mut parts = Vec::new();
+    if let Some(j) = &b.jev {
+        let bp = match j.bias.as_str() {
+            "bullish" => j.bull_p,
+            "bearish" => j.bear_p,
+            _ => j.wait_p,
+        };
+        parts.push(format!(
+            "Jev {}ms: {:.0}%/{} {:.0}%",
+            j.latency_ms,
+            j.alert_worthy * 100.0,
+            j.bias,
+            bp * 100.0
+        ));
+    }
+    if let Some(o) = &b.openai {
+        let bp = match o.bias.as_str() {
+            "bullish" => o.bull_p,
+            "bearish" => o.bear_p,
+            _ => o.wait_p,
+        };
+        parts.push(format!(
+            "OpenAI {}ms: {:.0}%/{} {:.0}%",
+            o.latency_ms,
+            o.alert_worthy * 100.0,
+            o.bias,
+            bp * 100.0
+        ));
+    }
+    if parts.is_empty() {
+        line1
+    } else {
+        format!("{line1}\n({})", parts.join(" · "))
+    }
+}
+
+/// Ultra-compact single tag for `/scan` rows.
+pub fn format_scan_decision_tag(b: &DecisionBundle) -> String {
+    let c = &b.consensus;
+    format!(
+        "S1: {} ({:.0}% alert, {:.0}% trap, {})",
+        humanize_archetype(&c.archetype),
+        c.alert_worthy * 100.0,
+        c.trap_risk * 100.0,
+        c.label,
+    )
+}
+
+// ---------------------------------------------------------------- Postgres Shadow Ledger & Grader
+
+pub async fn record_decision_eval(
+    pool: &deadpool_postgres::Pool,
+    coin: &str,
+    source: &str,
+    price_t0: f64,
+    det_bias: &str,
+    det_score: i32,
+    det_anomalies: usize,
+    bundle: &DecisionBundle,
+) {
+    if !price_t0.is_finite() || price_t0 <= 0.0 {
+        return;
+    }
+    let Ok(client) = pool.get().await else { return };
+    let j = bundle.jev.as_ref();
+    let o = bundle.openai.as_ref();
+    let c = &bundle.consensus;
+
+    let jev_ok = j.is_some();
+    let jev_model = j.map(|v| v.model.as_str());
+    let jev_ms = j.map(|v| v.latency_ms as i32);
+    let jev_alert_p = j.map(|v| v.alert_worthy);
+    let jev_arch = j.map(|v| v.archetype.as_str());
+    let jev_arch_p = j.map(|v| v.archetype_p);
+    let jev_bias = j.map(|v| v.bias.as_str());
+    let jev_bull = j.map(|v| v.bull_p);
+    let jev_bear = j.map(|v| v.bear_p);
+    let jev_wait = j.map(|v| v.wait_p);
+    let jev_conv = j.map(|v| v.conviction);
+    let jev_trap = j.map(|v| v.trap_risk);
+
+    let oai_ok = o.is_some();
+    let oai_model = o.map(|v| v.model.as_str());
+    let oai_ms = o.map(|v| v.latency_ms as i32);
+    let oai_alert_p = o.map(|v| v.alert_worthy);
+    let oai_arch = o.map(|v| v.archetype.as_str());
+    let oai_arch_p = o.map(|v| v.archetype_p);
+    let oai_bias = o.map(|v| v.bias.as_str());
+    let oai_bull = o.map(|v| v.bull_p);
+    let oai_bear = o.map(|v| v.bear_p);
+    let oai_wait = o.map(|v| v.wait_p);
+    let oai_conv = o.map(|v| v.conviction);
+    let oai_trap = o.map(|v| v.trap_risk);
+
+    let anomalies_i32 = det_anomalies as i32;
+    let sql = "INSERT INTO whale_decision_eval (
+            at, coin, source, price_t0, det_bias, det_score, det_anomalies,
+            jev_ok, jev_model, jev_ms, jev_alert_p, jev_archetype, jev_archetype_p,
+            jev_bias, jev_bull_p, jev_bear_p, jev_wait_p, jev_conviction, jev_trap_p,
+            oai_ok, oai_model, oai_ms, oai_alert_p, oai_archetype, oai_archetype_p,
+            oai_bias, oai_bull_p, oai_bear_p, oai_wait_p, oai_conviction, oai_trap_p,
+            consensus_alert_p, consensus_archetype, consensus_bias,
+            consensus_bull_p, consensus_bear_p, consensus_wait_p,
+            consensus_conviction, consensus_trap_p, models_agreed, gate_mode, gate_passed
+        ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7,
+            $8, $9, $10, $11, $12, $13,
+            $14, $15, $16, $17, $18, $19,
+            $20, $21, $22, $23, $24, $25,
+            $26, $27, $28, $29, $30, $31,
+            $32, $33, $34,
+            $35, $36, $37,
+            $38, $39, $40, $41, $42
+        )";
+
+    if let Err(e) = client
+        .execute(
+            sql,
+            &[
+                &bundle.evaluated_at,
+                &coin,
+                &source,
+                &price_t0,
+                &det_bias,
+                &det_score,
+                &anomalies_i32,
+                &jev_ok,
+                &jev_model,
+                &jev_ms,
+                &jev_alert_p,
+                &jev_arch,
+                &jev_arch_p,
+                &jev_bias,
+                &jev_bull,
+                &jev_bear,
+                &jev_wait,
+                &jev_conv,
+                &jev_trap,
+                &oai_ok,
+                &oai_model,
+                &oai_ms,
+                &oai_alert_p,
+                &oai_arch,
+                &oai_arch_p,
+                &oai_bias,
+                &oai_bull,
+                &oai_bear,
+                &oai_wait,
+                &oai_conv,
+                &oai_trap,
+                &c.alert_worthy,
+                &c.archetype,
+                &c.bias,
+                &c.bull_p,
+                &c.bear_p,
+                &c.wait_p,
+                &c.conviction,
+                &c.trap_risk,
+                &c.models_agreed,
+                &bundle.mode,
+                &bundle.gate_passed,
+            ],
+        )
+        .await
+    {
+        tracing::warn!(coin, error = %e, "recording whale_decision_eval row");
+    }
+}
+
+/// Backfill realized +15m, +1h, and +4h outcomes for ungraded rows using live mark prices.
+pub async fn grade_pending_outcomes(state: &AppState) -> usize {
+    let Ok(client) = state.work.get().await else { return 0 };
+    let now = now_ms();
+    let cut_15m = now - 15 * 60_000;
+    let cut_1h = now - 60 * 60_000;
+    let cut_4h = now - 4 * 60 * 60_000;
+    // Ignore rows older than 36h so stale gaps don't distort returns with far-future prices.
+    let min_at = now - 36 * 60 * 60_000;
+
+    let Ok(rows) = client
+        .query(
+            "SELECT id, coin, at, price_t0,
+                    graded_15m_at IS NULL AND at <= $1 AS need_15m,
+                    graded_1h_at  IS NULL AND at <= $2 AS need_1h,
+                    graded_4h_at  IS NULL AND at <= $3 AS need_4h
+             FROM whale_decision_eval
+             WHERE at >= $4
+               AND ((graded_15m_at IS NULL AND at <= $1)
+                 OR (graded_1h_at  IS NULL AND at <= $2)
+                 OR (graded_4h_at  IS NULL AND at <= $3))
+             ORDER BY at ASC
+             LIMIT 120",
+            &[&cut_15m, &cut_1h, &cut_4h, &min_at],
+        )
+        .await
+    else {
+        return 0;
+    };
+
+    if rows.is_empty() {
+        return 0;
+    }
+
+    let mut price_cache: HashMap<String, f64> = HashMap::new();
+    let mut graded = 0usize;
+
+    for row in rows {
+        let id: i64 = row.get(0);
+        let coin: String = row.get(1);
+        let at: i64 = row.get(2);
+        let p0: f64 = row.get(3);
+        let need_15m: bool = row.get(4);
+        let need_1h: bool = row.get(5);
+        let need_4h: bool = row.get(6);
+        if !p0.is_finite() || p0 <= 0.0 {
+            continue;
+        }
+        let current_px = if let Some(&p) = price_cache.get(&coin) {
+            p
+        } else {
+            let brief = build_coin_brief(state, &coin, 5, false).await;
+            let Some(p) = brief["price"].as_f64().filter(|v| v.is_finite() && *v > 0.0) else {
+                continue;
+            };
+            price_cache.insert(coin.clone(), p);
+            p
+        };
+
+        let ret_pct = ((current_px - p0) / p0) * 100.0;
+        let age_ms = now - at;
+
+        // Only grade each horizon while within a sensible lag window so a multi-hour downtime
+        // doesn't label a 5h-old price as a "15m return".
+        if need_15m && age_ms <= 45 * 60_000 {
+            let _ = client
+                .execute(
+                    "UPDATE whale_decision_eval SET price_15m = $2, ret_15m_pct = $3, graded_15m_at = $4 WHERE id = $1",
+                    &[&id, &current_px, &ret_pct, &now],
+                )
+                .await;
+            graded += 1;
+        }
+        if need_1h && age_ms <= 2 * 60 * 60_000 {
+            let _ = client
+                .execute(
+                    "UPDATE whale_decision_eval SET price_1h = $2, ret_1h_pct = $3, graded_1h_at = $4 WHERE id = $1",
+                    &[&id, &current_px, &ret_pct, &now],
+                )
+                .await;
+            graded += 1;
+        }
+        if need_4h && age_ms <= 8 * 60 * 60_000 {
+            let _ = client
+                .execute(
+                    "UPDATE whale_decision_eval SET price_4h = $2, ret_4h_pct = $3, graded_4h_at = $4 WHERE id = $1",
+                    &[&id, &current_px, &ret_pct, &now],
+                )
+                .await;
+            graded += 1;
+        }
+    }
+    graded
+}
+
+/// Sample BTC/ETH/SOL periodically in shadow mode to build unbiased calibration coverage
+/// and keep System-1 regime badges warm for `/scan`.
+pub async fn sample_baseline_coins(state: &AppState) {
+    if !state.decisions.is_configured() || state.decisions.mode() == DecisionMode::Off {
+        return;
+    }
+    for coin in ["BTC", "ETH", "SOL"] {
+        let brief = build_coin_brief(state, coin, 15, true).await;
+        let Some(price) = brief["price"].as_f64().filter(|v| v.is_finite() && *v > 0.0) else {
+            continue;
+        };
+        let conf = &brief["confluence"];
+        let det_bias = conf["bias"].as_str().unwrap_or("neutral");
+        let det_score = conf["score"].as_i64().unwrap_or(0) as i32;
+        let det_anomalies = conf["anomalyCount"].as_u64().unwrap_or(0) as usize;
+        let md = render_brief_markdown(&brief);
+        // Baseline samples always evaluate BOTH configured models in shadow mode so head-to-head
+        // data is never skewed by a single-provider gate setting.
+        if let Some(bundle) = state.decisions.evaluate(coin, &md, Some(DecisionMode::Shadow)).await {
+            record_decision_eval(
+                &state.work,
+                coin,
+                "periodic_sample",
+                price,
+                det_bias,
+                det_score,
+                det_anomalies,
+                &bundle,
+            )
+            .await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Pure Calibration Aggregator
+
+#[derive(Clone, Debug)]
+pub struct EvalRow {
+    pub at: i64,
+    pub coin: String,
+    pub source: String,
+    pub price_t0: f64,
+    pub det_bias: String,
+    pub det_score: i32,
+    pub jev_ok: bool,
+    pub jev_ms: Option<i32>,
+    pub jev_alert_p: Option<f64>,
+    pub jev_bias: Option<String>,
+    pub jev_bull_p: Option<f64>,
+    pub jev_bear_p: Option<f64>,
+    pub jev_trap_p: Option<f64>,
+    pub oai_ok: bool,
+    pub oai_ms: Option<i32>,
+    pub oai_alert_p: Option<f64>,
+    pub oai_bias: Option<String>,
+    pub oai_bull_p: Option<f64>,
+    pub oai_bear_p: Option<f64>,
+    pub oai_trap_p: Option<f64>,
+    pub consensus_alert_p: Option<f64>,
+    pub consensus_archetype: Option<String>,
+    pub consensus_bias: Option<String>,
+    pub consensus_bull_p: Option<f64>,
+    pub consensus_bear_p: Option<f64>,
+    pub consensus_trap_p: Option<f64>,
+    pub models_agreed: Option<bool>,
+    pub gate_passed: bool,
+    pub ret_15m_pct: Option<f64>,
+    pub ret_1h_pct: Option<f64>,
+    pub ret_4h_pct: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineStats {
+    pub calls_total: usize,
+    pub directional_calls: usize,
+    pub graded_15m: usize,
+    pub hit_rate_15m: Option<f64>,
+    pub avg_signed_ret_15m_pct: Option<f64>,
+    pub brier_15m: Option<f64>,
+    pub graded_1h: usize,
+    pub hit_rate_1h: Option<f64>,
+    pub avg_signed_ret_1h_pct: Option<f64>,
+    pub brier_1h: Option<f64>,
+    pub graded_4h: usize,
+    pub hit_rate_4h: Option<f64>,
+    pub high_conf_1h_n: usize,
+    pub high_conf_hit_rate_1h: Option<f64>,
+    pub trap_flagged_1h_n: usize,
+    pub trap_precision_1h: Option<f64>,
+    pub median_latency_ms: Option<i32>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvalReport {
+    pub hours: i64,
+    pub total_rows: usize,
+    pub alert_candidates: usize,
+    pub both_ok_rows: usize,
+    pub agreement_rate: Option<f64>,
+    pub deterministic: EngineStats,
+    pub jev: EngineStats,
+    pub openai: EngineStats,
+    pub consensus_all: EngineStats,
+    pub consensus_agreed: EngineStats,
+}
+
+fn signed_return(bias: &str, ret_pct: f64) -> Option<f64> {
+    match bias {
+        "bullish" => Some(ret_pct),
+        "bearish" => Some(-ret_pct),
+        _ => None,
+    }
+}
+
+fn dir_prob(bias: &str, bull_p: Option<f64>, bear_p: Option<f64>) -> Option<f64> {
+    match bias {
+        "bullish" => bull_p,
+        "bearish" => bear_p,
+        _ => None,
+    }
+}
+
+fn median_i32(vals: &mut [i32]) -> Option<i32> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_unstable();
+    Some(vals[vals.len() / 2])
+}
+
+struct Acc {
+    calls: usize,
+    dir_calls: usize,
+    n15: usize,
+    hits15: usize,
+    sum_ret15: f64,
+    brier15_sum: f64,
+    brier15_n: usize,
+    n1h: usize,
+    hits1h: usize,
+    sum_ret1h: f64,
+    brier1h_sum: f64,
+    brier1h_n: usize,
+    n4h: usize,
+    hits4h: usize,
+    hc1h_n: usize,
+    hc1h_hits: usize,
+    trap1h_n: usize,
+    trap1h_hits: usize,
+    latencies: Vec<i32>,
+}
+
+impl Acc {
+    fn new() -> Self {
+        Self {
+            calls: 0,
+            dir_calls: 0,
+            n15: 0,
+            hits15: 0,
+            sum_ret15: 0.0,
+            brier15_sum: 0.0,
+            brier15_n: 0,
+            n1h: 0,
+            hits1h: 0,
+            sum_ret1h: 0.0,
+            brier1h_sum: 0.0,
+            brier1h_n: 0,
+            n4h: 0,
+            hits4h: 0,
+            hc1h_n: 0,
+            hc1h_hits: 0,
+            trap1h_n: 0,
+            trap1h_hits: 0,
+            latencies: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        bias: &str,
+        prob: Option<f64>,
+        trap_p: Option<f64>,
+        det_bias: &str,
+        latency_ms: Option<i32>,
+        ret_15m: Option<f64>,
+        ret_1h: Option<f64>,
+        ret_4h: Option<f64>,
+    ) {
+        self.calls += 1;
+        if let Some(ms) = latency_ms {
+            self.latencies.push(ms);
+        }
+        if let (Some(tp), Some(r1h)) = (trap_p.filter(|p| *p >= 0.70), ret_1h) {
+            let _ = tp;
+            if let Some(det_signed) = signed_return(det_bias, r1h) {
+                self.trap1h_n += 1;
+                if det_signed <= 0.0 {
+                    self.trap1h_hits += 1;
+                }
+            }
+        }
+        if !matches!(bias, "bullish" | "bearish") {
+            return;
+        }
+        self.dir_calls += 1;
+        if let Some(sr) = ret_15m.and_then(|r| signed_return(bias, r)) {
+            self.n15 += 1;
+            self.sum_ret15 += sr;
+            let hit = sr > 0.0;
+            if hit {
+                self.hits15 += 1;
+            }
+            if let Some(p) = prob {
+                let y = if hit { 1.0 } else { 0.0 };
+                self.brier15_sum += (p - y).powi(2);
+                self.brier15_n += 1;
+            }
+        }
+        if let Some(sr) = ret_1h.and_then(|r| signed_return(bias, r)) {
+            self.n1h += 1;
+            self.sum_ret1h += sr;
+            let hit = sr > 0.0;
+            if hit {
+                self.hits1h += 1;
+            }
+            if let Some(p) = prob {
+                let y = if hit { 1.0 } else { 0.0 };
+                self.brier1h_sum += (p - y).powi(2);
+                self.brier1h_n += 1;
+                if p >= 0.65 {
+                    self.hc1h_n += 1;
+                    if hit {
+                        self.hc1h_hits += 1;
+                    }
+                }
+            }
+        }
+        if let Some(sr) = ret_4h.and_then(|r| signed_return(bias, r)) {
+            self.n4h += 1;
+            if sr > 0.0 {
+                self.hits4h += 1;
+            }
+        }
+    }
+
+    fn finish(mut self) -> EngineStats {
+        EngineStats {
+            calls_total: self.calls,
+            directional_calls: self.dir_calls,
+            graded_15m: self.n15,
+            hit_rate_15m: (self.n15 > 0).then(|| self.hits15 as f64 / self.n15 as f64),
+            avg_signed_ret_15m_pct: (self.n15 > 0).then(|| self.sum_ret15 / self.n15 as f64),
+            brier_15m: (self.brier15_n > 0).then(|| self.brier15_sum / self.brier15_n as f64),
+            graded_1h: self.n1h,
+            hit_rate_1h: (self.n1h > 0).then(|| self.hits1h as f64 / self.n1h as f64),
+            avg_signed_ret_1h_pct: (self.n1h > 0).then(|| self.sum_ret1h / self.n1h as f64),
+            brier_1h: (self.brier1h_n > 0).then(|| self.brier1h_sum / self.brier1h_n as f64),
+            graded_4h: self.n4h,
+            hit_rate_4h: (self.n4h > 0).then(|| self.hits4h as f64 / self.n4h as f64),
+            high_conf_1h_n: self.hc1h_n,
+            high_conf_hit_rate_1h: (self.hc1h_n > 0).then(|| self.hc1h_hits as f64 / self.hc1h_n as f64),
+            trap_flagged_1h_n: self.trap1h_n,
+            trap_precision_1h: (self.trap1h_n > 0).then(|| self.trap1h_hits as f64 / self.trap1h_n as f64),
+            median_latency_ms: median_i32(&mut self.latencies),
+        }
+    }
+}
+
+pub fn compute_eval_report(rows: &[EvalRow], hours: i64) -> EvalReport {
+    let mut det = Acc::new();
+    let mut jev = Acc::new();
+    let mut oai = Acc::new();
+    let mut cons_all = Acc::new();
+    let mut cons_agreed = Acc::new();
+
+    let mut alert_candidates = 0usize;
+    let mut both_ok = 0usize;
+    let mut agreed_n = 0usize;
+
+    for r in rows {
+        if r.source == "alert_candidate" {
+            alert_candidates += 1;
+        }
+        if r.jev_ok && r.oai_ok {
+            both_ok += 1;
+            if r.models_agreed == Some(true) {
+                agreed_n += 1;
+            }
+        }
+        det.push(&r.det_bias, None, None, &r.det_bias, None, r.ret_15m_pct, r.ret_1h_pct, r.ret_4h_pct);
+
+        if r.jev_ok {
+            let b = r.jev_bias.as_deref().unwrap_or("wait");
+            let p = dir_prob(b, r.jev_bull_p, r.jev_bear_p);
+            jev.push(b, p, r.jev_trap_p, &r.det_bias, r.jev_ms, r.ret_15m_pct, r.ret_1h_pct, r.ret_4h_pct);
+        }
+        if r.oai_ok {
+            let b = r.oai_bias.as_deref().unwrap_or("wait");
+            let p = dir_prob(b, r.oai_bull_p, r.oai_bear_p);
+            oai.push(b, p, r.oai_trap_p, &r.det_bias, r.oai_ms, r.ret_15m_pct, r.ret_1h_pct, r.ret_4h_pct);
+        }
+        if let Some(cb) = r.consensus_bias.as_deref() {
+            let p = dir_prob(cb, r.consensus_bull_p, r.consensus_bear_p);
+            let max_lat = match (r.jev_ms, r.oai_ms) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            cons_all.push(cb, p, r.consensus_trap_p, &r.det_bias, max_lat, r.ret_15m_pct, r.ret_1h_pct, r.ret_4h_pct);
+            if r.models_agreed == Some(true) {
+                cons_agreed.push(cb, p, r.consensus_trap_p, &r.det_bias, max_lat, r.ret_15m_pct, r.ret_1h_pct, r.ret_4h_pct);
+            }
+        }
+    }
+
+    EvalReport {
+        hours,
+        total_rows: rows.len(),
+        alert_candidates,
+        both_ok_rows: both_ok,
+        agreement_rate: (both_ok > 0).then(|| agreed_n as f64 / both_ok as f64),
+        deterministic: det.finish(),
+        jev: jev.finish(),
+        openai: oai.finish(),
+        consensus_all: cons_all.finish(),
+        consensus_agreed: cons_agreed.finish(),
+    }
+}
+
+pub async fn load_eval_rows(
+    pool: &deadpool_postgres::Pool,
+    hours: i64,
+    coin: Option<&str>,
+) -> anyhow::Result<Vec<EvalRow>> {
+    let client = pool.get().await?;
+    let since = now_ms() - hours.clamp(1, 24 * 30) * 3_600_000;
+    let rows = if let Some(c) = coin {
+        client
+            .query(
+                "SELECT at, coin, source, price_t0, det_bias, det_score,
+                        jev_ok, jev_ms, jev_alert_p, jev_bias, jev_bull_p, jev_bear_p, jev_trap_p,
+                        oai_ok, oai_ms, oai_alert_p, oai_bias, oai_bull_p, oai_bear_p, oai_trap_p,
+                        consensus_alert_p, consensus_archetype, consensus_bias, consensus_bull_p, consensus_bear_p, consensus_trap_p,
+                        models_agreed, gate_passed, ret_15m_pct, ret_1h_pct, ret_4h_pct
+                 FROM whale_decision_eval
+                 WHERE at >= $1 AND coin = $2
+                 ORDER BY at DESC
+                 LIMIT 2000",
+                &[&since, &c],
+            )
+            .await?
+    } else {
+        client
+            .query(
+                "SELECT at, coin, source, price_t0, det_bias, det_score,
+                        jev_ok, jev_ms, jev_alert_p, jev_bias, jev_bull_p, jev_bear_p, jev_trap_p,
+                        oai_ok, oai_ms, oai_alert_p, oai_bias, oai_bull_p, oai_bear_p, oai_trap_p,
+                        consensus_alert_p, consensus_archetype, consensus_bias, consensus_bull_p, consensus_bear_p, consensus_trap_p,
+                        models_agreed, gate_passed, ret_15m_pct, ret_1h_pct, ret_4h_pct
+                 FROM whale_decision_eval
+                 WHERE at >= $1
+                 ORDER BY at DESC
+                 LIMIT 2000",
+                &[&since],
+            )
+            .await?
+    };
+
+    Ok(rows
+        .into_iter()
+        .map(|r| EvalRow {
+            at: r.get(0),
+            coin: r.get(1),
+            source: r.get(2),
+            price_t0: r.get(3),
+            det_bias: r.get(4),
+            det_score: r.get(5),
+            jev_ok: r.get(6),
+            jev_ms: r.get(7),
+            jev_alert_p: r.get(8),
+            jev_bias: r.get(9),
+            jev_bull_p: r.get(10),
+            jev_bear_p: r.get(11),
+            jev_trap_p: r.get(12),
+            oai_ok: r.get(13),
+            oai_ms: r.get(14),
+            oai_alert_p: r.get(15),
+            oai_bias: r.get(16),
+            oai_bull_p: r.get(17),
+            oai_bear_p: r.get(18),
+            oai_trap_p: r.get(19),
+            consensus_alert_p: r.get(20),
+            consensus_archetype: r.get(21),
+            consensus_bias: r.get(22),
+            consensus_bull_p: r.get(23),
+            consensus_bear_p: r.get(24),
+            consensus_trap_p: r.get(25),
+            models_agreed: r.get(26),
+            gate_passed: r.get(27),
+            ret_15m_pct: r.get(28),
+            ret_1h_pct: r.get(29),
+            ret_4h_pct: r.get(30),
+        })
+        .collect())
+}
+
+pub fn format_telegram_eval_report(report: &EvalReport, mode: DecisionMode, jev_on: bool, oai_on: bool) -> String {
+    let pct = |o: Option<f64>| o.map_or_else(|| "n/a".into(), |v| format!("{:.0}%", v * 100.0));
+    let brier = |o: Option<f64>| o.map_or_else(|| "n/a".into(), |v| format!("{v:.3}"));
+    let ms = |o: Option<i32>| o.map_or_else(|| "n/a".into(), |v| format!("{v}ms"));
+    let ret = |o: Option<f64>| o.map_or_else(|| "n/a".into(), |v| format!("{v:+.2}%"));
+
+    let mut lines = vec![
+        format!("System-1 Decision Bake-Off ({}h)", report.hours),
+        format!(
+            "Mode: {} · Jev: {} · OpenAI: {}",
+            mode.as_str().to_uppercase(),
+            if jev_on { "ON" } else { "OFF" },
+            if oai_on { "ON" } else { "OFF" },
+        ),
+        format!(
+            "Samples: {} total ({} alert candidates · {} paired · agreement {})",
+            report.total_rows,
+            report.alert_candidates,
+            report.both_ok_rows,
+            pct(report.agreement_rate)
+        ),
+        String::new(),
+    ];
+
+    if report.total_rows == 0 {
+        lines.push("No samples recorded yet. Baseline samples run every 10m + on every alert candidate.".into());
+        lines.push("Run /eval test BTC right now to run a live side-by-side test.".into());
+        return lines.join("\n");
+    }
+
+    let fmt_eng = |name: &str, s: &EngineStats| -> String {
+        format!(
+            "• {name}: dir={} | 15m {} ({}, n={}) | 1h {} ({}, brier {}, n={}) | lat {}",
+            s.directional_calls,
+            pct(s.hit_rate_15m),
+            ret(s.avg_signed_ret_15m_pct),
+            s.graded_15m,
+            pct(s.hit_rate_1h),
+            ret(s.avg_signed_ret_1h_pct),
+            brier(s.brier_1h),
+            s.graded_1h,
+            ms(s.median_latency_ms),
+        )
+    };
+
+    lines.push("Directional Accuracy & Calibration (lower Brier = better):".into());
+    lines.push(fmt_eng("Deterministic", &report.deterministic));
+    lines.push(fmt_eng("Jev", &report.jev));
+    lines.push(fmt_eng("OpenAI Luna", &report.openai));
+    lines.push(fmt_eng("Consensus", &report.consensus_all));
+    lines.push(fmt_eng("2/2 Agreed", &report.consensus_agreed));
+
+    if report.jev.trap_flagged_1h_n > 0 || report.openai.trap_flagged_1h_n > 0 {
+        lines.push(String::new());
+        lines.push(format!(
+            "Trap Risk ≥70% Precision (1h): Jev {} (n={}) · OpenAI {} (n={})",
+            pct(report.jev.trap_precision_1h),
+            report.jev.trap_flagged_1h_n,
+            pct(report.openai.trap_precision_1h),
+            report.openai.trap_flagged_1h_n,
+        ));
+    }
+
+    lines.push(String::new());
+    lines.push("Commands: /eval test BTC · /eval mode shadow|gate|jev|openai".into());
+    lines.join("\n")
+}
+
+// ---------------------------------------------------------------- HTTP Handlers
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvalQuery {
+    pub hours: Option<i64>,
+    pub coin: Option<String>,
+}
+
+/// `GET /api/whales/decisions/eval?hours=72&coin=BTC`
+pub async fn get_eval(State(state): State<AppState>, Query(q): Query<EvalQuery>) -> ApiResult<Json<Value>> {
+    let hours = q.hours.unwrap_or(72).clamp(1, 24 * 30);
+    let coin = q
+        .coin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    if let Some(c) = coin.as_deref() {
+        if !valid_coin(c) {
+            return Err(ApiError::bad_request("invalid coin"));
+        }
+    }
+    let rows = load_eval_rows(&state.pool, hours, coin.as_deref()).await?;
+    let report = compute_eval_report(&rows, hours);
+    let recent: Vec<Value> = rows
+        .iter()
+        .take(20)
+        .map(|r| {
+            json!({
+                "at": r.at,
+                "coin": r.coin,
+                "source": r.source,
+                "priceT0": r.price_t0,
+                "detBias": r.det_bias,
+                "detScore": r.det_score,
+                "jev": r.jev_ok.then(|| json!({ "ms": r.jev_ms, "alertP": r.jev_alert_p, "bias": r.jev_bias, "trapP": r.jev_trap_p })),
+                "openai": r.oai_ok.then(|| json!({ "ms": r.oai_ms, "alertP": r.oai_alert_p, "bias": r.oai_bias, "trapP": r.oai_trap_p })),
+                "consensus": {
+                    "alertP": r.consensus_alert_p,
+                    "archetype": r.consensus_archetype,
+                    "bias": r.consensus_bias,
+                    "trapP": r.consensus_trap_p,
+                    "agreed": r.models_agreed,
+                    "gatePassed": r.gate_passed,
+                },
+                "ret15mPct": r.ret_15m_pct,
+                "ret1hPct": r.ret_1h_pct,
+                "ret4hPct": r.ret_4h_pct,
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "now": now_ms(),
+        "status": state.decisions.status_json(),
+        "report": report,
+        "recent": recent,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestDecisionBody {
+    pub coin: Option<String>,
+    pub window_min: Option<i64>,
+    pub record: Option<bool>,
+}
+
+/// `POST /api/whales/decisions/test` — live side-by-side Jev vs OpenAI Decisions test on one coin.
+pub async fn post_test(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<TestDecisionBody>,
+) -> ApiResult<Json<Value>> {
+    let client_key = limits::client(&headers).unwrap_or_else(|| "local".to_string());
+    if !state.limits.take(AI_ASK, &client_key) || !state.limits.take(AI_GLOBAL, "global") {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "rate limit reached — wait a moment".into()));
+    }
+    if !state.decisions.is_configured() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "neither TRADOOR_JEV_API_KEY nor TRADOOR_OPENAI_API_KEY is configured".into(),
+        ));
+    }
+    let coin = body.coin.as_deref().unwrap_or("BTC").trim().to_ascii_uppercase();
+    if !valid_coin(&coin) {
+        return Err(ApiError::bad_request("invalid coin"));
+    }
+    let w_min = body.window_min.unwrap_or(15).clamp(1, 1_440);
+    let brief = build_coin_brief(&state, &coin, w_min, true).await;
+    let md = render_brief_markdown(&brief);
+    let conf = &brief["confluence"];
+    let det_bias = conf["bias"].as_str().unwrap_or("neutral");
+    let det_score = conf["score"].as_i64().unwrap_or(0) as i32;
+    let det_anomalies = conf["anomalyCount"].as_u64().unwrap_or(0) as usize;
+
+    let Some(bundle) = state.decisions.evaluate(&coin, &md, Some(DecisionMode::Shadow)).await else {
+        return Err(ApiError(StatusCode::BAD_GATEWAY, "both decision providers failed".into()));
+    };
+
+    if body.record.unwrap_or(true) {
+        if let Some(px) = brief["price"].as_f64() {
+            record_decision_eval(&state.work, &coin, "manual", px, det_bias, det_score, det_anomalies, &bundle).await;
+        }
+    }
+
+    Ok(Json(json!({
+        "coin": coin,
+        "windowMin": w_min,
+        "price": brief["price"],
+        "deterministic": { "bias": det_bias, "score": det_score, "anomalyCount": det_anomalies },
+        "decision": bundle,
+        "summary": format_alert_decision_lines(&bundle),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct SetModeBody {
+    pub mode: String,
+}
+
+/// `PATCH /api/whales/decisions/mode` — live switch between `shadow`, `gate`, `jev`, `openai`, `off`.
+pub async fn patch_mode(State(state): State<AppState>, Json(body): Json<SetModeBody>) -> ApiResult<Json<Value>> {
+    let Some(mode) = DecisionMode::parse(&body.mode) else {
+        return Err(ApiError::bad_request("mode must be shadow, gate, jev, openai, or off"));
+    };
+    let active = state.decisions.set_mode(mode);
+    Ok(Json(json!({ "mode": active.as_str(), "status": state.decisions.status_json() })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_live_openai_decisions_response() {
+        let sample = json!({
+            "model": "gpt-6-luna",
+            "usage": { "input_tokens": 1871, "output_tokens": 0 },
+            "answers": [
+                { "type": "predicate", "name": "alert_worthy", "probability": 0.31 },
+                {
+                    "type": "choice",
+                    "name": "archetype",
+                    "choice": "passive_absorption",
+                    "confidence": 0.58,
+                    "probabilities": [
+                        { "value": "passive_absorption", "probability": 0.64 },
+                        { "value": "trap_or_spoof", "probability": 0.22 }
+                    ]
+                },
+                {
+                    "type": "choice",
+                    "name": "bias",
+                    "choice": "wait",
+                    "confidence": 1.0,
+                    "probabilities": [
+                        { "value": "bullish", "probability": 0.0 },
+                        { "value": "bearish", "probability": 0.0 },
+                        { "value": "wait", "probability": 1.0 }
+                    ]
+                },
+                { "type": "score", "name": "conviction", "score": 2.0, "confidence": 1.0 },
+                { "type": "predicate", "name": "trap_risk", "probability": 0.72 }
+            ]
+        });
+        let v = parse_openai_decisions_response(&sample, "gpt-6-luna", 240).expect("parsed");
+        assert_eq!(v.provider, "openai");
+        assert_eq!(v.model, "gpt-6-luna");
+        assert_eq!(v.latency_ms, 240);
+        assert!((v.alert_worthy - 0.31).abs() < 1e-6);
+        assert_eq!(v.archetype, "passive_absorption");
+        assert!((v.archetype_p - 0.64).abs() < 1e-6);
+        assert_eq!(v.bias, "wait");
+        assert!((v.wait_p - 1.0).abs() < 1e-6);
+        assert!((v.trap_risk - 0.72).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_live_jev_systemone_response() {
+        let sample = json!({
+            "model": "jev-1.14.0",
+            "usage": { "input_tokens": 1879, "output_tokens": 193 },
+            "answers": {
+                "alert_worthy": { "type": "noul", "noul": 0.42 },
+                "archetype": {
+                    "type": "choice",
+                    "choice": "passive_absorption",
+                    "confidence": 0.43,
+                    "probabilities": { "passive_absorption": 0.51, "trap_or_spoof": 0.20 }
+                },
+                "bias": {
+                    "type": "choice",
+                    "choice": "wait",
+                    "confidence": 0.60,
+                    "probabilities": { "bullish": 0.10, "bearish": 0.17, "wait": 0.73 }
+                },
+                "conviction": { "type": "score", "score": 2.0, "confidence": 0.96 },
+                "trap_risk": { "type": "noul", "noul": 0.74 }
+            }
+        });
+        let v = parse_jev_response(&sample, "jev-latest", 140).expect("parsed");
+        assert_eq!(v.provider, "jev");
+        assert_eq!(v.model, "jev-1.14.0");
+        assert!((v.alert_worthy - 0.42).abs() < 1e-6);
+        assert!((v.bull_p - 0.10).abs() < 1e-6);
+        assert!((v.bear_p - 0.17).abs() < 1e-6);
+        assert!((v.wait_p - 0.73).abs() < 1e-6);
+        assert!((v.trap_risk - 0.74).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ensemble_combines_probabilities_and_gates_noise_vs_traps() {
+        let mk = |provider: &'static str, alert: f64, bias: &str, bull: f64, bear: f64, wait: f64, trap: f64| ModelVerdict {
+            provider,
+            model: provider.to_string(),
+            latency_ms: 150,
+            input_tokens: 1800,
+            alert_worthy: alert,
+            archetype: "passive_absorption".into(),
+            archetype_p: 0.6,
+            bias: bias.into(),
+            bull_p: bull,
+            bear_p: bear,
+            wait_p: wait,
+            conviction: 2.0,
+            trap_risk: trap,
+        };
+
+        // Low alert + sub-threshold trap -> passes in shadow, suppressed in gate.
+        let j_low = mk("jev", 0.42, "wait", 0.10, 0.17, 0.73, 0.74);
+        let o_low = mk("openai", 0.31, "wait", 0.0, 0.0, 1.0, 0.72);
+        let shadow = combine_verdicts(Some(j_low.clone()), Some(o_low.clone()), DecisionMode::Shadow, 0.55, 0.80, 1000).unwrap();
+        assert!(shadow.gate_passed);
+        assert_eq!(shadow.consensus.models_agreed, Some(true));
+        let gated = combine_verdicts(Some(j_low), Some(o_low), DecisionMode::Gate, 0.55, 0.80, 1000).unwrap();
+        assert!(!gated.gate_passed);
+
+        // Direct bullish vs bearish opposition suppressed in gate mode unless trap >= 0.80.
+        let j_bull = mk("jev", 0.75, "bullish", 0.75, 0.10, 0.15, 0.30);
+        let o_bear = mk("openai", 0.70, "bearish", 0.10, 0.75, 0.15, 0.35);
+        let opp = combine_verdicts(Some(j_bull), Some(o_bear), DecisionMode::Gate, 0.55, 0.80, 1000).unwrap();
+        assert!(!opp.gate_passed);
+        assert_eq!(opp.consensus.label, "Split Decision");
+
+        // Strong consensus setup passes gate.
+        let j_ok = mk("jev", 0.82, "bullish", 0.80, 0.05, 0.15, 0.18);
+        let o_ok = mk("openai", 0.78, "bullish", 0.88, 0.02, 0.10, 0.15);
+        let pass = combine_verdicts(Some(j_ok), Some(o_ok), DecisionMode::Gate, 0.55, 0.80, 1000).unwrap();
+        assert!(pass.gate_passed);
+        assert_eq!(pass.consensus.bias, "bullish");
+        assert_eq!(pass.consensus.label, "2/2 Consensus");
+    }
+
+    #[test]
+    fn eval_report_computes_hit_rate_brier_and_trap_precision() {
+        let rows = vec![
+            EvalRow {
+                at: 1000,
+                coin: "BTC".into(),
+                source: "alert_candidate".into(),
+                price_t0: 50000.0,
+                det_bias: "bullish".into(),
+                det_score: 4,
+                jev_ok: true,
+                jev_ms: Some(150),
+                jev_alert_p: Some(0.80),
+                jev_bias: Some("bullish".into()),
+                jev_bull_p: Some(0.80),
+                jev_bear_p: Some(0.05),
+                jev_trap_p: Some(0.20),
+                oai_ok: true,
+                oai_ms: Some(200),
+                oai_alert_p: Some(0.90),
+                oai_bias: Some("bullish".into()),
+                oai_bull_p: Some(0.95),
+                oai_bear_p: Some(0.01),
+                oai_trap_p: Some(0.15),
+                consensus_alert_p: Some(0.85),
+                consensus_archetype: Some("spot_led_breakout".into()),
+                consensus_bias: Some("bullish".into()),
+                consensus_bull_p: Some(0.875),
+                consensus_bear_p: Some(0.03),
+                consensus_trap_p: Some(0.175),
+                models_agreed: Some(true),
+                gate_passed: true,
+                ret_15m_pct: Some(0.60),
+                ret_1h_pct: Some(1.20),
+                ret_4h_pct: Some(2.00),
+            },
+            EvalRow {
+                at: 2000,
+                coin: "ETH".into(),
+                source: "alert_candidate".into(),
+                price_t0: 1500.0,
+                det_bias: "bullish".into(),
+                det_score: 3,
+                jev_ok: true,
+                jev_ms: Some(180),
+                jev_alert_p: Some(0.35),
+                jev_bias: Some("wait".into()),
+                jev_bull_p: Some(0.20),
+                jev_bear_p: Some(0.10),
+                jev_trap_p: Some(0.82),
+                oai_ok: true,
+                oai_ms: Some(220),
+                oai_alert_p: Some(0.75),
+                oai_bias: Some("bullish".into()),
+                oai_bull_p: Some(0.90),
+                oai_bear_p: Some(0.02),
+                oai_trap_p: Some(0.25),
+                consensus_alert_p: Some(0.55),
+                consensus_archetype: Some("passive_absorption".into()),
+                consensus_bias: Some("bullish".into()),
+                consensus_bull_p: Some(0.55),
+                consensus_bear_p: Some(0.06),
+                consensus_trap_p: Some(0.535),
+                models_agreed: Some(false),
+                gate_passed: true,
+                ret_15m_pct: Some(-0.40),
+                ret_1h_pct: Some(-0.90),
+                ret_4h_pct: Some(-1.50),
+            },
+        ];
+        let rep = compute_eval_report(&rows, 72);
+        assert_eq!(rep.total_rows, 2);
+        assert_eq!(rep.agreement_rate, Some(0.5));
+        assert_eq!(rep.jev.hit_rate_1h, Some(1.0));
+        assert_eq!(rep.openai.hit_rate_1h, Some(0.5));
+        assert_eq!(rep.consensus_agreed.hit_rate_1h, Some(1.0));
+        assert_eq!(rep.jev.trap_precision_1h, Some(1.0));
+        assert!(rep.jev.brier_1h.unwrap() < rep.openai.brier_1h.unwrap());
+    }
+
+    #[test]
+    fn redacts_both_api_keys_from_errors() {
+        let msg = "failed auth with ts_secret_123 and sk_oai_999";
+        let clean = redact_secrets(msg, &["ts_secret_123", "sk_oai_999"]);
+        assert!(!clean.contains("ts_secret_123"));
+        assert!(!clean.contains("sk_oai_999"));
+    }
+}

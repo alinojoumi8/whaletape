@@ -1003,6 +1003,7 @@ pub(crate) async fn build_confluence_scan(state: &AppState, window_min: i64) -> 
             "activeSlicers": brief["slicers"].as_array().map_or(0, Vec::len),
             "bullishFactors": brief["confluence"]["bullishFactors"],
             "bearishFactors": brief["confluence"]["bearishFactors"],
+            "decision": state.decisions.latest_for(coin),
         }));
     }
     rows.sort_by(|a, b| {

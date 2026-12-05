@@ -13,6 +13,7 @@ mod alerts;
 mod announce;
 mod api;
 mod catalog;
+mod decisions;
 mod discord;
 mod dns;
 mod drives;
@@ -173,6 +174,25 @@ struct Cli {
     /// Minimum minutes between automated confluence alerts per coin (bypassed on bias flip).
     #[arg(long, env = "TRADOOR_CONFLUENCE_COOLDOWN_MIN", default_value_t = whale_alerts::default_cooldown_min())]
     confluence_cooldown_min: u64,
+    /// System-1 Decision API mode: shadow | gate | jev | openai | off (default shadow).
+    #[arg(long, env = "TRADOOR_DECISION_MODE", default_value = "shadow")]
+    decision_mode: String,
+    /// TypeSafe AI Jev API key, model & optional custom URL (never logged).
+    #[arg(long, env = "TRADOOR_JEV_API_KEY", default_value = "", hide_env_values = true)]
+    jev_api_key: String,
+    #[arg(long, env = "TRADOOR_JEV_MODEL", default_value = "")]
+    jev_model: String,
+    #[arg(long, env = "TRADOOR_JEV_URL", default_value = "")]
+    jev_url: String,
+    /// OpenAI Decisions API model override (default gpt-6-luna; reuses TRADOOR_OPENAI_API_KEY).
+    #[arg(long, env = "TRADOOR_OPENAI_DECISION_MODEL", default_value = "")]
+    openai_decision_model: String,
+    /// Minimum consensus alert_worthy probability (0..1) in active gate mode.
+    #[arg(long, env = "TRADOOR_DECISION_ALERT_MIN_P")]
+    decision_alert_min_p: Option<f64>,
+    /// Minimum consensus trap_risk probability (0..1) that triggers a trap warning alert.
+    #[arg(long, env = "TRADOOR_DECISION_TRAP_MIN_P")]
+    decision_trap_min_p: Option<f64>,
 }
 
 #[derive(Subcommand)]
@@ -374,6 +394,18 @@ async fn main() -> anyhow::Result<()> {
                 ollama_model: cli.ollama_model.clone(),
             };
             let llm = llm::LlmRouter::start(&llm_inputs, &doh)?;
+            let decision_inputs = decisions::DecisionEnvInputs {
+                mode: cli.decision_mode.clone(),
+                jev_key: env_or(&cli.jev_api_key, "JEV_API_KEY"),
+                jev_model: cli.jev_model.clone(),
+                jev_url: cli.jev_url.clone(),
+                openai_key: env_or(&cli.openai_api_key, "OPENAI_API_KEY"),
+                openai_model: cli.openai_decision_model.clone(),
+                openai_base_url: cli.openai_base_url.clone(),
+                alert_min_p: cli.decision_alert_min_p,
+                trap_min_p: cli.decision_trap_min_p,
+            };
+            let decisions = decisions::DecisionRouter::start(&decision_inputs, &doh)?;
             let confluence_alerts = whale_alerts::ConfluenceAlerts::new(cli.confluence_cooldown_min);
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let state = api::AppState {
@@ -385,6 +417,7 @@ async fn main() -> anyhow::Result<()> {
                 long_short,
                 funding,
                 llm,
+                decisions,
                 confluence_alerts,
                 telegram,
                 discord,

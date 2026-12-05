@@ -29,6 +29,7 @@ use tradoor_core::format::{format_price, format_turnover};
 use tradoor_store::now_ms;
 
 use crate::api::{owner, ApiError, ApiResult, AppState};
+use crate::decisions::{self, DecisionBundle, DecisionMode};
 use crate::limits::{self, AI_ASK, AI_GLOBAL};
 use crate::llm::{ChatTurn, LlmProvider};
 use crate::telegram;
@@ -90,6 +91,8 @@ pub struct ConfluenceAlertRecord {
     pub bearish_factors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ai_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DecisionBundle>,
     pub delivered_owners: usize,
 }
 
@@ -119,10 +122,13 @@ impl Default for TelegramChatState {
     }
 }
 
+const SUPPRESSED_DEBOUNCE_MS: i64 = 3 * 60_000;
+
 pub struct ConfluenceAlerts {
     cooldown_ms: i64,
     recent: Mutex<VecDeque<ConfluenceAlertRecord>>,
     last_fired: Mutex<HashMap<String, CooldownEntry>>,
+    last_suppressed: Mutex<HashMap<String, i64>>,
     tg_chats: Mutex<HashMap<i64, TelegramChatState>>,
 }
 
@@ -133,6 +139,7 @@ impl ConfluenceAlerts {
             cooldown_ms: (mins as i64) * 60_000,
             recent: Mutex::new(VecDeque::with_capacity(MAX_RECENT_ALERTS)),
             last_fired: Mutex::new(HashMap::new()),
+            last_suppressed: Mutex::new(HashMap::new()),
             tg_chats: Mutex::new(HashMap::new()),
         })
     }
@@ -201,14 +208,32 @@ impl ConfluenceAlerts {
         }
     }
 
-    fn check_and_mark(&self, coin: &str, bias: &str, score: i32, anomaly_count: usize, now: i64) -> bool {
-        let Ok(mut map) = self.last_fired.lock() else { return false };
-        let prev = map.get(coin);
-        if !should_fire_confluence(bias, score, anomaly_count, prev, now, self.cooldown_ms) {
-            return false;
+    fn should_evaluate(&self, coin: &str, bias: &str, score: i32, anomaly_count: usize, now: i64) -> bool {
+        if let Ok(sup) = self.last_suppressed.lock() {
+            if let Some(&t) = sup.get(coin) {
+                if now - t < SUPPRESSED_DEBOUNCE_MS {
+                    return false;
+                }
+            }
         }
-        map.insert(coin.to_string(), CooldownEntry { at: now, bias: bias.to_string(), score });
-        true
+        let Ok(map) = self.last_fired.lock() else { return false };
+        let prev = map.get(coin);
+        should_fire_confluence(bias, score, anomaly_count, prev, now, self.cooldown_ms)
+    }
+
+    fn mark_fired(&self, coin: &str, bias: &str, score: i32, now: i64) {
+        if let Ok(mut map) = self.last_fired.lock() {
+            map.insert(coin.to_string(), CooldownEntry { at: now, bias: bias.to_string(), score });
+        }
+        if let Ok(mut sup) = self.last_suppressed.lock() {
+            sup.remove(coin);
+        }
+    }
+
+    fn mark_suppressed(&self, coin: &str, now: i64) {
+        if let Ok(mut sup) = self.last_suppressed.lock() {
+            sup.insert(coin.to_string(), now);
+        }
     }
 }
 
@@ -257,6 +282,7 @@ fn fmt_alert_price(p: f64) -> String {
 }
 
 /// Format a crisp Telegram / Discord / Web Push confluence alert message.
+#[allow(clippy::too_many_arguments)]
 pub fn format_confluence_alert_text(
     coin: &str,
     price: Option<f64>,
@@ -265,6 +291,7 @@ pub fn format_confluence_alert_text(
     anomaly_count: usize,
     bull_factors: &[String],
     bear_factors: &[String],
+    decision_note: Option<&str>,
     ai_summary: Option<&str>,
     at: i64,
     utc_offset: i32,
@@ -283,6 +310,9 @@ pub fn format_confluence_alert_text(
         bias.to_uppercase()
     )];
     lines.push(format!("Mark: {px} · {}", telegram::stamp(at, utc_offset)));
+    if let Some(d_note) = decision_note.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(d_note.to_string());
+    }
     if !bull_factors.is_empty() {
         lines.push(String::new());
         lines.push("Bullish:".into());
@@ -305,7 +335,7 @@ pub fn format_confluence_alert_text(
     lines.join("\n")
 }
 
-/// Spawn the background event-driven confluence scanner task.
+/// Spawn the background event-driven confluence scanner, System-1 shadow sampler, and outcome grader.
 pub fn start(state: AppState) {
     tokio::spawn(async move {
         let mut shutdown = state.shutdown.clone();
@@ -316,12 +346,26 @@ pub fn start(state: AppState) {
         }
         let mut ticker = tokio::time::interval(SCAN_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tick_count: u64 = 0;
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
                     if let Err(e) = scan_once(&state).await {
                         tracing::debug!(error = %e, "confluence alert scan tick");
                     }
+                    // Grade realized +15m/+1h/+4h outcomes every 5 minutes.
+                    if tick_count % 5 == 0 {
+                        let n = decisions::grade_pending_outcomes(&state).await;
+                        if n > 0 {
+                            tracing::debug!(graded = n, "graded System-1 shadow decision outcomes");
+                        }
+                    }
+                    // Sample BTC/ETH/SOL baseline regimes every 10 minutes (including startup tick 0)
+                    // so calibration builds evenly across calm & volatile markets and `/scan` stays warm.
+                    if tick_count % 10 == 0 {
+                        decisions::sample_baseline_coins(&state).await;
+                    }
+                    tick_count = tick_count.wrapping_add(1);
                 }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
@@ -373,7 +417,7 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
         let anomaly_count = conf["anomalyCount"].as_u64().unwrap_or(0) as usize;
         let now = now_ms();
 
-        if !state.confluence_alerts.check_and_mark(&coin, bias, score, anomaly_count, now) {
+        if !state.confluence_alerts.should_evaluate(&coin, bias, score, anomaly_count, now) {
             continue;
         }
 
@@ -386,10 +430,40 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
             .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
             .unwrap_or_default();
         let price = brief["price"].as_f64();
+        let md = render_brief_markdown(&brief);
 
-        // Enrich with a short LLM interpretation when any provider is configured (auto-failover enabled).
+        // Tier-1 System-1 Decision Judge (Jev + OpenAI Decisions API in parallel).
+        let decision = state.decisions.evaluate(&coin, &md, None).await;
+        if let (Some(b), Some(px)) = (&decision, price) {
+            decisions::record_decision_eval(
+                &state.work,
+                &coin,
+                "alert_candidate",
+                px,
+                bias,
+                score,
+                anomaly_count,
+                b,
+            )
+            .await;
+            if !b.gate_passed {
+                state.confluence_alerts.mark_suppressed(&coin, now);
+                tracing::info!(
+                    coin = %coin,
+                    det_bias = bias,
+                    det_score = score,
+                    mode = b.mode,
+                    reason = %b.gate_reason,
+                    "confluence alert suppressed by System-1 decision gate"
+                );
+                continue;
+            }
+        }
+        state.confluence_alerts.mark_fired(&coin, bias, score, now);
+        let decision_note = decision.as_ref().map(decisions::format_alert_decision_lines);
+
+        // Tier-2 System-2 LLM narrator (only invoked after System-1 passes).
         let ai_summary = if state.llm.is_configured() {
-            let md = render_brief_markdown(&brief);
             let turns = [ChatTurn { role: "user".into(), content: md }];
             match state.llm.complete(None, ALERT_LLM_SYSTEM, &turns, 450).await {
                 Ok((_, _, text)) => Some(text),
@@ -410,6 +484,7 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
                 let b_str = bias.to_string();
                 let bull_c = bull.clone();
                 let bear_c = bear.clone();
+                let dec_c = decision_note.clone();
                 let ai_c = ai_summary.clone();
                 notify
                     .send_to_owner(own, move |offset| {
@@ -421,6 +496,7 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
                             anomaly_count,
                             &bull_c,
                             &bear_c,
+                            dec_c.as_deref(),
                             ai_c.as_deref(),
                             now,
                             offset,
@@ -439,6 +515,7 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
             anomalies = anomaly_count,
             delivered,
             ai = ai_summary.is_some(),
+            s1 = decision.is_some(),
             "confluence alert triggered"
         );
         state.confluence_alerts.record(ConfluenceAlertRecord {
@@ -452,6 +529,7 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
             bullish_factors: bull,
             bearish_factors: bear,
             ai_summary,
+            decision,
             delivered_owners: delivered,
         });
     }
@@ -518,6 +596,7 @@ pub async fn get_ai_status(State(state): State<AppState>, headers: HeaderMap) ->
         "confluenceAlertsActive": true,
         "cooldownMin": state.confluence_alerts.cooldown_min(),
         "recentAlertCount": state.confluence_alerts.recent_count(),
+        "decisions": state.decisions.status_json(),
     })))
 }
 
@@ -555,9 +634,12 @@ pub async fn post_test_confluence_alert(
     let bear: Vec<String> = conf["bearishFactors"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
     let now = now_ms();
 
+    let md = render_brief_markdown(&brief);
+    let decision = state.decisions.evaluate(&coin, &md, None).await;
+    let decision_note = decision.as_ref().map(decisions::format_alert_decision_lines);
+
     let preferred = body.provider.as_deref().and_then(LlmProvider::parse);
     let ai_summary = if state.llm.is_configured() {
-        let md = render_brief_markdown(&brief);
         state
             .llm
             .complete(preferred, ALERT_LLM_SYSTEM, &[ChatTurn { role: "user".into(), content: md }], 450)
@@ -576,6 +658,7 @@ pub async fn post_test_confluence_alert(
         anomaly_count,
         &bull,
         &bear,
+        decision_note.as_deref(),
         ai_summary.as_deref(),
         now,
         0,
@@ -589,6 +672,7 @@ pub async fn post_test_confluence_alert(
             let b_ref = bias.clone();
             let bull_c = bull.clone();
             let bear_c = bear.clone();
+            let dec_c = decision_note.clone();
             let ai_c = ai_summary.clone();
             notify
                 .send_to_owner(&own, move |offset| {
@@ -600,6 +684,7 @@ pub async fn post_test_confluence_alert(
                         anomaly_count,
                         &bull_c,
                         &bear_c,
+                        dec_c.as_deref(),
                         ai_c.as_deref(),
                         now,
                         offset,
@@ -618,6 +703,7 @@ pub async fn post_test_confluence_alert(
         "score": score,
         "anomalyCount": anomaly_count,
         "aiIncluded": ai_summary.is_some(),
+        "decision": decision,
         "preview": preview,
     })))
 }
@@ -1025,6 +1111,7 @@ fn telegram_help_text(state: &AppState, chat_provider: Option<LlmProvider>) -> S
          /scan [15m|1h|4h] — Rank all watched coins\n\
          /levels [COIN] — Whale VWAPs, walls, OI buildup & standing liq magnets\n\
          /watch [COIN] [250k|500k|1m|off] — View or edit alert coins\n\
+         /eval [24h|72h|test COIN|mode shadow|gate] — System-1 Jev vs OpenAI bake-off\n\
          /model [auto|claude|openai|openrouter|venice] — Switch AI model\n\
          /clear — Reset chat memory\n\
          /help — Show this menu\n\
@@ -1181,6 +1268,10 @@ pub fn format_telegram_brief(brief: &Value) -> String {
 }
 
 pub fn format_telegram_scan(scan: &Value) -> String {
+    format_telegram_scan_with_tags(scan, None)
+}
+
+fn format_telegram_scan_with_tags(scan: &Value, router: Option<&decisions::DecisionRouter>) -> String {
     let w_min = scan["windowMin"].as_i64().unwrap_or(15);
     let Some(rows) = scan["coins"].as_array() else {
         return "No tracked coins available yet.".to_string();
@@ -1204,6 +1295,9 @@ pub fn format_telegram_scan(scan: &Value) -> String {
             bias_icon(bias),
             bias.to_uppercase()
         ));
+        if let Some(bundle) = router.and_then(|r| r.latest_for(coin)) {
+            lines.push(format!("   ├ {}", decisions::format_scan_decision_tag(&bundle)));
+        }
         let top_factor = row["bullishFactors"]
             .as_array()
             .and_then(|a| a.first())
@@ -1219,7 +1313,7 @@ pub fn format_telegram_scan(scan: &Value) -> String {
         }
     }
     lines.push(String::new());
-    lines.push("Run /brief <COIN> or ask me about any coin above.".into());
+    lines.push("Run /brief <COIN>, /eval test <COIN>, or ask me about any coin above.".into());
     lines.join("\n")
 }
 
@@ -1465,6 +1559,138 @@ fn handle_telegram_model(state: &AppState, chat_id: i64, args: &str) -> String {
     format!("Switched this chat to {} ({}).", cfg.provider.label(), cfg.model)
 }
 
+async fn handle_telegram_eval(state: &AppState, chat_id: i64, default_coin: &str, args: &str) -> String {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    if let Some(first) = parts.first().map(|s| s.to_ascii_lowercase()) {
+        if first == "mode" {
+            let Some(next_raw) = parts.get(1) else {
+                return format!(
+                    "System-1 Decision Mode: {}\nSwitch with: /eval mode shadow | gate | jev | openai | off",
+                    state.decisions.mode().as_str().to_uppercase()
+                );
+            };
+            let Some(next_mode) = DecisionMode::parse(next_raw) else {
+                return "Unknown mode. Use: shadow, gate, jev, openai, or off.".to_string();
+            };
+            let active = state.decisions.set_mode(next_mode);
+            return format!(
+                "System-1 decision mode switched to {}.",
+                active.as_str().to_uppercase()
+            );
+        }
+        if first == "test" {
+            let tg_key = format!("tg:{chat_id}");
+            if !state.limits.take(AI_ASK, &tg_key) || !state.limits.take(AI_GLOBAL, "global") {
+                return "Rate limit reached — wait a few seconds and try again.".to_string();
+            }
+            if !state.decisions.is_configured() {
+                return "Neither TRADOOR_JEV_API_KEY nor TRADOOR_OPENAI_API_KEY is configured on this server.".to_string();
+            }
+            let raw_coin = parts.get(1).copied().unwrap_or(default_coin);
+            let sym = raw_coin.trim_start_matches('$').to_ascii_uppercase();
+            let coin = known_coin_alias(&sym).map_or(sym, str::to_string);
+            if !valid_coin(&coin) {
+                return "Invalid coin symbol. Example: /eval test BTC".to_string();
+            }
+            state.confluence_alerts.tg_chat_update(chat_id, |c| c.last_coin = coin.clone());
+            let brief = build_coin_brief(state, &coin, 15, true).await;
+            let md = render_brief_markdown(&brief);
+            let conf = &brief["confluence"];
+            let det_bias = conf["bias"].as_str().unwrap_or("neutral");
+            let det_score = conf["score"].as_i64().unwrap_or(0) as i32;
+            let det_anomalies = conf["anomalyCount"].as_u64().unwrap_or(0) as usize;
+            let px = brief["price"].as_f64();
+            let Some(bundle) = state.decisions.evaluate(&coin, &md, Some(DecisionMode::Shadow)).await else {
+                return format!("Both Jev and OpenAI Decisions failed for {coin} — check server logs.");
+            };
+            if let Some(p) = px {
+                decisions::record_decision_eval(
+                    &state.work,
+                    &coin,
+                    "manual",
+                    p,
+                    det_bias,
+                    det_score,
+                    det_anomalies,
+                    &bundle,
+                )
+                .await;
+            }
+            let px_str = px.map_or_else(|| "n/a".into(), fmt_alert_price);
+            let mut lines = vec![
+                format!("System-1 Live Bake-Off — {coin} (Mark {px_str})"),
+                format!("Deterministic: {} ({det_score:+}, {det_anomalies} sig)", det_bias.to_uppercase()),
+                String::new(),
+                decisions::format_alert_decision_lines(&bundle),
+            ];
+            if let Some(j) = &bundle.jev {
+                lines.push(format!(
+                    "• Jev ({}, {}ms): {} ({:.0}%) · Alert {:.0}% · Trap {:.0}% · Conv {:.2}/4 · B/S/W {:.0}/{:.0}/{:.0}%",
+                    j.model,
+                    j.latency_ms,
+                    decisions::humanize_archetype(&j.archetype),
+                    j.archetype_p * 100.0,
+                    j.alert_worthy * 100.0,
+                    j.trap_risk * 100.0,
+                    j.conviction,
+                    j.bull_p * 100.0,
+                    j.bear_p * 100.0,
+                    j.wait_p * 100.0,
+                ));
+            }
+            if let Some(o) = &bundle.openai {
+                lines.push(format!(
+                    "• OpenAI ({}, {}ms): {} ({:.0}%) · Alert {:.0}% · Trap {:.0}% · Conv {:.2}/4 · B/S/W {:.0}/{:.0}/{:.0}%",
+                    o.model,
+                    o.latency_ms,
+                    decisions::humanize_archetype(&o.archetype),
+                    o.archetype_p * 100.0,
+                    o.alert_worthy * 100.0,
+                    o.trap_risk * 100.0,
+                    o.conviction,
+                    o.bull_p * 100.0,
+                    o.bear_p * 100.0,
+                    o.wait_p * 100.0,
+                ));
+            }
+            lines.push(String::new());
+            lines.push("Logged to shadow calibration ledger (auto-grades at +15m, +1h, +4h).".into());
+            return lines.join("\n");
+        }
+    }
+
+    let hours = parts
+        .first()
+        .and_then(|t| {
+            let low = t.to_ascii_lowercase();
+            if let Some(d) = low.strip_suffix('d') {
+                d.parse::<i64>().ok().map(|v| v * 24)
+            } else if let Some(h) = low.strip_suffix('h') {
+                h.parse::<i64>().ok()
+            } else {
+                low.parse::<i64>().ok()
+            }
+        })
+        .unwrap_or(72)
+        .clamp(1, 24 * 30);
+
+    match decisions::load_eval_rows(&state.work, hours, None).await {
+        Ok(rows) => {
+            let rep = decisions::compute_eval_report(&rows, hours);
+            decisions::format_telegram_eval_report(
+                &rep,
+                state.decisions.mode(),
+                state.decisions.jev_configured(),
+                state.decisions.openai_configured(),
+            )
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "loading decision eval report for telegram");
+            "Could not load calibration report right now — try again in a moment.".to_string()
+        }
+    }
+}
+
 /// Handle an interactive message or slash command from a linked Telegram chat.
 pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, raw_text: &str) -> String {
     let text = raw_text.trim();
@@ -1482,13 +1708,14 @@ pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, r
             }
             "/model" | "/provider" => handle_telegram_model(state, chat_id, args),
             "/watch" | "/watches" => handle_telegram_watch(state, owner, args).await,
+            "/eval" | "/decisions" => handle_telegram_eval(state, chat_id, &snap.last_coin, args).await,
             "/scan" => {
                 let w_min = args
                     .split_whitespace()
                     .find_map(parse_window_min)
                     .unwrap_or(15);
                 let scan = build_confluence_scan(state, w_min).await;
-                format_telegram_scan(&scan)
+                format_telegram_scan_with_tags(&scan, Some(&state.decisions))
             }
             "/brief" => {
                 let (coin, w_min) = parse_coin_and_window_args(args, &snap.last_coin);
@@ -1657,6 +1884,7 @@ mod tests {
             3,
             &["Active TWAP buy on coinbase-spot".into()],
             &[],
+            Some("System-1: Spot Led Breakout · BULLISH (82% alert · 15% trap · 3.4/4) [2/2 Consensus]"),
             Some("• Spot buyers in control.\n• Short squeeze risk above 52k.\n• Invalidation below 50,800."),
             1_700_000_000_000,
             0,
@@ -1664,6 +1892,7 @@ mod tests {
         );
         assert!(txt.starts_with("[TEST] 🟢 WhaleTape Confluence — BTC · BULLISH (+5, 3 signals)"));
         assert!(txt.contains("51,250.50"));
+        assert!(txt.contains("System-1: Spot Led Breakout"));
         assert!(txt.contains("AI Read:"));
 
         let raw: Vec<ChatTurn> = (0..12)

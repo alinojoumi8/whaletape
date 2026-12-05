@@ -119,6 +119,7 @@ impl Telegram {
                 { "command": "scan", "description": "Rank all watched coins by confluence score" },
                 { "command": "levels", "description": "Whale VWAPs, walls, OI buildup & standing liq magnets" },
                 { "command": "watch", "description": "View or edit alert coins (e.g. /watch BTC 250k)" },
+                { "command": "eval", "description": "System-1 Jev vs OpenAI bake-off (/eval, /eval test BTC, /eval mode)" },
                 { "command": "model", "description": "View or switch AI provider (auto, claude, openai, venice)" },
                 { "command": "clear", "description": "Reset AI chat memory for this chat" },
                 { "command": "help", "description": "Show WhaleTape bot commands & examples" },
