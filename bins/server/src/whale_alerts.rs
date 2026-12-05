@@ -25,7 +25,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tradoor_core::format::format_price;
+use tradoor_core::format::{format_price, format_turnover};
 use tradoor_store::now_ms;
 
 use crate::api::{owner, ApiError, ApiResult, AppState};
@@ -33,13 +33,15 @@ use crate::limits::{self, AI_ASK, AI_GLOBAL};
 use crate::llm::{ChatTurn, LlmProvider};
 use crate::telegram;
 use crate::whale_brief::{build_coin_brief, build_confluence_scan, render_brief_markdown};
-use crate::whales::valid_coin;
+use crate::whales::{valid_coin, MAX_WATCHES_PER_OWNER, TELEGRAM_MAX_THRESHOLD, TELEGRAM_MIN_THRESHOLD};
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(60);
 const INITIAL_WARMUP: Duration = Duration::from_secs(20);
 const DEFAULT_COOLDOWN_MIN: u64 = 15;
 const MAX_RECENT_ALERTS: usize = 50;
 const MAX_HISTORY_TURNS: usize = 8;
+const MAX_TG_HISTORY_TURNS: usize = 6;
+const MAX_TG_CHATS: usize = 500;
 const MAX_TURN_CHARS: usize = 1200;
 const MAX_QUESTION_CHARS: usize = 1000;
 
@@ -62,6 +64,16 @@ Rules:\n\
 2. Cite exact figures and price levels from the live data; never fabricate numbers or macro news.\n\
 3. Explicitly call out conflicting signals (e.g., spot buying vs perp shorting, or [COVERAGE SHORT] depth warnings).\n\
 4. Frame trade ideas as conditional scenarios with concrete invalidation levels — never give financial advice.";
+
+const TELEGRAM_LLM_SYSTEM: &str = "\
+You are WhaleTape AI replying inside Telegram to a trader with live crypto orderflow telemetry attached. \
+Use ONLY the live WhaleTape brief (and optional multi-coin scan) provided with the message. \
+Rules:\n\
+1. Write clean, mobile-friendly PLAIN TEXT (no markdown syntax like **bold**, `code`, or ### headings). Use short lines and '• ' bullets.\n\
+2. Keep replies punchy (~100-180 words unless the trader asks for deep detail).\n\
+3. Cite exact live numbers and concrete bullish/bearish invalidation price levels from the data; never invent figures or macro news.\n\
+4. Explicitly flag signal conflicts (e.g. spot buying vs perp shorting, or [COVERAGE SHORT] book depth).\n\
+5. Frame setups as conditional scenarios with invalidations — never give financial advice.";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,10 +100,30 @@ pub struct CooldownEntry {
     pub score: i32,
 }
 
+#[derive(Clone, Debug)]
+struct TelegramChatState {
+    last_coin: String,
+    provider: Option<LlmProvider>,
+    history: Vec<ChatTurn>,
+    updated_at: i64,
+}
+
+impl Default for TelegramChatState {
+    fn default() -> Self {
+        Self {
+            last_coin: "BTC".to_string(),
+            provider: None,
+            history: Vec::new(),
+            updated_at: 0,
+        }
+    }
+}
+
 pub struct ConfluenceAlerts {
     cooldown_ms: i64,
     recent: Mutex<VecDeque<ConfluenceAlertRecord>>,
     last_fired: Mutex<HashMap<String, CooldownEntry>>,
+    tg_chats: Mutex<HashMap<i64, TelegramChatState>>,
 }
 
 impl ConfluenceAlerts {
@@ -101,7 +133,44 @@ impl ConfluenceAlerts {
             cooldown_ms: (mins as i64) * 60_000,
             recent: Mutex::new(VecDeque::with_capacity(MAX_RECENT_ALERTS)),
             last_fired: Mutex::new(HashMap::new()),
+            tg_chats: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn clear_telegram_chat(&self, chat_id: i64) {
+        if let Ok(mut map) = self.tg_chats.lock() {
+            if let Some(entry) = map.get_mut(&chat_id) {
+                entry.history.clear();
+                entry.updated_at = now_ms();
+            }
+        }
+    }
+
+    pub fn forget_telegram_chat(&self, chat_id: i64) {
+        if let Ok(mut map) = self.tg_chats.lock() {
+            map.remove(&chat_id);
+        }
+    }
+
+    fn tg_chat_snapshot(&self, chat_id: i64) -> TelegramChatState {
+        self.tg_chats
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&chat_id).cloned())
+            .unwrap_or_default()
+    }
+
+    fn tg_chat_update(&self, chat_id: i64, f: impl FnOnce(&mut TelegramChatState)) {
+        if let Ok(mut map) = self.tg_chats.lock() {
+            if !map.contains_key(&chat_id) && map.len() >= MAX_TG_CHATS {
+                if let Some(oldest) = map.iter().min_by_key(|(_, v)| v.updated_at).map(|(k, _)| *k) {
+                    map.remove(&oldest);
+                }
+            }
+            let entry = map.entry(chat_id).or_default();
+            f(entry);
+            entry.updated_at = now_ms();
+        }
     }
 
     pub fn cooldown_min(&self) -> u64 {
@@ -321,7 +390,7 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
         let ai_summary = if state.llm.is_configured() {
             let md = render_brief_markdown(&brief);
             let turns = [ChatTurn { role: "user".into(), content: md }];
-            match state.llm.complete(None, ALERT_LLM_SYSTEM, &turns, 240).await {
+            match state.llm.complete(None, ALERT_LLM_SYSTEM, &turns, 450).await {
                 Ok((_, _, text)) => Some(text),
                 Err(e) => {
                     tracing::warn!(coin = %coin, error = %e, "llm confluence alert summary failed; sending deterministic alert");
@@ -490,7 +559,7 @@ pub async fn post_test_confluence_alert(
         let md = render_brief_markdown(&brief);
         state
             .llm
-            .complete(preferred, ALERT_LLM_SYSTEM, &[ChatTurn { role: "user".into(), content: md }], 220)
+            .complete(preferred, ALERT_LLM_SYSTEM, &[ChatTurn { role: "user".into(), content: md }], 450)
             .await
             .ok()
             .map(|(_, _, text)| text)
@@ -700,6 +769,824 @@ pub fn default_cooldown_min() -> u64 {
     DEFAULT_COOLDOWN_MIN
 }
 
+// ---------------------------------------------------------------- Interactive Telegram AI & Commands
+
+/// Parse a leading Telegram slash command (stripping optional `@botname` mention).
+pub fn parse_command(text: &str) -> Option<(String, &str)> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let (head, rest) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+        None => (trimmed, ""),
+    };
+    let cmd = head.split_once('@').map_or(head, |(c, _)| c);
+    if cmd.len() <= 1 {
+        return None;
+    }
+    Some((cmd.to_ascii_lowercase(), rest))
+}
+
+/// Parse a compact timeframe token such as `5m`, `15m`, `1h`, `4h`, `24h`, `1d`.
+pub fn parse_window_min(token: &str) -> Option<i64> {
+    let clean = token
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_ascii_lowercase();
+    if clean == "1d" {
+        return Some(1_440);
+    }
+    if let Some(num) = clean.strip_suffix('m') {
+        let v: i64 = num.parse().ok()?;
+        return (1..=1_440).contains(&v).then_some(v);
+    }
+    if let Some(num) = clean.strip_suffix('h') {
+        let v: i64 = num.parse().ok()?;
+        return (1..=24).contains(&v).then_some(v * 60);
+    }
+    None
+}
+
+fn known_coin_alias(token: &str) -> Option<&'static str> {
+    match token {
+        "BTC" | "BITCOIN" => Some("BTC"),
+        "ETH" | "ETHEREUM" | "ETHER" => Some("ETH"),
+        "SOL" | "SOLANA" => Some("SOL"),
+        "HYPE" | "HYPERLIQUID" => Some("HYPE"),
+        "XRP" | "RIPPLE" => Some("XRP"),
+        "DOGE" | "DOGECOIN" => Some("DOGE"),
+        "SUI" => Some("SUI"),
+        "BNB" => Some("BNB"),
+        "AVAX" | "AVALANCHE" => Some("AVAX"),
+        "LINK" | "CHAINLINK" => Some("LINK"),
+        "ARB" | "ARBITRUM" => Some("ARB"),
+        "OP" | "OPTIMISM" => Some("OP"),
+        "ADA" | "CARDANO" => Some("ADA"),
+        "LTC" | "LITECOIN" => Some("LTC"),
+        "TON" | "TONCOIN" => Some("TON"),
+        "PEPE" => Some("PEPE"),
+        "WIF" => Some("WIF"),
+        "PAXG" | "GOLD" => Some("PAXG"),
+        "ENA" => Some("ENA"),
+        "AAVE" => Some("AAVE"),
+        "UNI" | "UNISWAP" => Some("UNI"),
+        "NEAR" => Some("NEAR"),
+        "APT" | "APTOS" => Some("APT"),
+        "TAO" | "BITTENSOR" => Some("TAO"),
+        "SEI" => Some("SEI"),
+        "INJ" => Some("INJ"),
+        "TIA" => Some("TIA"),
+        "WLD" => Some("WLD"),
+        "BONK" => Some("BONK"),
+        "FARTCOIN" => Some("FARTCOIN"),
+        "TRUMP" => Some("TRUMP"),
+        "PENGU" => Some("PENGU"),
+        "BERA" => Some("BERA"),
+        "ZEC" => Some("ZEC"),
+        "XMR" => Some("XMR"),
+        "BCH" => Some("BCH"),
+        "DOT" => Some("DOT"),
+        "FIL" => Some("FIL"),
+        "ATOM" => Some("ATOM"),
+        "TRX" => Some("TRX"),
+        _ => None,
+    }
+}
+
+/// Detect the coin and lookback window (in minutes) mentioned in a trader's message.
+pub fn detect_coin_and_window(text: &str, default_coin: &str) -> (String, i64) {
+    let mut detected_coin: Option<String> = None;
+    let mut detected_window: Option<i64> = None;
+
+    for raw in text.split_whitespace() {
+        if detected_window.is_none() {
+            if let Some(w) = parse_window_min(raw) {
+                detected_window = Some(w);
+                continue;
+            }
+        }
+        if detected_coin.is_none() {
+            // Explicit `$TICKER` takes priority and works for any valid coin symbol.
+            if let Some(after_dollar) = raw.strip_prefix('$') {
+                let sym = after_dollar
+                    .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                    .to_ascii_uppercase();
+                if let Some(known) = known_coin_alias(&sym) {
+                    detected_coin = Some(known.to_string());
+                    continue;
+                }
+                if valid_coin(&sym) && sym.chars().any(|c| c.is_ascii_alphabetic()) {
+                    detected_coin = Some(sym);
+                    continue;
+                }
+            }
+            let cleaned = raw
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_ascii_uppercase();
+            if let Some(known) = known_coin_alias(&cleaned) {
+                detected_coin = Some(known.to_string());
+            }
+        }
+    }
+
+    let coin = detected_coin.unwrap_or_else(|| {
+        let d = default_coin.trim().to_ascii_uppercase();
+        if valid_coin(&d) { d } else { "BTC".to_string() }
+    });
+    (coin, detected_window.unwrap_or(15))
+}
+
+/// Parse a USD threshold like `250k`, `$500K`, `1m`, `$1.5m`, or `100000`.
+pub fn parse_watch_threshold(raw: &str) -> Option<f64> {
+    let cleaned: String = raw
+        .trim()
+        .trim_start_matches('$')
+        .chars()
+        .filter(|c| *c != ',' && *c != '_')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let (num_str, mult) = if let Some(s) = cleaned.strip_suffix('k') {
+        (s, 1_000.0)
+    } else if let Some(s) = cleaned.strip_suffix('m') {
+        (s, 1_000_000.0)
+    } else if let Some(s) = cleaned.strip_suffix('b') {
+        (s, 1_000_000_000.0)
+    } else {
+        (cleaned.as_str(), 1.0)
+    };
+    let val: f64 = num_str.parse().ok()?;
+    let usd = val * mult;
+    (usd.is_finite() && (TELEGRAM_MIN_THRESHOLD..=TELEGRAM_MAX_THRESHOLD).contains(&usd)).then_some(usd)
+}
+
+/// Split a long Telegram reply into UTF-8-safe chunks `<= max_len` bytes, breaking cleanly on paragraphs/lines.
+pub fn split_telegram_chunks(text: &str, max_len: usize) -> Vec<String> {
+    let limit = max_len.max(64);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.len() <= limit {
+        return vec![trimmed.to_string()];
+    }
+
+    let mut out = Vec::new();
+    let mut rest = trimmed;
+    while rest.len() > limit {
+        let mut cut = limit;
+        while cut > 0 && !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let window = &rest[..cut];
+        let split_at = window
+            .rfind("\n\n")
+            .filter(|&i| i >= limit / 3)
+            .or_else(|| window.rfind('\n').filter(|&i| i >= limit / 4))
+            .or_else(|| window.rfind(' ').filter(|&i| i >= limit / 3))
+            .unwrap_or(cut);
+        let head = rest[..split_at].trim();
+        if !head.is_empty() {
+            out.push(head.to_string());
+        }
+        rest = rest[split_at..].trim_start();
+    }
+    if !rest.is_empty() {
+        out.push(rest.to_string());
+    }
+    out
+}
+
+fn bias_icon(bias: &str) -> &'static str {
+    match bias {
+        "bullish" => "🟢",
+        "bearish" => "🔴",
+        "conflicted" => "⚡",
+        _ => "⚪",
+    }
+}
+
+fn fmt_signed_usd(v: f64) -> String {
+    if v >= 0.0 {
+        format!("+${}", format_turnover(v))
+    } else {
+        format!("-${}", format_turnover(v.abs()))
+    }
+}
+
+fn wants_multi_coin_scan(question_lower: &str) -> bool {
+    const HINTS: [&str; 11] = [
+        "scan",
+        "all coins",
+        "compare",
+        "best setup",
+        "strongest",
+        "rank",
+        "overview",
+        "which coin",
+        "altcoins",
+        "alts",
+        "across coins",
+    ];
+    HINTS.iter().any(|h| question_lower.contains(h))
+}
+
+fn telegram_help_text(state: &AppState, chat_provider: Option<LlmProvider>) -> String {
+    let ai_line = if state.llm.is_configured() {
+        let mode = match chat_provider {
+            Some(p) => state
+                .llm
+                .get(p)
+                .map(|c| format!("{} ({})", c.provider.label(), c.model))
+                .unwrap_or_else(|| format!("{} (not configured — falling back to auto)", p.label())),
+            None => state
+                .llm
+                .default_config()
+                .map(|c| format!("Auto ({} · {})", c.provider.label(), c.model))
+                .unwrap_or_else(|| "Auto".to_string()),
+        };
+        format!("AI Engine: {mode}")
+    } else {
+        "AI Engine: Deterministic only (add an LLM API key in .env to enable AI Q&A)".to_string()
+    };
+
+    format!(
+        "WhaleTape Telegram Assistant\n\
+         {ai_line}\n\n\
+         Ask anything in plain English:\n\
+         • \"what is BTC doing?\"\n\
+         • \"ETH 1h squeeze risk and invalidation levels\"\n\
+         • \"scan all coins — where is the cleanest setup?\"\n\n\
+         Fast commands (instant, zero AI latency):\n\
+         /brief [COIN] [15m|1h|4h] — Live orderflow brief\n\
+         /scan [15m|1h|4h] — Rank all watched coins\n\
+         /levels [COIN] — Whale VWAPs, walls, icebergs & HL levels\n\
+         /watch [COIN] [250k|500k|1m|off] — View or edit alert coins\n\
+         /model [auto|claude|openai|openrouter|venice] — Switch AI model\n\
+         /clear — Reset chat memory\n\
+         /help — Show this menu\n\
+         /stop — Stop alerts & unlink this chat"
+    )
+}
+
+pub fn format_telegram_brief(brief: &Value) -> String {
+    let coin = brief["coin"].as_str().unwrap_or("BTC");
+    let w_min = brief["windowMin"].as_i64().unwrap_or(15);
+    let price = brief["price"].as_f64();
+    let conf = &brief["confluence"];
+    let bias = conf["bias"].as_str().unwrap_or("neutral");
+    let score = conf["score"].as_i64().unwrap_or(0);
+    let anomalies = conf["anomalyCount"].as_u64().unwrap_or(0);
+    let px = price.map_or_else(|| "n/a".to_string(), fmt_alert_price);
+
+    let mut lines = vec![
+        format!("{} {coin} {w_min}m Brief — {} ({score:+}, {anomalies} signals)", bias_icon(bias), bias.to_uppercase()),
+        format!("Mark: {px}"),
+    ];
+
+    // Whale Flow + Session Whale VWAPs
+    let flow = &brief["flow"];
+    if flow.is_object() {
+        let ws = flow["whaleSpot"]["netUsd"].as_f64().unwrap_or(0.0);
+        let wp = flow["whalePerp"]["netUsd"].as_f64().unwrap_or(0.0);
+        let ws_z = flow["whaleSpot"]["nonZeroZ"].as_f64();
+        let wp_z = flow["whalePerp"]["nonZeroZ"].as_f64();
+        let share = flow["whaleSharePct"].as_f64().unwrap_or(0.0);
+        let mut flow_line = format!(
+            "Whale Flow: Spot {}",
+            fmt_signed_usd(ws)
+        );
+        if let Some(z) = ws_z {
+            flow_line.push_str(&format!(" ({z:+.1}σ)"));
+        }
+        flow_line.push_str(&format!(" · Perp {}", fmt_signed_usd(wp)));
+        if let Some(z) = wp_z {
+            flow_line.push_str(&format!(" ({z:+.1}σ)"));
+        }
+        flow_line.push_str(&format!(" · Share {share:.0}%"));
+        lines.push(flow_line);
+
+        let vwap = &flow["whaleVwapSession"];
+        let buy_v = vwap["buyVwap"].as_f64().filter(|v| *v > 0.0);
+        let sell_v = vwap["sellVwap"].as_f64().filter(|v| *v > 0.0);
+        if buy_v.is_some() || sell_v.is_some() {
+            let b_str = buy_v.map_or_else(|| "n/a".into(), fmt_alert_price);
+            let s_str = sell_v.map_or_else(|| "n/a".into(), fmt_alert_price);
+            lines.push(format!("Session Whale VWAP: Buy {b_str} · Sell {s_str}"));
+        }
+    }
+
+    // OI NL/NS regime
+    let nlns = &brief["nlns"];
+    if let Some(regime) = nlns["regime"].as_str() {
+        let net_oi = nlns["netOiChangeUsd"].as_f64().unwrap_or(0.0);
+        let taker_pct = nlns["takerAttributedPct"].as_f64().unwrap_or(0.0);
+        lines.push(format!(
+            "OI Regime: {} (ΔOI {}, taker attr {:.0}%)",
+            regime.replace('_', " "),
+            fmt_signed_usd(net_oi),
+            taker_pct
+        ));
+    }
+
+    // ±1% depth
+    if let Some(bands) = brief["depth"]["bands"].as_array() {
+        if let Some(b1) = bands.iter().find(|b| b["bandBp"].as_f64() == Some(100.0)) {
+            let imb = b1["imbalance"].as_f64().unwrap_or(0.0) * 100.0;
+            let cov = b1["coverage"].as_str().unwrap_or("unknown");
+            let pct = b1["imbalancePctRank"]
+                .as_f64()
+                .map(|p| format!(", P{p:.0}"))
+                .unwrap_or_default();
+            let cov_note = if cov == "reaches_bounds" { "" } else { " [COVERAGE SHORT]" };
+            lines.push(format!("±1% Book: {imb:+.1}% imbalance{pct}{cov_note}"));
+        }
+    }
+
+    // Active slicers count
+    if let Some(slicers) = brief["slicers"].as_array().filter(|s| !s.is_empty()) {
+        lines.push(format!("Active TWAP Slicers: {}", slicers.len()));
+    }
+
+    // Bullish & Bearish factors
+    let bull: Vec<&str> = conf["bullishFactors"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let bear: Vec<&str> = conf["bearishFactors"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !bull.is_empty() {
+        lines.push(String::new());
+        lines.push("Bullish:".into());
+        for f in bull.iter().take(4) {
+            lines.push(format!("+ {f}"));
+        }
+    }
+    if !bear.is_empty() {
+        lines.push(String::new());
+        lines.push("Bearish:".into());
+        for f in bear.iter().take(4) {
+            lines.push(format!("- {f}"));
+        }
+    }
+
+    // Top 4 nearby levels
+    if let Some(levels) = conf["keyLevels"].as_array().filter(|l| !l.is_empty()) {
+        lines.push(String::new());
+        lines.push("Key Levels:".into());
+        for lvl in levels.iter().take(4) {
+            let p = lvl["price"].as_f64().map_or_else(|| "n/a".into(), fmt_alert_price);
+            let dist = lvl["distancePct"].as_f64().map(|d| format!(" ({d:+.2}%)")).unwrap_or_default();
+            let lbl = lvl["label"].as_str().unwrap_or("");
+            lines.push(format!("• {p}{dist} — {lbl}"));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push(format!("Tip: Reply with a question about {coin} or run /levels {coin}"));
+    lines.join("\n")
+}
+
+pub fn format_telegram_scan(scan: &Value) -> String {
+    let w_min = scan["windowMin"].as_i64().unwrap_or(15);
+    let Some(rows) = scan["coins"].as_array() else {
+        return "No tracked coins available yet.".to_string();
+    };
+    if rows.is_empty() {
+        return "No tracked coins available yet.".to_string();
+    }
+
+    let mut lines = vec![format!("WhaleTape Confluence Scan ({w_min}m)"), String::new()];
+    for row in rows.iter().take(12) {
+        let coin = row["coin"].as_str().unwrap_or("?");
+        let bias = row["bias"].as_str().unwrap_or("neutral");
+        let score = row["score"].as_i64().unwrap_or(0);
+        let anomalies = row["anomalyCount"].as_u64().unwrap_or(0);
+        let px = row["price"].as_f64().map_or_else(|| "n/a".into(), fmt_alert_price);
+        let regime = row["regime"].as_str().unwrap_or("mixed").replace('_', " ");
+        let slicers = row["activeSlicers"].as_u64().unwrap_or(0);
+        let slicer_note = if slicers > 0 { format!(" · {slicers} TWAP") } else { String::new() };
+        lines.push(format!(
+            "{} {coin} · {} ({score:+}, {anomalies} sig) · {px} · {regime}{slicer_note}",
+            bias_icon(bias),
+            bias.to_uppercase()
+        ));
+        let top_factor = row["bullishFactors"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .or_else(|| {
+                row["bearishFactors"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+            });
+        if let Some(f) = top_factor {
+            lines.push(format!("   └ {f}"));
+        }
+    }
+    lines.push(String::new());
+    lines.push("Run /brief <COIN> or ask me about any coin above.".into());
+    lines.join("\n")
+}
+
+pub fn format_telegram_levels(brief: &Value) -> String {
+    let coin = brief["coin"].as_str().unwrap_or("BTC");
+    let px = brief["price"].as_f64().map_or_else(|| "n/a".into(), fmt_alert_price);
+    let mut lines = vec![format!("{coin} Structural Levels (Mark: {px})"), String::new()];
+
+    let Some(levels) = brief["confluence"]["keyLevels"].as_array() else {
+        lines.push("No structural whale levels captured yet — check again in a minute.".into());
+        return lines.join("\n");
+    };
+    if levels.is_empty() {
+        lines.push("No structural whale levels captured yet — check again in a minute.".into());
+        return lines.join("\n");
+    }
+
+    let mut sorted: Vec<&Value> = levels.iter().collect();
+    sorted.sort_by(|a, b| {
+        let da = a["distancePct"].as_f64().map(f64::abs).unwrap_or(999.0);
+        let db = b["distancePct"].as_f64().map(f64::abs).unwrap_or(999.0);
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    for lvl in sorted.into_iter().take(12) {
+        let p = lvl["price"].as_f64().map_or_else(|| "n/a".into(), fmt_alert_price);
+        let side = lvl["side"].as_str().unwrap_or("");
+        let side_tag = match side {
+            "buy" | "long" => "🟢",
+            "sell" | "short" => "🔴",
+            _ => "⚪",
+        };
+        let dist = lvl["distancePct"]
+            .as_f64()
+            .map(|d| format!(" ({d:+.2}%)"))
+            .unwrap_or_default();
+        let lbl = lvl["label"].as_str().unwrap_or("");
+        lines.push(format!("{side_tag} {p}{dist} — {lbl}"));
+    }
+    lines.join("\n")
+}
+
+async fn handle_telegram_watch(state: &AppState, owner: &str, args: &str) -> String {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    if parts.is_empty() {
+        let Ok(client) = state.work.get().await else {
+            return "Could not reach the database right now — try again in a moment.".to_string();
+        };
+        let Ok(rows) = client
+            .query(
+                "SELECT coin, threshold_usd, notify FROM whale_watch WHERE owner = $1 ORDER BY coin",
+                &[&owner],
+            )
+            .await
+        else {
+            return "Could not read your watch list right now.".to_string();
+        };
+        if rows.is_empty() {
+            return "No whale alert coins are watched yet.\n\n\
+                    Examples:\n\
+                    /watch BTC 250k\n\
+                    /watch ETH 500k\n\
+                    /watch SOL on"
+                .to_string();
+        }
+        let mut lines = vec!["Your Whale Alert Watches:".to_string(), String::new()];
+        for r in rows {
+            let coin: String = r.get(0);
+            let usd: f64 = r.get(1);
+            let notify: bool = r.get(2);
+            let icon = if notify { "🔔" } else { "🔕" };
+            lines.push(format!("{icon} {coin} — ≥${} (alerts {})", format_turnover(usd), if notify { "ON" } else { "OFF" }));
+        }
+        lines.push(String::new());
+        lines.push("Edit with /watch <COIN> <250k|500k|1m|off>".into());
+        return lines.join("\n");
+    }
+
+    let raw_coin = parts[0].trim_start_matches('$').to_ascii_uppercase();
+    let coin = known_coin_alias(&raw_coin).map_or(raw_coin, str::to_string);
+    if !valid_coin(&coin) {
+        return "Invalid coin symbol. Example: /watch BTC 250k or /watch SOL off".to_string();
+    }
+    if !state.catalog.lists_coin(&coin).await {
+        return format!("Unlisted coin: {coin}. Check the ticker and try again.");
+    }
+
+    let mut notify = true;
+    let mut threshold = 250_000.0;
+    if let Some(arg) = parts.get(1) {
+        let low = arg.to_ascii_lowercase();
+        match low.as_str() {
+            "off" | "stop" | "remove" | "delete" | "mute" | "disable" => notify = false,
+            "on" | "enable" | "add" => notify = true,
+            _ => match parse_watch_threshold(arg) {
+                Some(usd) => {
+                    notify = true;
+                    threshold = usd;
+                }
+                None => {
+                    return format!(
+                        "Could not parse '{arg}'. Use on, off, or a USD threshold ≥${} (e.g. /watch {coin} 250k or /watch {coin} 1m).",
+                        format_turnover(TELEGRAM_MIN_THRESHOLD)
+                    );
+                }
+            },
+        }
+    }
+
+    let Ok(mut client) = state.work.get().await else {
+        return "Could not reach the database right now — try again in a moment.".to_string();
+    };
+    let Ok(tx) = client.transaction().await else {
+        return "Could not update your watch list right now.".to_string();
+    };
+    if tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&owner]).await.is_err() {
+        return "Could not lock watch list update — try again.".to_string();
+    }
+    if notify {
+        let Ok(row) = tx
+            .query_one(
+                "SELECT COUNT(*) FILTER (WHERE coin <> $2 AND notify = TRUE) FROM whale_watch WHERE owner = $1",
+                &[&owner, &coin],
+            )
+            .await
+        else {
+            return "Could not check current watches — try again.".to_string();
+        };
+        let other: i64 = row.get(0);
+        if other >= MAX_WATCHES_PER_OWNER {
+            return format!(
+                "Watch limit reached (max {MAX_WATCHES_PER_OWNER} coins). Disable one first, e.g. /watch <COIN> off."
+            );
+        }
+        let now = now_ms();
+        if tx
+            .execute(
+                "INSERT INTO whale_watch (owner, coin, threshold_usd, notify, updated_at) VALUES ($1, $2, $3, TRUE, $4)
+                 ON CONFLICT (owner, coin) DO UPDATE SET threshold_usd = EXCLUDED.threshold_usd, notify = TRUE, updated_at = EXCLUDED.updated_at",
+                &[&owner, &coin, &threshold, &now],
+            )
+            .await
+            .is_err()
+        {
+            return "Could not save watch — try again.".to_string();
+        }
+    } else if tx
+        .execute("DELETE FROM whale_watch WHERE owner = $1 AND coin = $2", &[&owner, &coin])
+        .await
+        .is_err()
+    {
+        return "Could not remove watch — try again.".to_string();
+    }
+    if tx.commit().await.is_err() {
+        return "Could not commit watch change — try again.".to_string();
+    }
+
+    if let Some(whales) = state.whales.clone() {
+        let _ = whales.refresh_watches().await;
+        tokio::spawn(async move {
+            whales.sync_markets().await;
+        });
+    }
+
+    if notify {
+        format!(
+            "🔔 Watching {coin} (≥${}). Automated confluence & whale alerts for {coin} will arrive here.",
+            format_turnover(threshold)
+        )
+    } else {
+        format!("🔕 Stopped watching {coin}. You will no longer receive {coin} whale/confluence alerts here.")
+    }
+}
+
+fn handle_telegram_model(state: &AppState, chat_id: i64, args: &str) -> String {
+    let statuses = state.llm.provider_statuses();
+    let default_id = state.llm.default_config().map(|c| c.provider.as_str());
+    let configured: Vec<String> = statuses
+        .iter()
+        .filter(|s| s.configured)
+        .map(|s| {
+            let def_tag = if default_id == Some(s.id) { " [default]" } else { "" };
+            format!("• {} ({}) — {}{def_tag}", s.id, s.label, s.model)
+        })
+        .collect();
+
+    let arg = args.split_whitespace().next().unwrap_or("").trim();
+    if arg.is_empty() {
+        let current = state.confluence_alerts.tg_chat_snapshot(chat_id).provider;
+        let active = match current {
+            Some(p) => match state.llm.get(p) {
+                Some(c) => format!("{} ({})", c.provider.label(), c.model),
+                None => format!("{} (not configured — using Auto)", p.label()),
+            },
+            None => state
+                .llm
+                .default_config()
+                .map(|c| format!("Auto → {} ({})", c.provider.label(), c.model))
+                .unwrap_or_else(|| "None configured".to_string()),
+        };
+        let mut lines = vec![format!("Active AI Model: {active}"), String::new()];
+        if configured.is_empty() {
+            lines.push("No LLM providers are configured on this server yet.".into());
+        } else {
+            lines.push("Configured providers:".into());
+            lines.extend(configured);
+            lines.push(String::new());
+            lines.push("Switch with /model auto, /model claude, /model openai, /model venice, etc.".into());
+        }
+        return lines.join("\n");
+    }
+
+    if arg.eq_ignore_ascii_case("auto") || arg.eq_ignore_ascii_case("default") {
+        state.confluence_alerts.tg_chat_update(chat_id, |c| c.provider = None);
+        let def = state
+            .llm
+            .default_config()
+            .map(|c| format!("{} ({})", c.provider.label(), c.model))
+            .unwrap_or_else(|| "auto-failover".to_string());
+        return format!("Switched to Auto mode (default: {def}, automatic failover enabled).");
+    }
+
+    let Some(p) = LlmProvider::parse(arg) else {
+        return format!(
+            "Unknown provider '{arg}'. Valid options: auto, claude, openai, openrouter, venice, gemini, ollama."
+        );
+    };
+    let Some(cfg) = state.llm.get(p) else {
+        let ready = if configured.is_empty() {
+            "None configured yet.".to_string()
+        } else {
+            format!("Configured providers:\n{}", configured.join("\n"))
+        };
+        return format!("{} is not configured on this server.\n\n{ready}", p.label());
+    };
+
+    state.confluence_alerts.tg_chat_update(chat_id, |c| c.provider = Some(p));
+    format!("Switched this chat to {} ({}).", cfg.provider.label(), cfg.model)
+}
+
+/// Handle an interactive message or slash command from a linked Telegram chat.
+pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, raw_text: &str) -> String {
+    let text = raw_text.trim();
+    if text.is_empty() {
+        return telegram_help_text(state, state.confluence_alerts.tg_chat_snapshot(chat_id).provider);
+    }
+
+    if let Some((cmd, args)) = parse_command(text) {
+        let snap = state.confluence_alerts.tg_chat_snapshot(chat_id);
+        return match cmd.as_str() {
+            "/help" | "/start" => telegram_help_text(state, snap.provider),
+            "/clear" | "/reset" => {
+                state.confluence_alerts.clear_telegram_chat(chat_id);
+                "Cleared AI conversation history for this chat.".to_string()
+            }
+            "/model" | "/provider" => handle_telegram_model(state, chat_id, args),
+            "/watch" | "/watches" => handle_telegram_watch(state, owner, args).await,
+            "/scan" => {
+                let w_min = args
+                    .split_whitespace()
+                    .find_map(parse_window_min)
+                    .unwrap_or(15);
+                let scan = build_confluence_scan(state, w_min).await;
+                format_telegram_scan(&scan)
+            }
+            "/brief" => {
+                let (coin, w_min) = parse_coin_and_window_args(args, &snap.last_coin);
+                if !valid_coin(&coin) {
+                    return "Invalid coin symbol. Example: /brief BTC 15m".to_string();
+                }
+                state.confluence_alerts.tg_chat_update(chat_id, |c| c.last_coin = coin.clone());
+                let brief = build_coin_brief(state, &coin, w_min, true).await;
+                format_telegram_brief(&brief)
+            }
+            "/levels" => {
+                let (coin, _) = parse_coin_and_window_args(args, &snap.last_coin);
+                if !valid_coin(&coin) {
+                    return "Invalid coin symbol. Example: /levels BTC".to_string();
+                }
+                state.confluence_alerts.tg_chat_update(chat_id, |c| c.last_coin = coin.clone());
+                let brief = build_coin_brief(state, &coin, 15, false).await;
+                format_telegram_levels(&brief)
+            }
+            _ => format!("Unknown command '{cmd}'. Send /help to see available commands, or ask a question in plain text."),
+        };
+    }
+
+    // Freeform AI Q&A — rate-limited per chat + global ceiling.
+    let tg_key = format!("tg:{chat_id}");
+    if !state.limits.take(AI_ASK, &tg_key) || !state.limits.take(AI_GLOBAL, "global") {
+        return "Rate limit reached — wait a few seconds and try again (or use instant commands like /brief, /scan, /levels).".to_string();
+    }
+
+    let question: String = text.chars().take(MAX_QUESTION_CHARS).collect();
+    let snap = state.confluence_alerts.tg_chat_snapshot(chat_id);
+    let (coin, w_min) = detect_coin_and_window(&question, &snap.last_coin);
+    state.confluence_alerts.tg_chat_update(chat_id, |c| c.last_coin = coin.clone());
+
+    let brief = build_coin_brief(state, &coin, w_min, true).await;
+    let brief_md = render_brief_markdown(&brief);
+    let conf = &brief["confluence"];
+    let bias = conf["bias"].as_str().unwrap_or("neutral");
+    let score = conf["score"].as_i64().unwrap_or(0);
+    let anomalies = conf["anomalyCount"].as_u64().unwrap_or(0);
+
+    if !state.llm.is_configured() {
+        return format!(
+            "{}\n\n(No LLM API key is configured on this server yet — showing live deterministic brief.)",
+            format_telegram_brief(&brief)
+        );
+    }
+
+    let mut context_block = brief_md;
+    let q_low = question.to_ascii_lowercase();
+    if wants_multi_coin_scan(&q_low) {
+        let scan = build_confluence_scan(state, w_min).await;
+        if let Some(arr) = scan["coins"].as_array() {
+            context_block.push_str("\n## Multi-Coin Confluence Scan\n");
+            for row in arr.iter().take(10) {
+                context_block.push_str(&format!(
+                    "- **{}**: `{}` (score `{:+}`, `{}` signals, regime `{}`)\n",
+                    row["coin"].as_str().unwrap_or("?"),
+                    row["bias"].as_str().unwrap_or("neutral").to_uppercase(),
+                    row["score"].as_i64().unwrap_or(0),
+                    row["anomalyCount"].as_u64().unwrap_or(0),
+                    row["regime"].as_str().unwrap_or("mixed"),
+                ));
+            }
+        }
+    }
+
+    let mut turns = snap.history;
+    turns.push(ChatTurn {
+        role: "user".into(),
+        content: format!("Live WhaleTape Context:\n{context_block}\n\nTrader Question: {question}"),
+    });
+
+    let preferred = snap.provider.filter(|p| state.llm.get(*p).is_some());
+    match state.llm.complete(preferred, TELEGRAM_LLM_SYSTEM, &turns, 750).await {
+        Ok((_, used_model, answer)) => {
+            let trimmed_ans = answer.trim().to_string();
+            state.confluence_alerts.tg_chat_update(chat_id, |c| {
+                c.history.push(ChatTurn {
+                    role: "user".into(),
+                    content: question.chars().take(MAX_TURN_CHARS).collect(),
+                });
+                c.history.push(ChatTurn {
+                    role: "assistant".into(),
+                    content: trimmed_ans.chars().take(MAX_TURN_CHARS).collect(),
+                });
+                if c.history.len() > MAX_TG_HISTORY_TURNS {
+                    let drop_n = c.history.len() - MAX_TG_HISTORY_TURNS;
+                    c.history.drain(..drop_n);
+                }
+            });
+            format!(
+                "{trimmed_ans}\n\n— {coin} {w_min}m · {} ({score:+}, {anomalies} sig) · {used_model}",
+                bias.to_uppercase()
+            )
+        }
+        Err(e) => {
+            tracing::warn!(chat = chat_id, coin = %coin, error = %e, "telegram AI chat failed");
+            format!(
+                "AI provider error — falling back to live {coin} brief:\n\n{}",
+                format_telegram_brief(&brief)
+            )
+        }
+    }
+}
+
+fn parse_coin_and_window_args(args: &str, default_coin: &str) -> (String, i64) {
+    let mut coin: Option<String> = None;
+    let mut w_min: Option<i64> = None;
+    for tok in args.split_whitespace() {
+        if w_min.is_none() {
+            if let Some(w) = parse_window_min(tok) {
+                w_min = Some(w);
+                continue;
+            }
+        }
+        if coin.is_none() {
+            let sym = tok
+                .trim_start_matches('$')
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_ascii_uppercase();
+            if !sym.is_empty() {
+                coin = Some(known_coin_alias(&sym).map_or(sym, str::to_string));
+            }
+        }
+    }
+    (
+        coin.unwrap_or_else(|| default_coin.to_string()),
+        w_min.unwrap_or(15),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,5 +1638,94 @@ mod tests {
         let clean = sanitize_history(&raw);
         assert_eq!(clean.len(), MAX_HISTORY_TURNS);
         assert_eq!(clean[0].content, "msg 4");
+    }
+
+    #[test]
+    fn telegram_command_coin_window_and_threshold_parsing() {
+        assert_eq!(
+            parse_command("/brief@marketintelligenceos_bot ETH 1h"),
+            Some(("/brief".to_string(), "ETH 1h"))
+        );
+        assert_eq!(parse_command("/SCAN"), Some(("/scan".to_string(), "")));
+        assert_eq!(parse_command("what is BTC doing?"), None);
+
+        assert_eq!(detect_coin_and_window("what is ethereum doing on 4h?", "BTC"), ("ETH".into(), 240));
+        assert_eq!(detect_coin_and_window("check $HYPE 1h squeeze risk", "BTC"), ("HYPE".into(), 60));
+        assert_eq!(detect_coin_and_window("is there a short squeeze right now?", "SOL"), ("SOL".into(), 15));
+        assert_eq!(detect_coin_and_window("check $CUSTOMCOIN 30m", "BTC"), ("CUSTOMCOIN".into(), 30));
+
+        assert_eq!(parse_watch_threshold("250k"), Some(250_000.0));
+        assert_eq!(parse_watch_threshold("$1.5M"), Some(1_500_000.0));
+        assert_eq!(parse_watch_threshold("100,000"), Some(100_000.0));
+        assert_eq!(parse_watch_threshold("50k"), None, "below $100k floor");
+        assert_eq!(parse_watch_threshold("abc"), None);
+    }
+
+    #[test]
+    fn splits_long_telegram_messages_cleanly_at_boundaries() {
+        let para = "Line with unicode 🟢 BTC 68,500.00\n".repeat(12);
+        let long = format!("{para}\n\n{para}\n\n{para}");
+        let chunks = split_telegram_chunks(&long, 300);
+        assert!(chunks.len() >= 3);
+        for c in &chunks {
+            assert!(c.len() <= 300);
+            assert!(!c.is_empty());
+        }
+        assert_eq!(split_telegram_chunks("short msg", 3500), vec!["short msg"]);
+    }
+
+    #[test]
+    fn formats_telegram_brief_scan_and_levels() {
+        let brief = json!({
+            "coin": "BTC",
+            "windowMin": 15,
+            "price": 68500.25,
+            "confluence": {
+                "bias": "bullish",
+                "score": 4,
+                "anomalyCount": 3,
+                "bullishFactors": ["Whale Spot CVD anomaly (+2.5σ)"],
+                "bearishFactors": [],
+                "keyLevels": [
+                    { "price": 68200.0, "side": "buy", "kind": "whale_buy_vwap", "usd": 12000000.0, "distancePct": -0.44, "label": "Session Whale Buy VWAP ($12M bought)" },
+                    { "price": 69100.0, "side": "sell", "kind": "wall", "usd": 4500000.0, "distancePct": 0.88, "label": "Ask wall $4.5M" }
+                ]
+            },
+            "flow": {
+                "whaleSpot": { "netUsd": 2_400_000.0, "nonZeroZ": 2.5 },
+                "whalePerp": { "netUsd": -500_000.0, "nonZeroZ": -0.7 },
+                "whaleSharePct": 41.2,
+                "whaleVwapSession": { "buyVwap": 68200.0, "sellVwap": 68800.0 }
+            },
+            "nlns": { "regime": "short_covering", "netOiChangeUsd": -1_800_000.0, "takerAttributedPct": 82.0 },
+            "depth": { "bands": [{ "bandBp": 100.0, "imbalance": 0.22, "coverage": "reaches_bounds", "imbalancePctRank": 91.0 }] },
+            "slicers": [{ "venue": "coinbase-spot" }]
+        });
+        let b_txt = format_telegram_brief(&brief);
+        assert!(b_txt.contains("🟢 BTC 15m Brief — BULLISH (+4, 3 signals)"));
+        assert!(b_txt.contains("Session Whale VWAP: Buy 68,200.00 · Sell 68,800.00"));
+        assert!(b_txt.contains("Active TWAP Slicers: 1"));
+
+        let l_txt = format_telegram_levels(&brief);
+        assert!(l_txt.contains("BTC Structural Levels (Mark: 68,500.25)"));
+        assert!(l_txt.contains("68,200.00 (-0.44%)"));
+
+        let scan = json!({
+            "windowMin": 15,
+            "coins": [{
+                "coin": "BTC",
+                "price": 68500.25,
+                "bias": "bullish",
+                "score": 4,
+                "anomalyCount": 3,
+                "regime": "short_covering",
+                "activeSlicers": 1,
+                "bullishFactors": ["Whale Spot CVD anomaly (+2.5σ)"],
+                "bearishFactors": []
+            }]
+        });
+        let s_txt = format_telegram_scan(&scan);
+        assert!(s_txt.contains("WhaleTape Confluence Scan (15m)"));
+        assert!(s_txt.contains("🟢 BTC · BULLISH (+4, 3 sig)"));
     }
 }

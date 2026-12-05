@@ -11,7 +11,7 @@
 //! nothing has to be reachable from the internet for this to work, on a VPS or
 //! on a laptop. The token is read from the environment and never logged.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -70,6 +70,8 @@ pub struct Telegram {
     sessions: Arc<crate::session::Sessions>,
     /// The bot's @name, for the link Settings opens. Read once it answers.
     bot: RwLock<Option<String>>,
+    /// Wired once `AppState` is constructed so linked chats can run interactive AI & commands.
+    app: OnceLock<AppState>,
     out: mpsc::Sender<(i64, String, Option<i32>)>,
 }
 
@@ -77,7 +79,7 @@ impl Telegram {
     pub fn start(pool: deadpool_postgres::Pool, token: String, doh: &Arc<Doh>, sessions: Arc<crate::session::Sessions>) -> anyhow::Result<Arc<Self>> {
         let http = reqwest::Client::builder().dns_resolver(doh.resolver()).timeout(Duration::from_secs(POLL_SECS + 15)).build()?;
         let (out, rx) = mpsc::channel(QUEUE);
-        let telegram = Arc::new(Self { http, token, pool, sessions, bot: RwLock::new(None), out });
+        let telegram = Arc::new(Self { http, token, pool, sessions, bot: RwLock::new(None), app: OnceLock::new(), out });
         tokio::spawn(send_queued(telegram.clone(), rx));
         tokio::spawn(sweep(telegram.clone()));
         tokio::spawn(poll(telegram.clone()));
@@ -85,8 +87,49 @@ impl Telegram {
         Ok(telegram)
     }
 
+    pub fn attach_app(&self, state: AppState) {
+        let _ = self.app.set(state);
+    }
+
     pub fn bot(&self) -> Option<String> {
         self.bot.read().ok().and_then(|b| b.clone())
+    }
+
+    /// Show Telegram's native "typing..." indicator while computing an AI response.
+    pub async fn send_typing(&self, chat_id: i64) {
+        if let Err(e) = self.call("sendChatAction", json!({ "chat_id": chat_id, "action": "typing" })).await {
+            tracing::debug!(chat = chat_id, error = %e, "sending telegram typing indicator");
+        }
+    }
+
+    /// Split long replies cleanly under `MAX_TEXT` and enqueue them for paced delivery.
+    pub fn enqueue_text(&self, chat_id: i64, text: String) {
+        for chunk in crate::whale_alerts::split_telegram_chunks(&text, MAX_TEXT) {
+            if self.out.try_send((chat_id, chunk, None)).is_err() {
+                tracing::warn!(chat = chat_id, "telegram queue full, reply dropped");
+            }
+        }
+    }
+
+    /// Register WhaleTape's interactive slash commands in Telegram's native `/` menu.
+    async fn register_commands(&self) {
+        let body = json!({
+            "commands": [
+                { "command": "brief", "description": "Live whale microstructure brief (e.g. /brief BTC 15m)" },
+                { "command": "scan", "description": "Rank all watched coins by confluence score" },
+                { "command": "levels", "description": "Nearby Whale VWAPs, walls, icebergs & HL levels" },
+                { "command": "watch", "description": "View or edit alert coins (e.g. /watch BTC 250k)" },
+                { "command": "model", "description": "View or switch AI provider (auto, claude, openai, venice)" },
+                { "command": "clear", "description": "Reset AI chat memory for this chat" },
+                { "command": "help", "description": "Show WhaleTape bot commands & examples" },
+                { "command": "stop", "description": "Stop alerts and unlink this chat" },
+                { "command": "signout", "description": "Sign out every browser on your account" },
+            ]
+        });
+        match self.call("setMyCommands", body).await {
+            Ok(_) => tracing::info!("telegram bot slash commands registered"),
+            Err(e) => tracing::warn!(error = %e, "registering telegram bot commands"),
+        }
     }
 
     /// One Telegram method. The token is in the path, so an error from here is
@@ -371,6 +414,7 @@ async fn poll(telegram: Arc<Telegram>) {
                     if let Ok(mut bot) = telegram.bot.write() {
                         *bot = Some(name);
                     }
+                    telegram.register_commands().await;
                 }
                 Err(e) => {
                     if !quiet {
@@ -408,13 +452,50 @@ async fn poll(telegram: Arc<Telegram>) {
     }
 }
 
-/// What the bot says back, if anything. It takes a link code, for alerts, or
-/// a sign-in code, which it asks the reader to confirm.
-async fn handle(telegram: &Telegram, update: &Incoming) -> Option<String> {
-    if update.text.starts_with("/signout") {
+/// Strip an `@botusername` mention from a group message if present (case-insensitive).
+fn strip_bot_mention(text: &str, bot_username: Option<&str>) -> Option<String> {
+    let bot = bot_username?.trim();
+    if bot.is_empty() {
+        return None;
+    }
+    let needle = format!("@{}", bot.to_ascii_lowercase());
+    let low = text.to_ascii_lowercase();
+    let idx = low.find(&needle)?;
+    let end = idx + needle.len();
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..idx]);
+    out.push_str(&text[end..]);
+    Some(out.trim().to_string())
+}
+
+async fn linked_owner(pool: &deadpool_postgres::Pool, chat_id: i64) -> Option<String> {
+    let client = pool.get().await.ok()?;
+    let row = client
+        .query_opt(
+            "SELECT owner FROM telegram_chat WHERE chat_id = $1 ORDER BY linked_at DESC LIMIT 1",
+            &[&chat_id],
+        )
+        .await
+        .ok()??;
+    Some(row.get(0))
+}
+
+/// What the bot says back, if anything. Handles link/sign-in codes, `/stop`,
+/// `/signout`, and — for linked chats — spawns non-blocking interactive
+/// WhaleTape AI & slash-command replies.
+async fn handle(telegram: &Arc<Telegram>, update: &Incoming) -> Option<String> {
+    let trimmed = update.text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cmd = crate::whale_alerts::parse_command(trimmed).map(|(c, _)| c);
+    if cmd.as_deref() == Some("/signout") {
         return Some(sign_out_everywhere(telegram, update).await);
     }
-    if update.text.starts_with("/stop") {
+    if cmd.as_deref() == Some("/stop") {
+        if let Some(app) = telegram.app.get() {
+            app.confluence_alerts.forget_telegram_chat(update.chat_id);
+        }
         return Some(match forget(&telegram.pool, update.chat_id).await {
             Ok(0) => "This chat was not receiving alerts.".to_string(),
             Ok(_) => "Stopped. This chat will not receive alerts again until you link it from tradoor.".to_string(),
@@ -424,20 +505,48 @@ async fn handle(telegram: &Telegram, update: &Incoming) -> Option<String> {
             }
         });
     }
-    let Some(code) = start_code(&update.text) else {
-        return Some("Open Settings in tradoor: Sign in with Telegram keeps your drawings and layout with this account, and Connect Telegram sends your alerts here.".to_string());
-    };
-    if let Some(code) = code.strip_prefix(account::START_PREFIX) {
-        return ask_to_sign_in(telegram, update, code).await;
-    }
-    Some(match claim(&telegram.pool, code, update).await {
-        Ok(true) => "Linked. Your tradoor alerts will arrive here. Send /stop to end it.".to_string(),
-        Ok(false) => "That link has expired or was already used. Press Connect Telegram in tradoor again.".to_string(),
-        Err(e) => {
-            tracing::warn!(error = %e, "linking a chat");
-            "Something went wrong here; try the link again in a moment.".to_string()
+    if let Some(code) = start_code(trimmed) {
+        if let Some(code) = code.strip_prefix(account::START_PREFIX) {
+            return ask_to_sign_in(telegram, update, code).await;
         }
-    })
+        return Some(match claim(&telegram.pool, code, update).await {
+            Ok(true) => "Linked. Your WhaleTape alerts will arrive here.\n\nYou can also chat with me anytime — ask about any coin (e.g. \"what is BTC doing?\") or send /help for commands. Send /stop to unlink.".to_string(),
+            Ok(false) => "That link has expired or was already used. Press Connect Telegram in tradoor again.".to_string(),
+            Err(e) => {
+                tracing::warn!(error = %e, "linking a chat");
+                "Something went wrong here; try the link again in a moment.".to_string()
+            }
+        });
+    }
+
+    // Linked chats get two-way WhaleTape AI Q&A and instant slash commands.
+    if let Some(owner) = linked_owner(&telegram.pool, update.chat_id).await {
+        let prompt = if update.private || trimmed.starts_with('/') {
+            trimmed.to_string()
+        } else if let Some(stripped) = strip_bot_mention(trimmed, telegram.bot().as_deref()) {
+            stripped
+        } else {
+            // In a linked group chat, ignore ambient chatter not addressed to the bot.
+            return None;
+        };
+
+        let Some(app) = telegram.app.get().cloned() else {
+            return Some("WhaleTape is still starting up — try again in a second.".to_string());
+        };
+        let tg = telegram.clone();
+        let chat_id = update.chat_id;
+        tokio::spawn(async move {
+            tg.send_typing(chat_id).await;
+            let reply = crate::whale_alerts::handle_telegram_chat(&app, chat_id, &owner, &prompt).await;
+            tg.enqueue_text(chat_id, reply);
+        });
+        return None;
+    }
+
+    if update.private || cmd.as_deref() == Some("/start") {
+        return Some("Open Settings in tradoor: Sign in with Telegram keeps your drawings and layout with this account, and Connect Telegram sends your alerts here.".to_string());
+    }
+    None
 }
 
 /// `/signout`: every browser signed in to the reader's account is signed out —
@@ -932,5 +1041,17 @@ mod tests {
     fn the_token_never_reaches_a_log_line() {
         let token = "123456:AAHsecret";
         assert_eq!(strip_token(&format!("error sending request for url (https://api.telegram.org/bot{token}/getMe)"), token), "error sending request for url (https://api.telegram.org/bot…/getMe)");
+    }
+
+    #[test]
+    fn group_bot_mention_is_stripped_case_insensitively() {
+        assert_eq!(
+            strip_bot_mention("@MarketIntelligenceOS_Bot what is BTC doing?", Some("marketintelligenceos_bot")),
+            Some("what is BTC doing?".to_string())
+        );
+        assert_eq!(
+            strip_bot_mention("hey everyone", Some("marketintelligenceos_bot")),
+            None
+        );
     }
 }

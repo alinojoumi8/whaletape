@@ -402,6 +402,9 @@ async fn main() -> anyhow::Result<()> {
                 messenger,
                 shutdown: shutdown_rx,
             };
+            if let Some(tg) = &state.telegram {
+                tg.attach_app(state.clone());
+            }
             whale_alerts::start(state.clone());
             let app = api::router(state, cli.data_dir.clone(), cli.web_dir.clone());
             let listener = tokio::net::TcpListener::bind(cli.bind).await.with_context(|| format!("binding {}", cli.bind))?;
