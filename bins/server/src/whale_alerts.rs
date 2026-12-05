@@ -356,6 +356,11 @@ pub fn start(state: AppState) {
                     if let Err(e) = scan_once(&state).await {
                         tracing::debug!(error = %e, "confluence alert scan tick");
                     }
+                    // Mark-to-market open shadow paper trades every minute for tight stop/2R/3R tracking.
+                    let closed_paper = crate::paper_trades::update_open_paper_trades(&state).await;
+                    if closed_paper > 0 {
+                        tracing::debug!(closed = closed_paper, "closed shadow paper trades on exit/expiry");
+                    }
                     // Grade realized +15m/+1h/+4h outcomes every 5 minutes.
                     if tick_count % 5 == 0 {
                         let n = decisions::grade_pending_outcomes(&state).await;
@@ -464,6 +469,21 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
         }
         state.confluence_alerts.mark_fired(&coin, bias, score, now);
 
+        // Phase 5.3: Auto-open shadow paper trade on high-conviction consensus directional alerts.
+        let opened_paper = if let (Some(b), Some(px)) = (&decision, price) {
+            crate::paper_trades::maybe_open_from_alert(
+                &state.work,
+                &coin,
+                px,
+                &brief,
+                b,
+                state.decisions.alert_min_p(),
+            )
+            .await
+        } else {
+            None
+        };
+
         // Tier-1.5 Multimodal 3h Heatmap Structure Check (OpenAI gpt-6-luna, BTC/ETH/SOL substantive alerts).
         let run_visual = state.decisions.openai_configured()
             && crate::heatmap::market_for_coin(&coin).is_some()
@@ -471,10 +491,13 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
                 .as_ref()
                 .is_none_or(|b| b.consensus.alert_worthy >= 0.45 || b.consensus.trap_risk >= 0.65)
                 || score.abs() >= 3);
-        let visual = if run_visual {
-            maybe_run_visual_check(state, &coin, &brief, &md).await
+        let (visual, visual_png) = if run_visual {
+            match maybe_run_visual_check_with_png(state, &coin, &brief, &md).await {
+                Some((v, png)) => (Some(v), Some(png)),
+                None => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
 
         let mut note_parts = Vec::new();
@@ -483,6 +506,17 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
         }
         if let Some(ref v) = visual {
             note_parts.push(decisions::format_visual_line(v));
+        }
+        if let Some(ref pt) = opened_paper {
+            note_parts.push(format!(
+                "Paper Trade: {} @ {} · Stop {} ({:.2}%, {}) · 2R {}",
+                pt.side.to_uppercase(),
+                fmt_alert_price(pt.entry_price),
+                fmt_alert_price(pt.stop_price),
+                pt.risk_pct,
+                pt.stop_reason,
+                fmt_alert_price(pt.target_2r),
+            ));
         }
         let decision_note = (!note_parts.is_empty()).then(|| note_parts.join("\n"));
 
@@ -533,6 +567,17 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
                     })
                     .await;
                 delivered += 1;
+            }
+        }
+        if let (Some(v), Some(png), Some(tg)) = (&visual, &visual_png, &state.telegram) {
+            let px_str = price.map_or_else(|| "n/a".into(), fmt_alert_price);
+            let caption = format!(
+                "{coin} 3h Orderbook Heatmap (Mark {px_str})\n{}",
+                decisions::format_visual_line(v),
+            );
+            let fname = format!("{}_heatmap_3h.png", coin.to_ascii_lowercase());
+            for own in &recipients {
+                tg.send_photo_to_owner(own, &fname, png, &caption).await;
             }
         }
 
@@ -1172,7 +1217,8 @@ fn telegram_help_text(state: &AppState, chat_provider: Option<LlmProvider>) -> S
          /levels [COIN] — Whale VWAPs, walls, OI buildup & standing liq magnets\n\
          /watch [COIN] [250k|500k|1m|off] — View or edit alert coins\n\
          /eval [24h|72h|test COIN|mode shadow|gate] — System-1 scorecard & bake-off (alias: /stats)\n\
-         /visual [BTC|ETH|SOL] — Multimodal 3h heatmap sweep & structure check\n\
+         /paper [7d|30d|COIN] — Shadow paper-trade R-multiple scorecard & open positions\n\
+         /visual [BTC|ETH|SOL] — 3h heatmap PNG photo + multimodal sweep & structure check\n\
          /model [auto|claude|openai|openrouter|venice] — Switch AI model\n\
          /clear — Reset chat memory\n\
          /help — Show this menu\n\
@@ -1808,17 +1854,61 @@ fn choose_routed_hint(state: &AppState, route: Option<&ChatRoute>) -> Option<Llm
     None
 }
 
+async fn maybe_run_visual_check_with_png(
+    state: &AppState,
+    coin: &str,
+    brief: &Value,
+    brief_md: &str,
+) -> Option<(VisualVerdict, Vec<u8>)> {
+    if !state.decisions.openai_configured() || crate::heatmap::market_for_coin(coin).is_none() {
+        return None;
+    }
+    let (png, cols) = heatmap_vision::build_coin_heatmap_png(state, coin, brief, 180).await?;
+    let v = state.decisions.verify_heatmap_visual(brief_md, &png, cols).await?;
+    Some((v, png))
+}
+
 async fn maybe_run_visual_check(
     state: &AppState,
     coin: &str,
     brief: &Value,
     brief_md: &str,
 ) -> Option<VisualVerdict> {
-    if !state.decisions.openai_configured() || crate::heatmap::market_for_coin(coin).is_none() {
-        return None;
+    maybe_run_visual_check_with_png(state, coin, brief, brief_md)
+        .await
+        .map(|(v, _)| v)
+}
+
+async fn handle_telegram_paper(state: &AppState, args: &str) -> String {
+    let mut hours: i64 = 168;
+    let mut coin: Option<String> = None;
+    for raw in args.split_whitespace() {
+        let low = raw.to_ascii_lowercase();
+        if let Some(d) = low.strip_suffix('d').and_then(|s| s.parse::<i64>().ok()) {
+            hours = d * 24;
+            continue;
+        }
+        if let Some(h) = low.strip_suffix('h').and_then(|s| s.parse::<i64>().ok()) {
+            hours = h;
+            continue;
+        }
+        let sym = raw.trim_start_matches('$').to_ascii_uppercase();
+        let resolved = known_coin_alias(&sym).map_or(sym, str::to_string);
+        if valid_coin(&resolved) {
+            coin = Some(resolved);
+        }
     }
-    let (png, cols) = heatmap_vision::build_coin_heatmap_png(state, coin, brief, 180).await?;
-    state.decisions.verify_heatmap_visual(brief_md, &png, cols).await
+    let hours = hours.clamp(1, 24 * 90);
+    match crate::paper_trades::load_paper_trades(&state.work, hours, coin.as_deref()).await {
+        Ok(rows) => {
+            let rep = crate::paper_trades::compute_paper_report(&rows, hours);
+            crate::paper_trades::format_telegram_paper_report(&rep, &rows)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "loading paper trade report for telegram");
+            "Could not load paper-trade tracker right now — try again in a moment.".to_string()
+        }
+    }
 }
 
 async fn handle_telegram_visual(state: &AppState, chat_id: i64, default_coin: &str, args: &str) -> String {
@@ -1849,7 +1939,7 @@ async fn handle_telegram_visual(state: &AppState, chat_id: i64, default_coin: &s
     let bias = conf["bias"].as_str().unwrap_or("neutral");
     let score = conf["score"].as_i64().unwrap_or(0);
     let px = brief["price"].as_f64().map_or_else(|| "n/a".into(), fmt_alert_price);
-    format!(
+    let caption = format!(
         "3h Heatmap Visual Check — {coin} (Mark {px})\n\
          Deterministic: {} ({score:+})\n\n\
          {}\n\
@@ -1868,7 +1958,15 @@ async fn handle_telegram_visual(state: &AppState, chat_id: i64, default_coin: &s
         (png.len() + 512) / 1024,
         v.latency_ms,
         v.model,
-    )
+    );
+    if let Some(tg) = &state.telegram {
+        let fname = format!("{}_heatmap_3h.png", coin.to_ascii_lowercase());
+        match tg.send_photo(chat_id, &fname, &png, &caption).await {
+            Ok(_) => return String::new(),
+            Err(e) => tracing::warn!(chat = chat_id, coin = %coin, error = %e, "telegram /visual photo upload failed; falling back to text"),
+        }
+    }
+    caption
 }
 
 /// Handle an interactive message or slash command from a linked Telegram chat.
@@ -1889,6 +1987,7 @@ pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, r
             "/model" | "/provider" => handle_telegram_model(state, chat_id, args),
             "/watch" | "/watches" => handle_telegram_watch(state, owner, args).await,
             "/eval" | "/decisions" | "/stats" => handle_telegram_eval(state, chat_id, &snap.last_coin, args).await,
+            "/paper" | "/pnl" => handle_telegram_paper(state, args).await,
             "/visual" | "/heatmap" => handle_telegram_visual(state, chat_id, &snap.last_coin, args).await,
             "/scan" => {
                 let w_min = args

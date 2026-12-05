@@ -47,6 +47,7 @@ pub const MAX_CLEAR_HOURS: i32 = 47;
 /// How often messages whose time is up are taken back.
 const SWEEP: Duration = Duration::from_secs(60);
 const MAX_TEXT: usize = 3500;
+const MAX_PHOTO_CAPTION_CHARS: usize = 1000;
 
 pub struct Chat {
     pub chat_id: i64,
@@ -121,6 +122,7 @@ impl Telegram {
                 { "command": "watch", "description": "View or edit alert coins (e.g. /watch BTC 250k)" },
                 { "command": "eval", "description": "System-1 scorecard & bake-off (/eval, /eval test BTC, /eval mode)" },
                 { "command": "stats", "description": "Calibration scorecard (hit rate, Brier, MFE/MAE)" },
+                { "command": "paper", "description": "Shadow paper-trade R-multiple scorecard & open positions" },
                 { "command": "visual", "description": "Multimodal 3h heatmap sweep & structure check (BTC/ETH/SOL)" },
                 { "command": "model", "description": "View or switch AI provider (auto, claude, openai, venice)" },
                 { "command": "clear", "description": "Reset AI chat memory for this chat" },
@@ -150,6 +152,62 @@ impl Telegram {
             anyhow::bail!("{method}: {}", body["description"].as_str().unwrap_or("Telegram refused it"));
         }
         Ok(body["result"].clone())
+    }
+
+    /// Upload a PNG photo with an optional caption directly to one Telegram chat using
+    /// `multipart/form-data` (zero extra crate dependencies; never logs the bot token).
+    pub async fn send_photo(&self, chat_id: i64, filename: &str, png_bytes: &[u8], caption: &str) -> anyhow::Result<i64> {
+        let boundary = format!("----WhaleTapeBoundary{}", fresh_code());
+        let payload = build_multipart_photo(chat_id, caption, filename, png_bytes, &boundary);
+        let url = format!("https://api.telegram.org/bot{}/sendPhoto", self.token);
+        let res = self
+            .http
+            .post(url)
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(payload)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("sendPhoto: {}", strip_token(&e.to_string(), &self.token)))?;
+        let body: Value = serde_json::from_slice(&res.bytes().await?)?;
+        if let Some(wait) = body["parameters"]["retry_after"].as_u64() {
+            tracing::warn!(method = "sendPhoto", wait, "telegram asks to slow down");
+            sleep(Duration::from_secs(wait.min(60))).await;
+        }
+        if body["ok"] != true {
+            anyhow::bail!("sendPhoto: {}", body["description"].as_str().unwrap_or("Telegram refused it"));
+        }
+        if let Err(e) = count_sent(&self.pool).await {
+            tracing::warn!(error = %e, "counting a photo sent");
+        }
+        Ok(body["result"]["message_id"].as_i64().unwrap_or(0))
+    }
+
+    /// Send a PNG photo with caption to every unmuted Telegram chat linked to `owner`.
+    pub async fn send_photo_to_owner(&self, owner: &str, filename: &str, png_bytes: &[u8], caption: &str) -> bool {
+        let chats = match self.chats(owner).await {
+            Ok(chats) => chats,
+            Err(e) => {
+                tracing::warn!(error = %e.1, "reading chats for photo alert");
+                return false;
+            }
+        };
+        let mut sent_any = false;
+        for chat in chats.into_iter().filter(|c| !c.muted) {
+            match self.send_photo(chat.chat_id, filename, png_bytes, caption).await {
+                Ok(message_id) => {
+                    sent_any = true;
+                    if let Some(hours) = chat.clear_after_hours.filter(|_| message_id > 0) {
+                        let clear_at = now_ms() + i64::from(hours.clamp(1, MAX_CLEAR_HOURS)) * 3_600_000;
+                        if let Err(e) = remember(&self.pool, chat.chat_id, message_id, clear_at).await {
+                            tracing::warn!(chat = chat.chat_id, error = %e, "keeping a photo message to clear");
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(chat = chat.chat_id, error = %e, "sending a telegram photo"),
+            }
+            sleep(SEND_GAP).await;
+        }
+        sent_any
     }
 
     /// A code for this browser, and the link that hands it to the bot.
@@ -222,6 +280,40 @@ async fn mint_code(pool: &deadpool_postgres::Pool, owner: &str, offset: i32, zon
 /// Never let the token reach a log line, whatever an error says.
 fn strip_token(message: &str, token: &str) -> String {
     message.replace(token, "…")
+}
+
+fn truncate_caption(caption: &str, max_chars: usize) -> String {
+    let trimmed = caption.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Build an RFC 7578 `multipart/form-data` payload for Telegram `sendPhoto`.
+pub fn build_multipart_photo(chat_id: i64, caption: &str, filename: &str, png_bytes: &[u8], boundary: &str) -> Vec<u8> {
+    let safe_name: String = filename
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    let safe_name = if safe_name.is_empty() { "heatmap.png".to_string() } else { safe_name };
+    let cap = truncate_caption(caption, MAX_PHOTO_CAPTION_CHARS);
+    let mut out = Vec::with_capacity(png_bytes.len() + cap.len() + 320);
+    out.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n").as_bytes());
+    if !cap.is_empty() {
+        out.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{cap}\r\n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"{safe_name}\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(png_bytes);
+    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    out
 }
 
 pub fn fresh_code() -> String {
@@ -1056,5 +1148,20 @@ mod tests {
             strip_bot_mention("hey everyone", Some("marketintelligenceos_bot")),
             None
         );
+    }
+
+    #[test]
+    fn multipart_photo_encodes_fields_caption_limit_and_png_bytes() {
+        let png = b"\x89PNG\r\n\x1a\nfake-image-bytes";
+        let long_cap = format!("🟢 {}", "α".repeat(1100));
+        let body = build_multipart_photo(12345, &long_cap, "btc heatmap\".png", png, "BOUND123");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("--BOUND123\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n12345\r\n"));
+        assert!(text.contains("Content-Disposition: form-data; name=\"photo\"; filename=\"btc_heatmap_.png\"\r\nContent-Type: image/png\r\n\r\n"));
+        assert!(text.ends_with("\r\n--BOUND123--\r\n"));
+        assert!(body.windows(png.len()).any(|w| w == png));
+        let cap = truncate_caption(&long_cap, MAX_PHOTO_CAPTION_CHARS);
+        assert_eq!(cap.chars().count(), MAX_PHOTO_CAPTION_CHARS);
+        assert!(cap.ends_with('…'));
     }
 }

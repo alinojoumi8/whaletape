@@ -6,12 +6,12 @@
 //! - **OpenAI Decisions API** (`POST https://api.openai.com/v1/decisions`, default `gpt-6-luna`)
 //!
 //! Supports 5 operating modes (runtime-switchable via Telegram `/eval mode` or HTTP API):
-//! - `shadow` (default): calls both configured models in parallel, logs calibrated probabilities
+//! - `gate` (default): calls both models in parallel (with automatic failover) and suppresses low-quality
+//!   alerts when `consensus_alert_p < alert_min_p` and `consensus_trap_p < trap_min_p` (or on
+//!   direct `bullish` vs `bearish` model opposition or `wait` consensus unless `trap_risk >= trap_min_p`).
+//! - `shadow`: calls both configured models in parallel, logs calibrated probabilities
 //!   into Postgres (`whale_decision_eval`), attaches System-1 telemetry to alerts & `/scan`,
 //!   and never suppresses alerts while collecting calibration data.
-//! - `gate`: calls both models in parallel (with automatic failover) and suppresses low-quality
-//!   alerts when `consensus_alert_p < alert_min_p` and `consensus_trap_p < trap_min_p` (or on
-//!   direct `bullish` vs `bearish` model opposition unless `trap_risk >= trap_min_p`).
 //! - `jev`: active gate using Jev primary (failover to OpenAI on error).
 //! - `openai`: active gate using OpenAI Decisions primary (failover to Jev on error).
 //! - `off`: disabled.
@@ -333,7 +333,7 @@ impl DecisionRouter {
         let mode = if !configured {
             DecisionMode::Off
         } else {
-            DecisionMode::parse(&inp.mode).unwrap_or(DecisionMode::Shadow)
+            DecisionMode::parse(&inp.mode).unwrap_or(DecisionMode::Gate)
         };
         let alert_min_p = inp.alert_min_p.unwrap_or(DEFAULT_ALERT_MIN_P).clamp(0.05, 0.99);
         let trap_min_p = inp.trap_min_p.unwrap_or(DEFAULT_TRAP_MIN_P).clamp(0.05, 0.99);
@@ -384,7 +384,11 @@ impl DecisionRouter {
         if !self.is_configured() {
             return DecisionMode::Off;
         }
-        self.mode.read().map(|m| *m).unwrap_or(DecisionMode::Shadow)
+        self.mode.read().map(|m| *m).unwrap_or(DecisionMode::Gate)
+    }
+
+    pub fn alert_min_p(&self) -> f64 {
+        self.alert_min_p
     }
 
     pub fn set_mode(&self, next: DecisionMode) -> DecisionMode {
@@ -2195,6 +2199,7 @@ pub async fn get_eval(State(state): State<AppState>, Query(q): Query<EvalQuery>)
     }
     let rows = load_eval_rows(&state.pool, hours, coin.as_deref()).await?;
     let report = compute_eval_report(&rows, hours);
+    let paper = crate::paper_trades::compact_summary_json(&state.pool, hours, coin.as_deref()).await;
     let recent: Vec<Value> = rows
         .iter()
         .take(20)
@@ -2235,6 +2240,7 @@ pub async fn get_eval(State(state): State<AppState>, Query(q): Query<EvalQuery>)
         "now": now_ms(),
         "status": state.decisions.status_json(),
         "report": report,
+        "paper": paper,
         "recent": recent,
     })))
 }

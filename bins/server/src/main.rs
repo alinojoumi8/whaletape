@@ -40,6 +40,7 @@ mod messenger;
 mod notify;
 mod liquidations;
 mod open_interest;
+mod paper_trades;
 mod presence;
 mod push;
 mod scripts;
@@ -175,8 +176,8 @@ struct Cli {
     /// Minimum minutes between automated confluence alerts per coin (bypassed on bias flip).
     #[arg(long, env = "TRADOOR_CONFLUENCE_COOLDOWN_MIN", default_value_t = whale_alerts::default_cooldown_min())]
     confluence_cooldown_min: u64,
-    /// System-1 Decision API mode: shadow | gate | jev | openai | off (default shadow).
-    #[arg(long, env = "TRADOOR_DECISION_MODE", default_value = "shadow")]
+    /// System-1 Decision API mode: gate | shadow | jev | openai | off (default gate).
+    #[arg(long, env = "TRADOOR_DECISION_MODE", default_value = "gate")]
     decision_mode: String,
     /// TypeSafe AI Jev API key, model & optional custom URL (never logged).
     #[arg(long, env = "TRADOOR_JEV_API_KEY", default_value = "", hide_env_values = true)]

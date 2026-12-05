@@ -437,10 +437,35 @@ export interface DecisionEvalRecentRow {
   maePct?: number | null;
 }
 
+export interface PaperTradeSummary {
+  report: {
+    totalTrades: number;
+    openCount: number;
+    closedCount: number;
+    wins: number;
+    losses: number;
+    winRate?: number | null;
+    totalR: number;
+    expectancyR?: number | null;
+    profitFactor?: number | null;
+    maxDrawdownR: number;
+  };
+  open: Array<{
+    coin: string;
+    side: string;
+    entryPrice: number;
+    stopPrice: number;
+    target2r: number;
+    riskPct: number;
+    stopReason: string;
+  }>;
+}
+
 export interface DecisionEvalResponse {
   now: number;
   status: DecisionRouterStatus;
   report: DecisionEvalReport;
+  paper?: PaperTradeSummary | null;
   recent: DecisionEvalRecentRow[];
 }
 

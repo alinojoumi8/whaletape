@@ -13,7 +13,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tradoor_store::DataDir;
 
-use crate::{account, alerts, catalog::Catalog, decisions, discord, drawings, econ, favourites, flow, footprint, footprint_history, funding, heatmap, heatmap_vision, indices, journal, limits, liquidations, llm, long_short, notify, open_interest, push, relay, seconds, session, signals, telegram, training, whale_alerts, whale_brief, whale_hyperliquid, whales, workspaces};
+use crate::{account, alerts, catalog::Catalog, decisions, discord, drawings, econ, favourites, flow, footprint, footprint_history, funding, heatmap, heatmap_vision, indices, journal, limits, liquidations, llm, long_short, notify, open_interest, paper_trades, push, relay, seconds, session, signals, telegram, training, whale_alerts, whale_brief, whale_hyperliquid, whales, workspaces};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -234,6 +234,7 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/whales/decisions/eval", get(decisions::get_eval))
         .route("/whales/decisions/test", axum::routing::post(decisions::post_test))
         .route("/whales/decisions/mode", axum::routing::patch(decisions::patch_mode))
+        .route("/whales/paper-trades", get(paper_trades::get_paper_trades))
         .route("/whales/visual/heatmap.png", get(heatmap_vision::get_heatmap_png))
         .route("/whales/visual/verify", axum::routing::post(decisions::post_visual_verify))
         .route("/whales/positions", get(whale_positions))

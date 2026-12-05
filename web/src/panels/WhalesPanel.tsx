@@ -1485,7 +1485,7 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
                       <select
                         class="wh-ai-select"
                         aria-label="Decision gate mode"
-                        value={evalSnap()?.status.mode ?? aiStatus()?.decisions?.mode ?? 'shadow'}
+                        value={evalSnap()?.status.mode ?? aiStatus()?.decisions?.mode ?? 'gate'}
                         onChange={(e) => void handleChangeDecisionMode(e.currentTarget.value as DecisionMode)}
                       >
                         <For each={DECISION_MODES}>
@@ -1569,6 +1569,39 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
                                 </For>
                               </tbody>
                             </table>
+                            <Show when={evalSnap()?.paper}>
+                              {(pt) => {
+                                const pr = () => pt().report;
+                                return (
+                                  <div style={{ 'border-top': '1px solid var(--border)', 'padding-top': '5px', 'margin-top': '5px' }}>
+                                    <div class="wh-ctx-row num" style={{ 'font-size': '.58rem' }}>
+                                      <span>Paper (2R): {pr().totalTrades} ({pr().openCount} open)</span>
+                                      <span classList={{ bull: pr().totalR > 0, bear: pr().totalR < 0 }}>
+                                        {pr().totalR >= 0 ? '+' : ''}{pr().totalR.toFixed(2)}R
+                                      </span>
+                                    </div>
+                                    <div class="wh-ctx-row dim num" style={{ 'font-size': '.56rem' }}>
+                                      <span>
+                                        Win {fmtPct(pr().winRate)} ({pr().wins}W/{pr().losses}L) · Exp {pr().expectancyR != null ? `${pr().expectancyR! >= 0 ? '+' : ''}${pr().expectancyR!.toFixed(2)}R` : '—'}
+                                      </span>
+                                      <span>
+                                        PF {pr().profitFactor != null ? pr().profitFactor!.toFixed(2) : '—'} · DD -{pr().maxDrawdownR.toFixed(1)}R
+                                      </span>
+                                    </div>
+                                    <For each={pt().open.slice(0, 3)}>
+                                      {(o) => (
+                                        <div class="wh-ctx-row dim num" style={{ 'font-size': '.56rem', 'margin-top': '2px' }} data-tip={`Stop: ${o.stopReason}`}>
+                                          <span>
+                                            <strong class={o.side === 'long' ? 'bull' : 'bear'}>{o.coin} {o.side[0]?.toUpperCase()}</strong> @{formatPrice(o.entryPrice)}
+                                          </span>
+                                          <span>SL {formatPrice(o.stopPrice)} ({o.riskPct.toFixed(1)}%) · 2R {formatPrice(o.target2r)}</span>
+                                        </div>
+                                      )}
+                                    </For>
+                                  </div>
+                                );
+                              }}
+                            </Show>
                           </>
                         );
                       }}
