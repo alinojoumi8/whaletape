@@ -389,10 +389,27 @@ impl LlmRouter {
             let text = self.call_one(cfg, system, turns, max_tokens).await?;
             return Ok((cfg.provider, cfg.model.clone(), text));
         }
+        self.complete_with_hint(None, system, turns, max_tokens).await
+    }
 
+    /// Run a completion starting with `hint` (if configured) and automatically failing over
+    /// across the default and remaining configured providers on error.
+    pub async fn complete_with_hint(
+        &self,
+        hint: Option<LlmProvider>,
+        system: &str,
+        turns: &[ChatTurn],
+        max_tokens: u32,
+    ) -> anyhow::Result<(LlmProvider, String, String)> {
+        let max_tokens = max_tokens.clamp(64, 1500);
         let mut order: Vec<&LlmConfig> = Vec::with_capacity(self.configs.len());
+        if let Some(h) = hint.and_then(|p| self.get(p)) {
+            order.push(h);
+        }
         if let Some(def) = self.default_config() {
-            order.push(def);
+            if !order.iter().any(|x| x.provider == def.provider) {
+                order.push(def);
+            }
         }
         for c in &self.configs {
             if !order.iter().any(|x| x.provider == c.provider) {
@@ -545,8 +562,9 @@ pub fn build_openai_body(
         "temperature": 0.2,
         "messages": msgs,
     });
-    // Keep Venice strictly on our microstructure prompt without injecting Venice's default persona prompt.
+    // Keep Venice strictly on our microstructure prompt and reserve headroom for DeepSeek reasoning tokens.
     if provider == LlmProvider::Venice {
+        body["max_tokens"] = json!((max_tokens.saturating_mul(3)).clamp(1_600, 3_200));
         body["venice_parameters"] = json!({ "include_venice_system_prompt": false });
     }
     body

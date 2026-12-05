@@ -29,7 +29,8 @@ use tradoor_core::format::{format_price, format_turnover};
 use tradoor_store::now_ms;
 
 use crate::api::{owner, ApiError, ApiResult, AppState};
-use crate::decisions::{self, DecisionBundle, DecisionMode};
+use crate::decisions::{self, ChatRoute, DecisionBundle, DecisionMode, VisualVerdict};
+use crate::heatmap_vision;
 use crate::limits::{self, AI_ASK, AI_GLOBAL};
 use crate::llm::{ChatTurn, LlmProvider};
 use crate::telegram;
@@ -93,6 +94,8 @@ pub struct ConfluenceAlertRecord {
     pub ai_summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision: Option<DecisionBundle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visual: Option<VisualVerdict>,
     pub delivered_owners: usize,
 }
 
@@ -460,11 +463,36 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
             }
         }
         state.confluence_alerts.mark_fired(&coin, bias, score, now);
-        let decision_note = decision.as_ref().map(decisions::format_alert_decision_lines);
+
+        // Tier-1.5 Multimodal 3h Heatmap Structure Check (OpenAI gpt-6-luna, BTC/ETH/SOL substantive alerts).
+        let run_visual = state.decisions.openai_configured()
+            && crate::heatmap::market_for_coin(&coin).is_some()
+            && (decision
+                .as_ref()
+                .is_none_or(|b| b.consensus.alert_worthy >= 0.45 || b.consensus.trap_risk >= 0.65)
+                || score.abs() >= 3);
+        let visual = if run_visual {
+            maybe_run_visual_check(state, &coin, &brief, &md).await
+        } else {
+            None
+        };
+
+        let mut note_parts = Vec::new();
+        if let Some(ref b) = decision {
+            note_parts.push(decisions::format_alert_decision_lines(b));
+        }
+        if let Some(ref v) = visual {
+            note_parts.push(decisions::format_visual_line(v));
+        }
+        let decision_note = (!note_parts.is_empty()).then(|| note_parts.join("\n"));
 
         // Tier-2 System-2 LLM narrator (only invoked after System-1 passes).
         let ai_summary = if state.llm.is_configured() {
-            let turns = [ChatTurn { role: "user".into(), content: md }];
+            let mut llm_input = md;
+            if let Some(ref v) = visual {
+                llm_input.push_str(&decisions::format_visual_context_markdown(v));
+            }
+            let turns = [ChatTurn { role: "user".into(), content: llm_input }];
             match state.llm.complete(None, ALERT_LLM_SYSTEM, &turns, 450).await {
                 Ok((_, _, text)) => Some(text),
                 Err(e) => {
@@ -530,6 +558,7 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
             bearish_factors: bear,
             ai_summary,
             decision,
+            visual,
             delivered_owners: delivered,
         });
     }
@@ -762,11 +791,11 @@ pub async fn post_ai_ask(
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "AI rate limit reached — please wait a few seconds".into()));
     }
 
-    let want_scan = body.include_scan.unwrap_or(false)
-        || question.to_ascii_lowercase().contains("scan")
-        || question.to_ascii_lowercase().contains("all coins");
-
-    let brief = build_coin_brief(&state, &coin, w_min, true).await;
+    let q_low = question.to_ascii_lowercase();
+    let (brief, chat_route) = tokio::join!(
+        build_coin_brief(&state, &coin, w_min, true),
+        state.decisions.route_chat(&question, &coin),
+    );
     let brief_md = render_brief_markdown(&brief);
     let conf = &brief["confluence"];
     let bias = conf["bias"].as_str().unwrap_or("neutral");
@@ -802,11 +831,34 @@ pub async fn post_ai_ask(
             "model": null,
             "answer": null,
             "briefMarkdown": brief_md,
+            "route": chat_route,
             "hint": hint,
         })));
     }
 
+    let want_scan = body.include_scan.unwrap_or(false)
+        || chat_route
+            .as_ref()
+            .is_some_and(|r| r.needs_scan >= 0.55 || r.intent == "multi_coin_compare")
+        || wants_multi_coin_scan(&q_low);
+    let want_visual = chat_route.as_ref().is_some_and(|r| r.needs_visual >= 0.55)
+        || wants_visual_check(&q_low);
+    let secondary_coin = detect_secondary_coin(&question, &coin);
+
     let mut context_block = brief_md.clone();
+    if let Some(ref sec) = secondary_coin {
+        let sec_brief = build_coin_brief(&state, sec, w_min, true).await;
+        context_block.push_str("\n---\n");
+        context_block.push_str(&render_brief_markdown(&sec_brief));
+    }
+    let visual = if want_visual {
+        maybe_run_visual_check(&state, &coin, &brief, &brief_md).await
+    } else {
+        None
+    };
+    if let Some(ref v) = visual {
+        context_block.push_str(&decisions::format_visual_context_markdown(v));
+    }
     if want_scan {
         let scan = build_confluence_scan(&state, w_min).await;
         if let Some(arr) = scan["coins"].as_array() {
@@ -824,6 +876,7 @@ pub async fn post_ai_ask(
         }
     }
 
+    let routed_hint = choose_routed_hint(&state, chat_route.as_ref());
     let mut turns = sanitize_history(&body.history);
     turns.push(ChatTurn {
         role: "user".into(),
@@ -832,7 +885,12 @@ pub async fn post_ai_ask(
         ),
     });
 
-    let (used_provider, used_model, answer) = state.llm.complete(preferred, CHAT_LLM_SYSTEM, &turns, 700).await.map_err(|e| {
+    let llm_res = if preferred.is_some() {
+        state.llm.complete(preferred, CHAT_LLM_SYSTEM, &turns, 700).await
+    } else {
+        state.llm.complete_with_hint(routed_hint, CHAT_LLM_SYSTEM, &turns, 700).await
+    };
+    let (used_provider, used_model, answer) = llm_res.map_err(|e| {
         tracing::warn!(coin = %coin, error = %e, "in-app AI ask failed");
         ApiError(StatusCode::BAD_GATEWAY, format!("LLM request failed: {e}"))
     })?;
@@ -849,6 +907,8 @@ pub async fn post_ai_ask(
         "model": used_model,
         "answer": answer,
         "briefMarkdown": brief_md,
+        "route": chat_route,
+        "visual": visual,
     })))
 }
 
@@ -1112,6 +1172,7 @@ fn telegram_help_text(state: &AppState, chat_provider: Option<LlmProvider>) -> S
          /levels [COIN] — Whale VWAPs, walls, OI buildup & standing liq magnets\n\
          /watch [COIN] [250k|500k|1m|off] — View or edit alert coins\n\
          /eval [24h|72h|test COIN|mode shadow|gate] — System-1 scorecard & bake-off (alias: /stats)\n\
+         /visual [BTC|ETH|SOL] — Multimodal 3h heatmap sweep & structure check\n\
          /model [auto|claude|openai|openrouter|venice] — Switch AI model\n\
          /clear — Reset chat memory\n\
          /help — Show this menu\n\
@@ -1693,6 +1754,123 @@ async fn handle_telegram_eval(state: &AppState, chat_id: i64, default_coin: &str
     }
 }
 
+fn detect_secondary_coin(text: &str, primary: &str) -> Option<String> {
+    for raw in text.split_whitespace() {
+        if let Some(after_dollar) = raw.strip_prefix('$') {
+            let sym = after_dollar
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_ascii_uppercase();
+            let resolved = known_coin_alias(&sym).map(str::to_string).or_else(|| {
+                (valid_coin(&sym) && sym.chars().any(|c| c.is_ascii_alphabetic())).then_some(sym)
+            });
+            if let Some(c) = resolved {
+                if !c.eq_ignore_ascii_case(primary) {
+                    return Some(c);
+                }
+            }
+            continue;
+        }
+        let cleaned = raw
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_ascii_uppercase();
+        if let Some(known) = known_coin_alias(&cleaned) {
+            if !known.eq_ignore_ascii_case(primary) {
+                return Some(known.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn wants_visual_check(q_low: &str) -> bool {
+    const HINTS: [&str; 8] = [
+        "heatmap",
+        "liquidity wall",
+        "sweep",
+        "reclaim",
+        "chart structure",
+        "visual",
+        "orderbook band",
+        "resting wall",
+    ];
+    HINTS.iter().any(|h| q_low.contains(h))
+}
+
+fn choose_routed_hint(state: &AppState, route: Option<&ChatRoute>) -> Option<LlmProvider> {
+    if let Some(r) = route {
+        if r.intent == "quick_snapshot"
+            && r.complexity < 0.7
+            && state.llm.get(LlmProvider::Venice).is_some()
+        {
+            return Some(LlmProvider::Venice);
+        }
+    }
+    None
+}
+
+async fn maybe_run_visual_check(
+    state: &AppState,
+    coin: &str,
+    brief: &Value,
+    brief_md: &str,
+) -> Option<VisualVerdict> {
+    if !state.decisions.openai_configured() || crate::heatmap::market_for_coin(coin).is_none() {
+        return None;
+    }
+    let (png, cols) = heatmap_vision::build_coin_heatmap_png(state, coin, brief, 180).await?;
+    state.decisions.verify_heatmap_visual(brief_md, &png, cols).await
+}
+
+async fn handle_telegram_visual(state: &AppState, chat_id: i64, default_coin: &str, args: &str) -> String {
+    let tg_key = format!("tg:{chat_id}");
+    if !state.limits.take(AI_ASK, &tg_key) || !state.limits.take(AI_GLOBAL, "global") {
+        return "Rate limit reached — wait a few seconds and try again.".to_string();
+    }
+    if !state.decisions.openai_configured() {
+        return "TRADOOR_OPENAI_API_KEY is required for multimodal heatmap verification.".to_string();
+    }
+    let (coin, _) = parse_coin_and_window_args(args, default_coin);
+    if !valid_coin(&coin) {
+        return "Invalid coin symbol. Example: /visual BTC".to_string();
+    }
+    if crate::heatmap::market_for_coin(&coin).is_none() {
+        return format!("3-hour orderbook heatmap vision is currently recorded for BTC, ETH, and SOL (requested: {coin}).");
+    }
+    state.confluence_alerts.tg_chat_update(chat_id, |c| c.last_coin = coin.clone());
+    let brief = build_coin_brief(state, &coin, 15, true).await;
+    let brief_md = render_brief_markdown(&brief);
+    let Some((png, cols)) = heatmap_vision::build_coin_heatmap_png(state, &coin, &brief, 180).await else {
+        return format!("Not enough heatmap history recorded for {coin} yet — try again in a few minutes.");
+    };
+    let Some(v) = state.decisions.verify_heatmap_visual(&brief_md, &png, cols).await else {
+        return format!("Multimodal visual check failed for {coin} — check server logs.");
+    };
+    let conf = &brief["confluence"];
+    let bias = conf["bias"].as_str().unwrap_or("neutral");
+    let score = conf["score"].as_i64().unwrap_or(0);
+    let px = brief["price"].as_f64().map_or_else(|| "n/a".into(), fmt_alert_price);
+    format!(
+        "3h Heatmap Visual Check — {coin} (Mark {px})\n\
+         Deterministic: {} ({score:+})\n\n\
+         {}\n\
+         • Regime: {} ({:.0}%)\n\
+         • Structure Alignment: {:.2} / 4.0\n\
+         • Liquidity Sweep & Reclaim: {:.0}%\n\
+         • Clean Asymmetric Setup: {:.0}%\n\
+         • Analyzed {cols} 1m heatmap bars ({} KB PNG) in {}ms via {}",
+        bias.to_uppercase(),
+        decisions::format_visual_line(&v),
+        decisions::humanize_archetype(&v.visual_regime),
+        v.visual_regime_p * 100.0,
+        v.structure_alignment,
+        v.liquidity_sweep_detected * 100.0,
+        v.clean_visual_setup * 100.0,
+        (png.len() + 512) / 1024,
+        v.latency_ms,
+        v.model,
+    )
+}
+
 /// Handle an interactive message or slash command from a linked Telegram chat.
 pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, raw_text: &str) -> String {
     let text = raw_text.trim();
@@ -1711,6 +1889,7 @@ pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, r
             "/model" | "/provider" => handle_telegram_model(state, chat_id, args),
             "/watch" | "/watches" => handle_telegram_watch(state, owner, args).await,
             "/eval" | "/decisions" | "/stats" => handle_telegram_eval(state, chat_id, &snap.last_coin, args).await,
+            "/visual" | "/heatmap" => handle_telegram_visual(state, chat_id, &snap.last_coin, args).await,
             "/scan" => {
                 let w_min = args
                     .split_whitespace()
@@ -1750,9 +1929,13 @@ pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, r
     let question: String = text.chars().take(MAX_QUESTION_CHARS).collect();
     let snap = state.confluence_alerts.tg_chat_snapshot(chat_id);
     let (coin, w_min) = detect_coin_and_window(&question, &snap.last_coin);
+    let secondary_coin = detect_secondary_coin(&question, &coin);
     state.confluence_alerts.tg_chat_update(chat_id, |c| c.last_coin = coin.clone());
 
-    let brief = build_coin_brief(state, &coin, w_min, true).await;
+    let (brief, chat_route) = tokio::join!(
+        build_coin_brief(state, &coin, w_min, true),
+        state.decisions.route_chat(&question, &coin),
+    );
     let brief_md = render_brief_markdown(&brief);
     let conf = &brief["confluence"];
     let bias = conf["bias"].as_str().unwrap_or("neutral");
@@ -1766,9 +1949,31 @@ pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, r
         );
     }
 
-    let mut context_block = brief_md;
+    let mut context_block = brief_md.clone();
+    if let Some(ref sec) = secondary_coin {
+        let sec_brief = build_coin_brief(state, sec, w_min, true).await;
+        context_block.push_str("\n---\n");
+        context_block.push_str(&render_brief_markdown(&sec_brief));
+    }
+
     let q_low = question.to_ascii_lowercase();
-    if wants_multi_coin_scan(&q_low) {
+    let want_scan = chat_route
+        .as_ref()
+        .is_some_and(|r| r.needs_scan >= 0.55 || r.intent == "multi_coin_compare")
+        || wants_multi_coin_scan(&q_low);
+    let want_visual = chat_route.as_ref().is_some_and(|r| r.needs_visual >= 0.55)
+        || wants_visual_check(&q_low);
+
+    let visual = if want_visual {
+        maybe_run_visual_check(state, &coin, &brief, &brief_md).await
+    } else {
+        None
+    };
+    if let Some(ref v) = visual {
+        context_block.push_str(&decisions::format_visual_context_markdown(v));
+    }
+
+    if want_scan {
         let scan = build_confluence_scan(state, w_min).await;
         if let Some(arr) = scan["coins"].as_array() {
             context_block.push_str("\n## Multi-Coin Confluence Scan\n");
@@ -1791,8 +1996,14 @@ pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, r
         content: format!("Live WhaleTape Context:\n{context_block}\n\nTrader Question: {question}"),
     });
 
-    let preferred = snap.provider.filter(|p| state.llm.get(*p).is_some());
-    match state.llm.complete(preferred, TELEGRAM_LLM_SYSTEM, &turns, 750).await {
+    let explicit = snap.provider.filter(|p| state.llm.get(*p).is_some());
+    let llm_res = if explicit.is_some() {
+        state.llm.complete(explicit, TELEGRAM_LLM_SYSTEM, &turns, 750).await
+    } else {
+        let hint = choose_routed_hint(state, chat_route.as_ref());
+        state.llm.complete_with_hint(hint, TELEGRAM_LLM_SYSTEM, &turns, 750).await
+    };
+    match llm_res {
         Ok((_, used_model, answer)) => {
             let trimmed_ans = answer.trim().to_string();
             state.confluence_alerts.tg_chat_update(chat_id, |c| {
@@ -1809,8 +2020,23 @@ pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, r
                     c.history.drain(..drop_n);
                 }
             });
+            let mut tags = Vec::new();
+            if let Some(ref sec) = secondary_coin {
+                tags.push(format!("+{sec}"));
+            }
+            if let Some(ref r) = chat_route {
+                tags.push(format!("{} {}ms", r.intent.replace('_', " "), r.latency_ms));
+            }
+            if visual.is_some() {
+                tags.push("3h heatmap".to_string());
+            }
+            let tag_str = if tags.is_empty() {
+                String::new()
+            } else {
+                format!(" · [{}]", tags.join(", "))
+            };
             format!(
-                "{trimmed_ans}\n\n— {coin} {w_min}m · {} ({score:+}, {anomalies} sig) · {used_model}",
+                "{trimmed_ans}\n\n— {coin} {w_min}m · {} ({score:+}, {anomalies} sig) · {used_model}{tag_str}",
                 bias.to_uppercase()
             )
         }
@@ -1918,6 +2144,10 @@ mod tests {
         assert_eq!(detect_coin_and_window("check $HYPE 1h squeeze risk", "BTC"), ("HYPE".into(), 60));
         assert_eq!(detect_coin_and_window("is there a short squeeze right now?", "SOL"), ("SOL".into(), 15));
         assert_eq!(detect_coin_and_window("check $CUSTOMCOIN 30m", "BTC"), ("CUSTOMCOIN".into(), 30));
+        assert_eq!(detect_secondary_coin("compare ETH and SOL 1h", "ETH"), Some("SOL".into()));
+        assert_eq!(detect_secondary_coin("what is BTC doing?", "BTC"), None);
+        assert!(wants_visual_check("did btc sweep the heatmap liquidity wall?"));
+        assert!(!wants_visual_check("what is funding rate on eth?"));
 
         assert_eq!(parse_watch_threshold("250k"), Some(250_000.0));
         assert_eq!(parse_watch_threshold("$1.5M"), Some(1_500_000.0));

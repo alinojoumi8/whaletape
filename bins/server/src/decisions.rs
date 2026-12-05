@@ -23,12 +23,14 @@ use std::time::{Duration, Instant};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tradoor_store::now_ms;
 
 use crate::api::{ApiError, ApiResult, AppState};
 use crate::dns::Doh;
+use crate::heatmap_vision;
 use crate::limits::{self, AI_ASK, AI_GLOBAL};
 use crate::whale_brief::{build_coin_brief, render_brief_markdown};
 use crate::whales::valid_coin;
@@ -71,6 +73,49 @@ const Q_ARCHETYPE: &str = "Which single orderflow regime archetype best fits thi
 const Q_BIAS: &str = "What is the best immediate directional stance based on whale flow, OI regime, depth, funding, liq magnets, and positioning?";
 const Q_CONVICTION: &str = "Rate the overall institutional setup quality and cleanliness of this orderflow snapshot.";
 const Q_TRAP_RISK: &str = "Answer TRUE ONLY if there is strong, active evidence of a false breakout or whale trap that directly contradicts the primary price/confluence direction: specifically (a) whale Spot CVD opposes Perp/Retail flow by >=2 sigma, OR (b) heavy passive icebergs/walls are visibly absorbing the breakout direction while OI builds into the wall, OR (c) major resting walls were just pulled/spoofed directly ahead of price. Answer FALSE for routine counter-liquidity, normal two-way market making, mild spot/perp noise, or clean single-direction trends.";
+
+// --- Phase 5.1: System-1 Chat Intent Router rubrics ---
+const CHAT_INTENTS: [(&str, &str); 5] = [
+    ("single_coin_analysis", "Full orderflow read, directional thesis, or trade/invalidation framing for one coin."),
+    ("multi_coin_compare", "Comparing two or more coins, scanning the market, ranking setups, or asking which coin looks best."),
+    ("levels_and_invalidation", "Asking specifically for support/resistance, Whale VWAPs, orderbook walls, OI buildup zones, or liquidation magnets."),
+    ("squeeze_or_trap_check", "Asking about short/long squeeze risk, crowded funding, fakeouts, absorption, or whether whales are trapping traders."),
+    ("quick_snapshot", "Brief casual status check like 'what is BTC doing?' or 'quick update on ETH'."),
+];
+
+const CHAT_COMPLEXITY_LEVELS: [(&str, &str); 3] = [
+    ("0", "Simple status check or single-metric lookup — fast lightweight answer suffices."),
+    ("1", "Standard trader question on one coin requiring concise synthesis of orderflow pillars."),
+    ("2", "Complex multi-coin comparison, trap/divergence diagnosis, or conditional trade planning requiring flagship reasoning."),
+];
+
+const Q_CHAT_INTENT: &str = "Classify the trader's primary intent in this message.";
+const Q_CHAT_NEEDS_SCAN: &str = "Does answering this message well require scanning/comparing multiple coins across the watchlist (not just one single coin)?";
+const Q_CHAT_NEEDS_VISUAL: &str = "Is the trader asking about visual orderbook heatmap structure, liquidity wall sweeps/reclaims, resting bid/ask bands, or chart inflection structure?";
+const Q_CHAT_COMPLEXITY: &str = "Rate the reasoning depth needed to answer this trader message accurately.";
+
+// --- Phase 5.2: Multimodal 3h Heatmap Structure Verification rubrics ---
+const VISUAL_REGIMES: [(&str, &str); 6] = [
+    ("sweep_and_reclaim", "White price trace visibly wicked into a bright bid/ask liquidity band or gold liq magnet and snapped back inside."),
+    ("breakout_above_liquidity", "White price trace cleared a major overhead ask/liq band with bright green bid support stacking underneath."),
+    ("breakdown_below_liquidity", "White price trace broke below a major green bid/VWAP shelf with heavy orange/yellow ask liquidity capping bounces."),
+    ("pinned_between_walls", "White price trace is visibly compressed/trapped horizontally between thick bright bid and ask bands."),
+    ("wall_rejection", "White price trace tagged a dense bright ask or bid band and visibly rejected away from it."),
+    ("open_air_chop", "Thin or diffuse heatmap liquidity with sideways price drift and no clear structural inflection."),
+];
+
+const VISUAL_STRUCT_LEVELS: [(&str, &str); 5] = [
+    ("0", "Contradicts brief or featureless open-air noise."),
+    ("1", "Weak visual structure; mid-range with diffuse liquidity."),
+    ("2", "Moderate structure with competing bid/ask shelves nearby."),
+    ("3", "Clean structural inflection at a visible VWAP, wall, or liquidity sweep aligning with the brief."),
+    ("4", "Textbook high-asymmetry liquidity sweep/reclaim or clean wall breakout with crisp invalidation."),
+];
+
+const Q_VISUAL_REGIME: &str = "Looking at the 3-hour orderbook heatmap image and white price trace, which structural visual regime best describes price interaction with resting liquidity?";
+const Q_VISUAL_SWEEP: &str = "Does the white price trace visibly show a sweep into a bright resting liquidity band or gold liquidation magnet followed by an immediate reaction/reclaim?";
+const Q_VISUAL_ALIGN: &str = "How strongly does the 3-hour visual heatmap and price path confirm the attached microstructure brief?";
+const Q_VISUAL_CLEAN: &str = "Visually, is price currently at a clean, asymmetric structural inflection point (VWAP, wall, or post-sweep) rather than stuck mid-range in open air?";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -179,6 +224,34 @@ pub struct DecisionBundle {
     pub jev: Option<ModelVerdict>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub openai: Option<ModelVerdict>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatRoute {
+    pub provider: &'static str,
+    pub model: String,
+    pub latency_ms: u64,
+    pub intent: String,
+    pub intent_p: f64,
+    pub needs_scan: f64,
+    pub needs_visual: f64,
+    pub complexity: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualVerdict {
+    pub provider: &'static str,
+    pub model: String,
+    pub latency_ms: u64,
+    pub input_tokens: u64,
+    pub columns_rendered: usize,
+    pub visual_regime: String,
+    pub visual_regime_p: f64,
+    pub liquidity_sweep_detected: f64,
+    pub structure_alignment: f64,
+    pub clean_visual_setup: f64,
 }
 
 pub struct DecisionRouter {
@@ -341,6 +414,8 @@ impl DecisionRouter {
             "alertMinP": self.alert_min_p,
             "trapMinP": self.trap_min_p,
             "adminTokenProtected": self.admin_token.is_some(),
+            "chatRouting": self.is_configured(),
+            "visualSupported": self.openai.is_some(),
             "jev": {
                 "configured": self.jev.is_some(),
                 "model": self.jev.as_ref().map(|c| c.model.as_str()).unwrap_or(DEFAULT_JEV_MODEL),
@@ -504,6 +579,106 @@ impl DecisionRouter {
         };
         parse_openai_decisions_response(&val, &cfg.model, ms)
     }
+
+    /// Phase 5.1: Sub-200ms System-1 chat intent & complexity router (Jev primary, OpenAI failover).
+    pub async fn route_chat(&self, message: &str, default_coin: &str) -> Option<ChatRoute> {
+        if !self.is_configured() {
+            return None;
+        }
+        let state_text = format!("Active default coin: {default_coin}. Trader message: {message}");
+        if let Some(route) = self.call_jev_chat_route(&state_text).await {
+            return Some(route);
+        }
+        self.call_openai_chat_route(&state_text).await
+    }
+
+    async fn call_jev_chat_route(&self, state_text: &str) -> Option<ChatRoute> {
+        let cfg = self.jev.as_ref()?;
+        let body = build_jev_chat_route_body(&cfg.model, state_text);
+        let t0 = Instant::now();
+        let resp = self
+            .http
+            .post(&cfg.url)
+            .header("authorization", format!("Bearer {}", cfg.api_key))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .ok()?;
+        let status = resp.status();
+        let bytes = resp.bytes().await.ok()?;
+        let ms = t0.elapsed().as_millis() as u64;
+        if !status.is_success() {
+            tracing::debug!(provider = "jev", status = status.as_u16(), "chat route failed");
+            return None;
+        }
+        let val: Value = serde_json::from_slice(&bytes).ok()?;
+        parse_jev_chat_route(&val, &cfg.model, ms)
+    }
+
+    async fn call_openai_chat_route(&self, state_text: &str) -> Option<ChatRoute> {
+        let cfg = self.openai.as_ref()?;
+        let body = build_openai_chat_route_body(&cfg.model, state_text);
+        let t0 = Instant::now();
+        let resp = self
+            .http
+            .post(&cfg.url)
+            .header("authorization", format!("Bearer {}", cfg.api_key))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .ok()?;
+        let status = resp.status();
+        let bytes = resp.bytes().await.ok()?;
+        let ms = t0.elapsed().as_millis() as u64;
+        if !status.is_success() {
+            tracing::debug!(provider = "openai-decisions", status = status.as_u16(), "chat route failed");
+            return None;
+        }
+        let val: Value = serde_json::from_slice(&bytes).ok()?;
+        parse_openai_chat_route(&val, &cfg.model, ms)
+    }
+
+    /// Phase 5.2: Multimodal 3-hour Orderbook Heatmap + Brief visual verification via OpenAI Decisions (`gpt-6-luna`).
+    pub async fn verify_heatmap_visual(
+        &self,
+        brief_md: &str,
+        png_bytes: &[u8],
+        columns_rendered: usize,
+    ) -> Option<VisualVerdict> {
+        let cfg = self.openai.as_ref()?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+        let body = build_openai_visual_body(&cfg.model, brief_md, &b64);
+        let t0 = Instant::now();
+        let resp = match self
+            .http
+            .post(&cfg.url)
+            .header("authorization", format!("Bearer {}", cfg.api_key))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let clean = redact_secrets(&e.to_string(), &self.secret_slice());
+                tracing::warn!(provider = "openai-visual", error = %clean, "multimodal decision request failed");
+                return None;
+            }
+        };
+        let status = resp.status();
+        let bytes = resp.bytes().await.ok()?;
+        let ms = t0.elapsed().as_millis() as u64;
+        if !status.is_success() {
+            let preview = String::from_utf8_lossy(&bytes);
+            let clean = redact_secrets(&preview.chars().take(280).collect::<String>(), &self.secret_slice());
+            tracing::warn!(provider = "openai-visual", status = status.as_u16(), ms, body = %clean, "multimodal decision API error");
+            return None;
+        }
+        let val: Value = serde_json::from_slice(&bytes).ok()?;
+        parse_openai_visual_response(&val, &cfg.model, ms, columns_rendered)
+    }
 }
 
 // ---------------------------------------------------------------- Payload Builders & Parsers
@@ -578,6 +753,237 @@ pub fn build_openai_decisions_body(model: &str, brief_md: &str) -> Value {
             { "type": "predicate", "name": "trap_risk", "instructions": Q_TRAP_RISK },
         ],
     })
+}
+
+pub fn build_jev_chat_route_body(model: &str, state_text: &str) -> Value {
+    let mut intent_criteria = serde_json::Map::new();
+    for (k, v) in CHAT_INTENTS {
+        intent_criteria.insert(k.to_string(), Value::String(v.to_string()));
+    }
+    let comp_criteria: Vec<Value> = CHAT_COMPLEXITY_LEVELS
+        .iter()
+        .map(|(_, desc)| Value::String((*desc).to_string()))
+        .collect();
+
+    json!({
+        "model": model,
+        "state": state_text,
+        "questions": {
+            "intent": { "type": "choice", "instructions": Q_CHAT_INTENT, "criteria": Value::Object(intent_criteria) },
+            "needs_scan": { "type": "noul", "instructions": Q_CHAT_NEEDS_SCAN },
+            "needs_visual": { "type": "noul", "instructions": Q_CHAT_NEEDS_VISUAL },
+            "complexity": { "type": "score", "instructions": Q_CHAT_COMPLEXITY, "criteria": comp_criteria },
+        },
+    })
+}
+
+pub fn build_openai_chat_route_body(model: &str, state_text: &str) -> Value {
+    let intent_choices: Vec<Value> = CHAT_INTENTS
+        .iter()
+        .map(|(k, v)| json!({ "value": k, "description": v }))
+        .collect();
+    let comp_levels: Vec<Value> = CHAT_COMPLEXITY_LEVELS
+        .iter()
+        .map(|(lbl, desc)| json!({ "label": lbl, "description": desc }))
+        .collect();
+
+    json!({
+        "model": model,
+        "input": state_text,
+        "questions": [
+            { "type": "choice", "name": "intent", "instructions": Q_CHAT_INTENT, "choices": intent_choices },
+            { "type": "predicate", "name": "needs_scan", "instructions": Q_CHAT_NEEDS_SCAN },
+            { "type": "predicate", "name": "needs_visual", "instructions": Q_CHAT_NEEDS_VISUAL },
+            { "type": "score", "name": "complexity", "instructions": Q_CHAT_COMPLEXITY, "levels": comp_levels },
+        ],
+    })
+}
+
+pub fn parse_jev_chat_route(val: &Value, fallback_model: &str, latency_ms: u64) -> Option<ChatRoute> {
+    let ans = val.get("answers")?.as_object()?;
+    let model = val["model"].as_str().unwrap_or(fallback_model).to_string();
+    let intent_obj = ans.get("intent")?;
+    let intent = intent_obj["choice"].as_str().unwrap_or("single_coin_analysis").to_string();
+    let probs = extract_prob_map(&intent_obj["probabilities"]);
+    let intent_p = probs
+        .get(&intent)
+        .copied()
+        .unwrap_or_else(|| clamp_prob(intent_obj["confidence"].as_f64().unwrap_or(0.0)));
+    let needs_scan = clamp_prob(ans.get("needs_scan")?.get("noul")?.as_f64()?);
+    let needs_visual = clamp_prob(ans.get("needs_visual")?.get("noul")?.as_f64()?);
+    let complexity = ans
+        .get("complexity")
+        .and_then(|c| c["score"].as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.0, 2.0);
+
+    Some(ChatRoute {
+        provider: "jev",
+        model,
+        latency_ms,
+        intent,
+        intent_p,
+        needs_scan,
+        needs_visual,
+        complexity,
+    })
+}
+
+pub fn parse_openai_chat_route(val: &Value, fallback_model: &str, latency_ms: u64) -> Option<ChatRoute> {
+    let arr = val.get("answers")?.as_array()?;
+    let mut by_name: HashMap<&str, &Value> = HashMap::new();
+    for item in arr {
+        if let Some(name) = item["name"].as_str() {
+            by_name.insert(name, item);
+        }
+    }
+    let model = val["model"].as_str().unwrap_or(fallback_model).to_string();
+    let intent_obj = by_name.get("intent")?;
+    let intent = intent_obj["choice"].as_str().unwrap_or("single_coin_analysis").to_string();
+    let probs = extract_prob_map(&intent_obj["probabilities"]);
+    let intent_p = probs
+        .get(&intent)
+        .copied()
+        .unwrap_or_else(|| clamp_prob(intent_obj["confidence"].as_f64().unwrap_or(0.0)));
+    let pred = |name: &str| -> Option<f64> {
+        let obj = by_name.get(name)?;
+        obj["probability"]
+            .as_f64()
+            .or_else(|| obj["predicate"].as_f64())
+            .map(clamp_prob)
+    };
+    let needs_scan = pred("needs_scan")?;
+    let needs_visual = pred("needs_visual")?;
+    let complexity = by_name
+        .get("complexity")
+        .and_then(|c| c["score"].as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.0, 2.0);
+
+    Some(ChatRoute {
+        provider: "openai",
+        model,
+        latency_ms,
+        intent,
+        intent_p,
+        needs_scan,
+        needs_visual,
+        complexity,
+    })
+}
+
+pub fn build_openai_visual_body(model: &str, brief_md: &str, png_base64: &str) -> Value {
+    let regime_choices: Vec<Value> = VISUAL_REGIMES
+        .iter()
+        .map(|(k, v)| json!({ "value": k, "description": v }))
+        .collect();
+    let align_levels: Vec<Value> = VISUAL_STRUCT_LEVELS
+        .iter()
+        .map(|(lbl, desc)| json!({ "label": lbl, "description": desc }))
+        .collect();
+    let text = format!("{}\n\n{brief_md}", heatmap_vision::VISUAL_LEGEND_TEXT);
+
+    json!({
+        "model": model,
+        "input": [{
+            "role": "user",
+            "content": [
+                { "type": "input_text", "text": text },
+                { "type": "input_image", "image_url": format!("data:image/png;base64,{png_base64}") }
+            ]
+        }],
+        "questions": [
+            { "type": "choice", "name": "visual_regime", "instructions": Q_VISUAL_REGIME, "choices": regime_choices },
+            { "type": "predicate", "name": "liquidity_sweep_detected", "instructions": Q_VISUAL_SWEEP },
+            { "type": "score", "name": "structure_alignment", "instructions": Q_VISUAL_ALIGN, "levels": align_levels },
+            { "type": "predicate", "name": "clean_visual_setup", "instructions": Q_VISUAL_CLEAN },
+        ],
+    })
+}
+
+pub fn parse_openai_visual_response(
+    val: &Value,
+    fallback_model: &str,
+    latency_ms: u64,
+    columns_rendered: usize,
+) -> Option<VisualVerdict> {
+    let arr = val.get("answers")?.as_array()?;
+    let mut by_name: HashMap<&str, &Value> = HashMap::new();
+    for item in arr {
+        if let Some(name) = item["name"].as_str() {
+            by_name.insert(name, item);
+        }
+    }
+    let model = val["model"].as_str().unwrap_or(fallback_model).to_string();
+    let input_tokens = val["usage"]["input_tokens"].as_u64().unwrap_or(0);
+    let reg_obj = by_name.get("visual_regime")?;
+    let visual_regime = reg_obj["choice"].as_str().unwrap_or("open_air_chop").to_string();
+    let reg_probs = extract_prob_map(&reg_obj["probabilities"]);
+    let visual_regime_p = reg_probs
+        .get(&visual_regime)
+        .copied()
+        .unwrap_or_else(|| clamp_prob(reg_obj["confidence"].as_f64().unwrap_or(0.0)));
+    let pred = |name: &str| -> Option<f64> {
+        let obj = by_name.get(name)?;
+        obj["probability"]
+            .as_f64()
+            .or_else(|| obj["predicate"].as_f64())
+            .map(clamp_prob)
+    };
+    let liquidity_sweep_detected = pred("liquidity_sweep_detected")?;
+    let clean_visual_setup = pred("clean_visual_setup")?;
+    let structure_alignment = by_name
+        .get("structure_alignment")
+        .and_then(|c| c["score"].as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 4.0);
+
+    Some(VisualVerdict {
+        provider: "openai",
+        model,
+        latency_ms,
+        input_tokens,
+        columns_rendered,
+        visual_regime,
+        visual_regime_p,
+        liquidity_sweep_detected,
+        structure_alignment,
+        clean_visual_setup,
+    })
+}
+
+pub fn format_visual_line(v: &VisualVerdict) -> String {
+    format!(
+        "Visual (3h Heatmap): {} ({:.0}%) · Struct {:.1}/4 · Sweep {:.0}% · Clean {:.0}% ({} {}ms)",
+        humanize_archetype(&v.visual_regime),
+        v.visual_regime_p * 100.0,
+        v.structure_alignment,
+        v.liquidity_sweep_detected * 100.0,
+        v.clean_visual_setup * 100.0,
+        v.model,
+        v.latency_ms,
+    )
+}
+
+pub fn format_visual_context_markdown(v: &VisualVerdict) -> String {
+    format!(
+        "\n## Visual 3h Orderbook Heatmap Verification ({}, {}m bars, {}ms)\n\
+         - **Visual Regime:** `{}` ({:.0}%)\n\
+         - **Structure Alignment:** `{:.2} / 4.0`\n\
+         - **Liquidity Sweep & Reclaim Detected:** `{:.0}%`\n\
+         - **Clean Asymmetric Structural Inflection:** `{:.0}%`\n",
+        v.model,
+        v.columns_rendered,
+        v.latency_ms,
+        v.visual_regime,
+        v.visual_regime_p * 100.0,
+        v.structure_alignment,
+        v.liquidity_sweep_detected * 100.0,
+        v.clean_visual_setup * 100.0,
+    )
 }
 
 fn extract_prob_map(val: &Value) -> HashMap<String, f64> {
@@ -1955,6 +2361,62 @@ pub async fn patch_mode(
     Ok(Json(json!({ "mode": active.as_str(), "status": state.decisions.status_json() })))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualVerifyBody {
+    pub coin: Option<String>,
+    pub minutes: Option<i64>,
+}
+
+/// `POST /api/whales/visual/verify` — renders live 3h orderbook heatmap PNG & evaluates via OpenAI Decisions (`gpt-6-luna`).
+pub async fn post_visual_verify(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<VisualVerifyBody>,
+) -> ApiResult<Json<Value>> {
+    let client_key = limits::client(&headers).unwrap_or_else(|| "local".to_string());
+    if !state.limits.take(AI_ASK, &client_key) || !state.limits.take(AI_GLOBAL, "global") {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "rate limit reached — wait a moment".into()));
+    }
+    if !state.decisions.openai_configured() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "TRADOOR_OPENAI_API_KEY is required for multimodal heatmap verification".into(),
+        ));
+    }
+    let coin = body.coin.as_deref().unwrap_or("BTC").trim().to_ascii_uppercase();
+    if !valid_coin(&coin) {
+        return Err(ApiError::bad_request("invalid coin"));
+    }
+    if crate::heatmap::market_for_coin(&coin).is_none() {
+        return Err(ApiError::bad_request("heatmap vision is currently recorded for BTC, ETH, and SOL"));
+    }
+    let minutes = body.minutes.unwrap_or(180).clamp(15, 720);
+    let brief = build_coin_brief(&state, &coin, 15, true).await;
+    let Some((png, cols)) = heatmap_vision::build_coin_heatmap_png(&state, &coin, &brief, minutes).await else {
+        return Err(ApiError::not_found("not enough heatmap history recorded for this coin yet"));
+    };
+    let md = render_brief_markdown(&brief);
+    let Some(verdict) = state.decisions.verify_heatmap_visual(&md, &png, cols).await else {
+        return Err(ApiError(StatusCode::BAD_GATEWAY, "multimodal visual decision request failed".into()));
+    };
+    let conf = &brief["confluence"];
+    Ok(Json(json!({
+        "coin": coin,
+        "minutes": minutes,
+        "price": brief["price"],
+        "pngBytes": png.len(),
+        "heatmapUrl": format!("/api/whales/visual/heatmap.png?coin={coin}&minutes={minutes}"),
+        "deterministic": {
+            "bias": conf["bias"],
+            "score": conf["score"],
+            "anomalyCount": conf["anomalyCount"],
+        },
+        "visual": verdict,
+        "summary": format_visual_line(&verdict),
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2179,6 +2641,55 @@ mod tests {
         let (mfe, mae) = directional_mfe_mae("bearish", 100.0, Some(103.0), Some(92.0)).unwrap();
         assert!((mfe - 8.0).abs() < 1e-6);
         assert!((mae + 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_chat_route_and_multimodal_visual_responses() {
+        let jev_route = json!({
+            "model": "jev-1.14.0",
+            "answers": {
+                "intent": { "type": "choice", "choice": "multi_coin_compare", "confidence": 0.91, "probabilities": { "multi_coin_compare": 0.92, "quick_snapshot": 0.08 } },
+                "needs_scan": { "type": "noul", "noul": 0.94 },
+                "needs_visual": { "type": "noul", "noul": 0.12 },
+                "complexity": { "type": "score", "score": 1.85 }
+            }
+        });
+        let jr = parse_jev_chat_route(&jev_route, "jev-latest", 95).expect("jev route");
+        assert_eq!(jr.intent, "multi_coin_compare");
+        assert!(jr.needs_scan > 0.9);
+        assert!(jr.complexity > 1.5);
+
+        let oai_route = json!({
+            "model": "gpt-6-luna",
+            "answers": [
+                { "type": "choice", "name": "intent", "choice": "squeeze_or_trap_check", "confidence": 0.88, "probabilities": [{ "value": "squeeze_or_trap_check", "probability": 0.89 }] },
+                { "type": "predicate", "name": "needs_scan", "probability": 0.15 },
+                { "type": "predicate", "name": "needs_visual", "probability": 0.82 },
+                { "type": "score", "name": "complexity", "score": 1.6 }
+            ]
+        });
+        let or = parse_openai_chat_route(&oai_route, "gpt-6-luna", 150).expect("oai route");
+        assert_eq!(or.intent, "squeeze_or_trap_check");
+        assert!(or.needs_visual > 0.8);
+
+        let vis_body = build_openai_visual_body("gpt-6-luna", "# Brief", "AAAA");
+        assert_eq!(vis_body["input"][0]["content"][1]["type"], "input_image");
+        assert_eq!(vis_body["input"][0]["content"][1]["image_url"], "data:image/png;base64,AAAA");
+
+        let vis_resp = json!({
+            "model": "gpt-6-luna",
+            "usage": { "input_tokens": 2100, "output_tokens": 0 },
+            "answers": [
+                { "type": "choice", "name": "visual_regime", "choice": "sweep_and_reclaim", "confidence": 0.81, "probabilities": [{ "value": "sweep_and_reclaim", "probability": 0.83 }] },
+                { "type": "predicate", "name": "liquidity_sweep_detected", "probability": 0.86 },
+                { "type": "score", "name": "structure_alignment", "score": 3.4 },
+                { "type": "predicate", "name": "clean_visual_setup", "probability": 0.79 }
+            ]
+        });
+        let vv = parse_openai_visual_response(&vis_resp, "gpt-6-luna", 280, 180).expect("visual");
+        assert_eq!(vv.visual_regime, "sweep_and_reclaim");
+        assert!((vv.liquidity_sweep_detected - 0.86).abs() < 1e-6);
+        assert!(format_visual_line(&vv).contains("Sweep And Reclaim (83%)"));
     }
 
     #[test]

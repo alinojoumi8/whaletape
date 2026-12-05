@@ -57,6 +57,91 @@ pub(crate) const MARKETS: [Market; 3] = [
 pub(crate) fn market_of(name: &str) -> Option<Market> {
     MARKETS.iter().copied().find(|m| m.market == name)
 }
+
+pub(crate) fn market_for_coin(coin: &str) -> Option<Market> {
+    let target = format!("binance-perp:{}USDT", coin.trim().to_ascii_uppercase());
+    market_of(&target)
+}
+
+/// Load recent 1-minute orderbook heatmap columns for a supported coin (`BTC`, `ETH`, `SOL`),
+/// blending stored 1-minute blocks with the latest 15 minutes of 3-second (`FINE`) blocks folded
+/// to 1-minute resolution so the right edge stays live up to the last minute.
+pub(crate) async fn load_recent_minute_columns(
+    pool: &deadpool_postgres::Pool,
+    coin: &str,
+    minutes: i64,
+) -> Option<(Market, Vec<Column>)> {
+    let m = market_for_coin(coin)?;
+    let mins = minutes.clamp(15, 720);
+    let now = now_ms();
+    let from = now - mins * MINUTE.ms;
+    let fine_from = now - 15 * MINUTE.ms;
+    let min_span = MINUTE.block * MINUTE.ms;
+    let fine_span = FINE.block * FINE.ms;
+    let (k0, k1) = (from.div_euclid(MINUTE.ms), now.div_euclid(MINUTE.ms));
+    let (fk0, fk1) = (fine_from.div_euclid(FINE.ms), now.div_euclid(FINE.ms));
+
+    let client = pool.get().await.ok()?;
+    let bands = crate::heatmap_history::bands(m.market);
+    let mut min_blobs: Vec<Vec<u8>> = Vec::new();
+    for market_name in [m.market, bands.as_str()] {
+        if let Ok(rows) = client
+            .query(
+                "SELECT data FROM heatmap_block WHERE market = $1 AND res = $2 AND start > $3 AND start <= $4 ORDER BY start",
+                &[&market_name, &(MINUTE.ms as i32), &(from - min_span), &now],
+            )
+            .await
+        {
+            for r in rows {
+                min_blobs.push(r.get::<_, Vec<u8>>(0));
+            }
+        }
+    }
+    let mut fine_blobs: Vec<Vec<u8>> = Vec::new();
+    if let Ok(rows) = client
+        .query(
+            "SELECT data FROM heatmap_block WHERE market = $1 AND res = $2 AND start > $3 AND start <= $4 ORDER BY start",
+            &[&m.market, &(FINE.ms as i32), &(fine_from - fine_span), &now],
+        )
+        .await
+    {
+        for r in rows {
+            fine_blobs.push(r.get::<_, Vec<u8>>(0));
+        }
+    }
+    drop(client);
+
+    let step_ratio = MINUTE.ms / FINE.ms; // 20 fine columns per minute
+    let cols = tokio::task::spawn_blocking(move || {
+        let mut by_min: BTreeMap<i64, Column> = BTreeMap::new();
+        for blob in &min_blobs {
+            if let Some(decoded) = unpack(blob) {
+                for c in decoded.into_iter().filter(|c| (k0..=k1).contains(&c.k)) {
+                    by_min.entry(c.k).or_insert(c);
+                }
+            }
+        }
+        let mut fine_map: BTreeMap<i64, Column> = BTreeMap::new();
+        for blob in &fine_blobs {
+            if let Some(decoded) = unpack(blob) {
+                for c in decoded.into_iter().filter(|c| (fk0..=fk1).contains(&c.k)) {
+                    fine_map.entry(c.k).or_insert(c);
+                }
+            }
+        }
+        let fine_vec: Vec<Column> = fine_map.into_values().collect();
+        for folded in heat::fold(&fine_vec, step_ratio) {
+            if (k0..=k1).contains(&folded.k) {
+                by_min.insert(folded.k, folded);
+            }
+        }
+        by_min.into_values().collect::<Vec<Column>>()
+    })
+    .await
+    .ok()?;
+
+    (!cols.is_empty()).then_some((m, cols))
+}
 const STREAMS: [&str; 2] = ["wss://fstream.binance.com/public/ws", "wss://fstream.binance.com/ws"];
 const SNAPSHOT: &str = "https://fapi.binance.com/fapi/v1/depth?limit=1000&symbol=";
 /// A column this often.

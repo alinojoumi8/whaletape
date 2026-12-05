@@ -121,6 +121,7 @@ impl Telegram {
                 { "command": "watch", "description": "View or edit alert coins (e.g. /watch BTC 250k)" },
                 { "command": "eval", "description": "System-1 scorecard & bake-off (/eval, /eval test BTC, /eval mode)" },
                 { "command": "stats", "description": "Calibration scorecard (hit rate, Brier, MFE/MAE)" },
+                { "command": "visual", "description": "Multimodal 3h heatmap sweep & structure check (BTC/ETH/SOL)" },
                 { "command": "model", "description": "View or switch AI provider (auto, claude, openai, venice)" },
                 { "command": "clear", "description": "Reset AI chat memory for this chat" },
                 { "command": "help", "description": "Show WhaleTape bot commands & examples" },

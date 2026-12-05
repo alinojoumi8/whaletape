@@ -25,6 +25,7 @@ mod footprint;
 mod funding;
 mod heatmap;
 mod heatmap_history;
+mod heatmap_vision;
 mod footprint_history;
 mod footprint_lighter;
 mod seconds;
