@@ -38,7 +38,7 @@ pub const DEFAULT_JEV_MODEL: &str = "jev-latest";
 pub const DEFAULT_JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
 pub const DEFAULT_OPENAI_DECISION_MODEL: &str = "gpt-6-luna";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
-pub const DEFAULT_ALERT_MIN_P: f64 = 0.55;
+pub const DEFAULT_ALERT_MIN_P: f64 = 0.50;
 pub const DEFAULT_TRAP_MIN_P: f64 = 0.80;
 const LATEST_TTL_MS: i64 = 20 * 60_000;
 
@@ -66,11 +66,11 @@ const CONVICTION_LEVELS: [(&str, &str); 5] = [
     ("4", "High-conviction, rare institutional confluence with tight invalidation."),
 ];
 
-const Q_ALERT_WORTHY: &str = "Based strictly on this live crypto microstructure brief, is this a genuinely actionable institutional orderflow setup worth alerting an active trader right now (as opposed to choppy noise or [COVERAGE SHORT] artifacts)?";
+const Q_ALERT_WORTHY: &str = "Should an active trader receive an immediate Telegram alert on this live microstructure snapshot? Answer TRUE when 2+ independent pillars align cleanly in ONE clear direction (e.g., whale CVD anomaly or active TWAP paired with confirming OI regime, funding extreme, standing liq magnet, or non-short-coverage book skew), OR when a severe whale trap/squeeze is actively triggering at a key level. Answer FALSE when signals are neutral, routine background noise, balanced/conflicted without clear edge, or rely primarily on [COVERAGE SHORT] orderbook depth.";
 const Q_ARCHETYPE: &str = "Which single orderflow regime archetype best fits this live snapshot?";
 const Q_BIAS: &str = "What is the best immediate directional stance based on whale flow, OI regime, depth, funding, liq magnets, and positioning?";
 const Q_CONVICTION: &str = "Rate the overall institutional setup quality and cleanliness of this orderflow snapshot.";
-const Q_TRAP_RISK: &str = "Is there elevated risk that breakout or momentum traders are walking into a whale trap (spot-vs-perp divergence, heavy passive absorption against the move, pulled walls, or HL whales positioned opposite)?";
+const Q_TRAP_RISK: &str = "Answer TRUE ONLY if there is strong, active evidence of a false breakout or whale trap that directly contradicts the primary price/confluence direction: specifically (a) whale Spot CVD opposes Perp/Retail flow by >=2 sigma, OR (b) heavy passive icebergs/walls are visibly absorbing the breakout direction while OI builds into the wall, OR (c) major resting walls were just pulled/spoofed directly ahead of price. Answer FALSE for routine counter-liquidity, normal two-way market making, mild spot/perp noise, or clean single-direction trends.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -797,6 +797,15 @@ pub fn combine_verdicts(
                 )
             } else if direct_opposition && mode == DecisionMode::Gate {
                 (false, "suppressed: Jev vs OpenAI directional opposition".to_string())
+            } else if consensus.bias == "wait" {
+                (
+                    false,
+                    format!(
+                        "suppressed: consensus bias is wait (alert {:.0}%, trap {:.0}%)",
+                        consensus.alert_worthy * 100.0,
+                        consensus.trap_risk * 100.0
+                    ),
+                )
             } else if consensus.alert_worthy >= alert_min_p {
                 (
                     true,
@@ -2061,10 +2070,17 @@ mod tests {
         assert!(!opp.gate_passed);
         assert_eq!(opp.consensus.label, "Split Decision");
 
+        // Borderline alert_worthy with consensus `wait` and low trap_risk is suppressed in gate mode.
+        let j_wait = mk("jev", 0.56, "wait", 0.15, 0.15, 0.70, 0.22);
+        let o_wait = mk("openai", 0.52, "wait", 0.05, 0.05, 0.90, 0.14);
+        let wait_sup = combine_verdicts(Some(j_wait), Some(o_wait), DecisionMode::Gate, 0.50, 0.80, 1000).unwrap();
+        assert!(!wait_sup.gate_passed);
+        assert!(wait_sup.gate_reason.contains("wait"));
+
         // Strong consensus setup passes gate.
         let j_ok = mk("jev", 0.82, "bullish", 0.80, 0.05, 0.15, 0.18);
         let o_ok = mk("openai", 0.78, "bullish", 0.88, 0.02, 0.10, 0.15);
-        let pass = combine_verdicts(Some(j_ok), Some(o_ok), DecisionMode::Gate, 0.55, 0.80, 1000).unwrap();
+        let pass = combine_verdicts(Some(j_ok), Some(o_ok), DecisionMode::Gate, 0.50, 0.80, 1000).unwrap();
         assert!(pass.gate_passed);
         assert_eq!(pass.consensus.bias, "bullish");
         assert_eq!(pass.consensus.label, "2/2 Consensus");

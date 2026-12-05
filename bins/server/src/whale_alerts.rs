@@ -1268,6 +1268,7 @@ pub fn format_telegram_brief(brief: &Value) -> String {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 pub fn format_telegram_scan(scan: &Value) -> String {
     format_telegram_scan_with_tags(scan, None)
 }
