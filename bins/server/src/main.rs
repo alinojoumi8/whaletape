@@ -497,6 +497,7 @@ async fn main() -> anyhow::Result<()> {
                 max_checks_per_hour: cli.ai_trader_max_per_hour,
             });
             let confluence_alerts = whale_alerts::ConfluenceAlerts::new(cli.confluence_cooldown_min);
+            confluence_alerts.load(&pool).await;
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let state = api::AppState {
                 econ,

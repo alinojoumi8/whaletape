@@ -214,7 +214,8 @@ function AiView() {
       setSheet(errorText(e));
     }
   };
-  const leanText = (p: AiDecision['jev']) => (p?.lean ? ` (leans ${p.lean} ${prob(p.leanEdge)})` : '');
+  const leanText = (p: AiDecision['jev']) =>
+    p?.lean ? ` (leans ${p.lean} ${p.leanLongP != null ? `${prob(p.leanLongP)} up` : prob(p.leanEdge)})` : '';
   const pickText = (d: AiDecision) => `Jev: ${d.jev?.choice ?? 'no answer'}${leanText(d.jev)} · OpenAI: ${d.openai?.choice ?? 'no answer'}${leanText(d.openai)}`;
   const arrow = (p: AiDecision['jev']) => (p?.lean === 'long' ? '▲' : p?.lean === 'short' ? '▼' : '·');
 

@@ -792,7 +792,7 @@ pub const ALERT_NEWS_MIN_SCORE: i32 = 40;
 const ALERT_NEWS_WINDOW_MS: i64 = 3 * HOUR;
 
 /// What the news says about a whale alert: the line to show, and whether big news agrees with it.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertNews {
     pub line: String,

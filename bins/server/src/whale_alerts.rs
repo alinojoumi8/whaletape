@@ -29,7 +29,7 @@ use tradoor_core::format::{format_price, format_turnover};
 use tradoor_store::now_ms;
 
 use crate::api::{owner, ApiError, ApiResult, AppState};
-use crate::decisions::{self, ChatRoute, DecisionBundle, DecisionMode, VisualVerdict};
+use crate::decisions::{self, ChatRoute, DecisionMode, VisualVerdict};
 use crate::heatmap_vision;
 use crate::limits::{self, AI_ASK, AI_GLOBAL};
 use crate::llm::{ChatTurn, LlmProvider};
@@ -77,32 +77,33 @@ Rules:\n\
 4. Explicitly flag signal conflicts (e.g. spot buying vs perp shorting, or [COVERAGE SHORT] book depth).\n\
 5. Frame setups as conditional scenarios with invalidations — never give financial advice.";
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfluenceAlertRecord {
     pub id: String,
     pub at: i64,
     pub coin: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price: Option<f64>,
     pub bias: String,
     /// Score shown to the user: the tape score, moved one step by big news when there is any.
     pub score: i32,
     /// The tape score before news, when news changed it.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_score: Option<i32>,
     /// News Radar check: top story on this coin and whether it agrees with the alert.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub news: Option<crate::news::AlertNews>,
     pub anomaly_count: usize,
     pub bullish_factors: Vec<String>,
     pub bearish_factors: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_summary: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub decision: Option<DecisionBundle>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub visual: Option<VisualVerdict>,
+    /// The decision bundle as JSON (stored, so it is kept as JSON).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual: Option<Value>,
     pub delivered_owners: usize,
 }
 
@@ -207,6 +208,24 @@ impl ConfluenceAlerts {
 
     pub fn recent_count(&self) -> usize {
         self.recent.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Loads the newest saved alerts into memory at start, so a restart keeps them.
+    pub async fn load(&self, pool: &deadpool_postgres::Pool) {
+        let rows = match pool.get().await {
+            Ok(c) => c
+                .query("SELECT record FROM whale_alert ORDER BY at DESC LIMIT $1", &[&(MAX_RECENT_ALERTS as i64)])
+                .await
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let recs: Vec<ConfluenceAlertRecord> =
+            rows.iter().filter_map(|r| serde_json::from_value(r.get::<_, Value>(0)).ok()).collect();
+        tracing::info!(alerts = recs.len(), "loaded saved whale alerts");
+        if let Ok(mut guard) = self.recent.lock() {
+            guard.clear();
+            guard.extend(recs);
+        }
     }
 
     fn record(&self, rec: ConfluenceAlertRecord) {
@@ -612,7 +631,7 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
             s1 = decision.is_some(),
             "confluence alert triggered"
         );
-        state.confluence_alerts.record(ConfluenceAlertRecord {
+        let rec = ConfluenceAlertRecord {
             id: format!("conf:{coin}:{now}"),
             at: now,
             coin,
@@ -625,12 +644,40 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
             bullish_factors: bull,
             bearish_factors: bear,
             ai_summary,
-            decision,
-            visual,
+            decision: decision.and_then(|d| serde_json::to_value(d).ok()),
+            visual: visual.and_then(|v| serde_json::to_value(v).ok()),
             delivered_owners: delivered,
-        });
+        };
+        save_alert(&state.pool, &rec).await;
+        state.confluence_alerts.record(rec);
     }
     Ok(())
+}
+
+/// Saves one alert so it survives a restart. A failure is logged and the alert stays in memory.
+async fn save_alert(pool: &deadpool_postgres::Pool, rec: &ConfluenceAlertRecord) {
+    let Ok(record) = serde_json::to_value(rec) else { return };
+    let res = match pool.get().await {
+        Ok(c) => c
+            .execute(
+                "INSERT INTO whale_alert (id, at, coin, record) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING",
+                &[&rec.id, &rec.at, &rec.coin, &record],
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = res {
+        tracing::warn!(error = %e, coin = %rec.coin, "could not save whale alert");
+    }
+}
+
+/// Alerts at or after `since` from the database, newest first.
+pub async fn alerts_since(pool: &deadpool_postgres::Pool, since: i64) -> Option<Vec<ConfluenceAlertRecord>> {
+    let c = pool.get().await.ok()?;
+    let rows = c.query("SELECT record FROM whale_alert WHERE at >= $1 ORDER BY at DESC LIMIT 500", &[&since]).await.ok()?;
+    Some(rows.iter().filter_map(|r| serde_json::from_value(r.get::<_, Value>(0)).ok()).collect())
 }
 
 // ---------------------------------------------------------------- HTTP Handlers
@@ -2205,6 +2252,45 @@ fn parse_coin_and_window_args(args: &str, default_coin: &str) -> (String, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_alert_reads_back() {
+        let rec = ConfluenceAlertRecord {
+            id: "conf:BTC:1".into(),
+            at: 1,
+            coin: "BTC".into(),
+            price: Some(100.0),
+            bias: "bullish".into(),
+            score: 4,
+            raw_score: Some(3),
+            news: Some(crate::news::AlertNews {
+                line: "l".into(),
+                headline: "h".into(),
+                direction: "bullish".into(),
+                story_score: Some(50),
+                agrees: Some(true),
+                score_adj: 1,
+            }),
+            anomaly_count: 2,
+            bullish_factors: vec!["a".into()],
+            bearish_factors: vec![],
+            ai_summary: None,
+            decision: Some(json!({ "x": 1 })),
+            visual: None,
+            delivered_owners: 1,
+        };
+        let back: ConfluenceAlertRecord = serde_json::from_value(serde_json::to_value(&rec).unwrap()).unwrap();
+        assert_eq!(back.raw_score, Some(3));
+        assert_eq!(back.news.and_then(|n| n.agrees), Some(true));
+        assert_eq!(back.decision, Some(json!({ "x": 1 })));
+        // Older rows without the optional fields still read.
+        let old: ConfluenceAlertRecord = serde_json::from_value(json!({
+            "id": "i", "at": 2, "coin": "ETH", "bias": "bearish", "score": -3, "anomalyCount": 1,
+            "bullishFactors": [], "bearishFactors": [], "deliveredOwners": 0
+        }))
+        .unwrap();
+        assert!(old.news.is_none() && old.price.is_none());
+    }
 
     #[test]
     fn confluence_gate_enforces_cooldown_and_allows_flip_or_conviction_jump() {

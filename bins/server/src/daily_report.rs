@@ -172,9 +172,12 @@ async fn ai_section(state: &AppState) -> Vec<String> {
 }
 
 /// Whale alerts of the last 24h and how many had big news on the same or the other side.
-fn alerts_section(state: &AppState) -> Vec<String> {
+async fn alerts_section(state: &AppState) -> Vec<String> {
     let since = now_ms() - DAY;
-    let alerts: Vec<_> = state.confluence_alerts.recent(None, 50).into_iter().filter(|a| a.at >= since).collect();
+    let alerts = match crate::whale_alerts::alerts_since(&state.pool, since).await {
+        Some(a) => a,
+        None => state.confluence_alerts.recent(None, 50).into_iter().filter(|a| a.at >= since).collect(),
+    };
     let agree = alerts.iter().filter(|a| a.news.as_ref().and_then(|n| n.agrees) == Some(true)).count();
     let against = alerts.iter().filter(|a| a.news.as_ref().and_then(|n| n.agrees) == Some(false)).count();
     let mut coins: Vec<String> = alerts.iter().map(|a| a.coin.clone()).collect();
@@ -192,7 +195,7 @@ pub async fn build(state: &AppState) -> String {
     let mut lines = vec!["☀️ Tradoor daily report".to_string()];
     lines.extend(news_section(state).await);
     lines.push(String::new());
-    lines.extend(alerts_section(state));
+    lines.extend(alerts_section(state).await);
     lines.push(String::new());
     lines.extend(ai_section(state).await);
     lines.push(String::new());

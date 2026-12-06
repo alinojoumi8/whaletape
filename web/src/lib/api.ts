@@ -133,6 +133,8 @@ export interface AiPick {
   /** The side the model tilted to, even on a skip; null when long and short are about equal. */
   lean?: 'long' | 'short' | null;
   leanEdge?: number | null;
+  /** P(long) from the forced up-or-down question (no skip), when asked. */
+  leanLongP?: number | null;
 }
 
 /** How often a model's lean was right after 1h and 4h (signed moves, in %). */
