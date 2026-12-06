@@ -43,6 +43,7 @@ mod news_feeds;
 mod news_story;
 mod news_tg;
 mod ai_trader;
+mod daily_report;
 mod news_wm;
 mod notify;
 mod liquidations;
@@ -252,6 +253,12 @@ struct Cli {
     /// Most checks per hour (each check is two model calls).
     #[arg(long, env = "TRADOOR_AI_TRADER_MAX_PER_HOUR", default_value_t = 20)]
     ai_trader_max_per_hour: u32,
+    /// Daily Telegram report (top news, AI checks and leans, whale alerts, paper scorecard): `on` or `off`.
+    #[arg(long, env = "TRADOOR_DAILY_REPORT", default_value = "off")]
+    daily_report: String,
+    /// UTC hour the daily report goes out (0-23). 12 UTC is 7:00 in Toronto in winter.
+    #[arg(long, env = "TRADOOR_DAILY_REPORT_HOUR_UTC", default_value_t = 12)]
+    daily_report_hour_utc: u32,
 }
 
 #[derive(Subcommand)]
@@ -529,6 +536,7 @@ async fn main() -> anyhow::Result<()> {
             whale_alerts::start(state.clone());
             news::spawn(state.clone());
             ai_trader::spawn(state.clone());
+            daily_report::spawn(state.clone(), daily_report::parse_schedule(&cli.daily_report, cli.daily_report_hour_utc));
             let app = api::router(state, cli.data_dir.clone(), cli.web_dir.clone());
             let listener = tokio::net::TcpListener::bind(cli.bind).await.with_context(|| format!("binding {}", cli.bind))?;
             tracing::info!(addr = %cli.bind, "listening");

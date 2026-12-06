@@ -1804,6 +1804,18 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
                                 </div>
                               )}
                             </Show>
+                            <Show when={a.news}>
+                              {(n) => (
+                                <div class="wh-ctx-row dim" style={{ 'font-size': '.56rem' }} data-tip={n().line}>
+                                  <span classList={{ bull: n().agrees === true, bear: n().agrees === false }}>
+                                    {n().agrees === true ? '📰 News agrees' : n().agrees === false ? '⚠ News disagrees' : 'News'}
+                                    {n().storyScore !== null ? ` · ${n().storyScore}` : ''}
+                                    {a.rawScore !== undefined ? ` · score ${a.rawScore >= 0 ? '+' : ''}${a.rawScore}→${a.score >= 0 ? '+' : ''}${a.score}` : ''}
+                                  </span>
+                                  <span class="wh-news-head">{n().headline.slice(0, 60)}</span>
+                                </div>
+                              )}
+                            </Show>
                             <Show when={a.aiSummary}>
                               {(s) => <div class="wh-ai-msg-body">{s()}</div>}
                             </Show>

@@ -244,6 +244,7 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/news/status", get(crate::news::get_status))
         .route("/ai-trader", get(crate::ai_trader::get_ai_trader))
         .route("/ai-trader/sheet", get(crate::ai_trader::get_sheet))
+        .route("/daily-report", get(crate::daily_report::get_daily_report))
         .route("/whales/visual/heatmap.png", get(heatmap_vision::get_heatmap_png))
         .route("/whales/visual/verify", axum::routing::post(decisions::post_visual_verify))
         .route("/whales/positions", get(whale_positions))

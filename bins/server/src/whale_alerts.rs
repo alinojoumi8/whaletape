@@ -86,7 +86,14 @@ pub struct ConfluenceAlertRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub price: Option<f64>,
     pub bias: String,
+    /// Score shown to the user: the tape score, moved one step by big news when there is any.
     pub score: i32,
+    /// The tape score before news, when news changed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_score: Option<i32>,
+    /// News Radar check: top story on this coin and whether it agrees with the alert.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub news: Option<crate::news::AlertNews>,
     pub anomaly_count: usize,
     pub bullish_factors: Vec<String>,
     pub bearish_factors: Vec<String>,
@@ -523,10 +530,13 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
                 fmt_alert_price(pt.target_2r),
             ));
         }
-        // News Radar: the strongest fresh story on this coin, so the alert says why it may be moving.
-        if let Some(line) = crate::news::explain_line(state, &coin, bias).await {
-            note_parts.push(line);
+        // News Radar: the top-scored story on this coin (3h). Big news (score >= 40) tags the alert and
+        // moves the shown score one step; the gate and cooldown keep using the raw score.
+        let news = crate::news::alert_news(state, &coin, bias, score).await;
+        if let Some(n) = &news {
+            note_parts.push(n.line.clone());
         }
+        let shown_score = score + news.as_ref().map_or(0, |n| n.score_adj);
         let decision_note = (!note_parts.is_empty()).then(|| note_parts.join("\n"));
 
         // Tier-2 System-2 LLM narrator (only invoked after System-1 passes).
@@ -563,7 +573,7 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
                             &c_ref,
                             price,
                             &b_str,
-                            score,
+                            shown_score,
                             anomaly_count,
                             &bull_c,
                             &bear_c,
@@ -594,6 +604,8 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
             coin = %coin,
             bias,
             score,
+            shown_score,
+            news_agrees = ?news.as_ref().and_then(|n| n.agrees),
             anomalies = anomaly_count,
             delivered,
             ai = ai_summary.is_some(),
@@ -606,7 +618,9 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
             coin,
             price,
             bias: bias.to_string(),
-            score,
+            score: shown_score,
+            raw_score: (shown_score != score).then_some(score),
+            news,
             anomaly_count,
             bullish_factors: bull,
             bearish_factors: bear,
@@ -1228,6 +1242,7 @@ fn telegram_help_text(state: &AppState, chat_provider: Option<LlmProvider>) -> S
          /eval [24h|72h|test COIN|mode shadow|gate] — System-1 scorecard & bake-off (alias: /stats)\n\
          /paper [7d|30d|COIN] — Shadow paper-trade R-multiple scorecard & open positions\n\
          /news [eval 7d|macro] — News Radar: top graded stories, scorecard, macro context\n\
+         /digest — Daily report now: top news, AI checks and leans, whale alerts, paper scorecard\n\
          /visual [BTC|ETH|SOL] — 3h heatmap PNG photo + multimodal sweep & structure check\n\
          /model [auto|claude|openai|openrouter|venice] — Switch AI model\n\
          /clear — Reset chat memory\n\
@@ -1999,6 +2014,7 @@ pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, r
             "/eval" | "/decisions" | "/stats" => handle_telegram_eval(state, chat_id, &snap.last_coin, args).await,
             "/paper" | "/pnl" => handle_telegram_paper(state, args).await,
             "/news" => crate::news::telegram_news(state, args).await,
+            "/digest" | "/daily" => crate::daily_report::build(state).await,
             "/visual" | "/heatmap" => handle_telegram_visual(state, chat_id, &snap.last_coin, args).await,
             "/scan" => {
                 let w_min = args

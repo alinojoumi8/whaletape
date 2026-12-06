@@ -786,23 +786,89 @@ pub(crate) async fn recent_stories_for(state: &AppState, coin: &str, since: i64,
         .unwrap_or_default()
 }
 
-/// One line for a whale alert: the strongest story on this coin in the last hour, marked when it runs against the alert.
-pub async fn explain_line(state: &AppState, coin: &str, alert_bias: &str) -> Option<String> {
+/// Story score at or above this counts as big news that can tag a whale alert.
+pub const ALERT_NEWS_MIN_SCORE: i32 = 40;
+/// How far back a whale alert looks for news on its coin.
+const ALERT_NEWS_WINDOW_MS: i64 = 3 * HOUR;
+
+/// What the news says about a whale alert: the line to show, and whether big news agrees with it.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlertNews {
+    pub line: String,
+    pub headline: String,
+    pub direction: String,
+    pub story_score: Option<i32>,
+    /// `Some(true)` big news agrees with the alert, `Some(false)` it runs against it, `None` no big news.
+    pub agrees: Option<bool>,
+    /// Points added to the alert score: +1 toward the bias when news agrees, 1 toward zero when it disagrees.
+    pub score_adj: i32,
+}
+
+/// Whether a story backs an alert: `None` when the story is too small or either side is neutral.
+pub fn news_agreement(alert_bias: &str, direction: &str, story_score: Option<i32>) -> Option<bool> {
+    if story_score.unwrap_or(0) < ALERT_NEWS_MIN_SCORE {
+        return None;
+    }
+    match (alert_bias, direction) {
+        ("bullish", "bullish") | ("bearish", "bearish") => Some(true),
+        ("bullish", "bearish") | ("bearish", "bullish") => Some(false),
+        _ => None,
+    }
+}
+
+/// Score change from news: agree pushes the score one step further from zero, disagree one step toward it.
+pub fn news_score_adj(score: i32, agrees: Option<bool>) -> i32 {
+    match agrees {
+        Some(true) => score.signum(),
+        Some(false) if score != 0 => -score.signum(),
+        _ => 0,
+    }
+}
+
+/// The news check for a whale alert: the highest-scored story on this coin in the last 3h.
+pub async fn alert_news(state: &AppState, coin: &str, alert_bias: &str, alert_score: i32) -> Option<AlertNews> {
     if state.news.mode == NewsMode::Off {
         return None;
     }
     let now = now_ms();
-    let s = recent_stories_for(state, coin, now - HOUR, 1).await.into_iter().next()?;
-    let against = matches!((alert_bias, s.direction.as_str()), ("bullish", "bearish") | ("bearish", "bullish"));
-    let lead = if against && s.magnitude >= 4.0 { "⚠ News against this" } else { "News" };
-    Some(format!(
-        "{lead} ({}, impact {:.0}/5, {} src, {} ago): {}",
-        s.direction,
-        s.magnitude,
-        s.source_count,
-        fmt_age(now - s.first_at),
-        s.headline.chars().take(140).collect::<String>()
-    ))
+    let client = state.work.get().await.ok()?;
+    let rows = client
+        .query(
+            "SELECT headline, COALESCE(direction, 'neutral'), magnitude, relevance_p, bull_p, bear_p, models_agreed,
+                    source_count, COALESCE(first_published_at, first_seen_at)
+             FROM news_story
+             WHERE $1 = ANY(coins) AND classified_at >= $2 AND relevance_p >= $3 AND direction <> 'neutral'
+             ORDER BY magnitude DESC, relevance_p DESC, id DESC
+             LIMIT 20",
+            &[&coin, &(now - ALERT_NEWS_WINDOW_MS), &state.news.min_relevance],
+        )
+        .await
+        .ok()?;
+    let best = rows
+        .iter()
+        .map(|r| (story_score(r.get(3), r.get(2), r.get(4), r.get(5), r.get(6)), r))
+        .max_by_key(|(sc, _)| sc.unwrap_or(-1))?;
+    let (sc, r) = best;
+    let headline: String = r.get(0);
+    let direction: String = r.get(1);
+    let magnitude: Option<f64> = r.get(2);
+    let sources: i32 = r.get(7);
+    let first_at: i64 = r.get(8);
+    let agrees = news_agreement(alert_bias, &direction, sc);
+    let lead = match agrees {
+        Some(true) => "📰 News agrees",
+        Some(false) => "⚠ News disagrees",
+        None => "News",
+    };
+    let line = format!(
+        "{lead} ({direction}, score {}, impact {:.0}/5, {sources} src, {} ago): {}",
+        sc.map_or_else(|| "–".to_string(), |v| v.to_string()),
+        magnitude.unwrap_or(0.0),
+        fmt_age(now - first_at),
+        headline.chars().take(140).collect::<String>()
+    );
+    Some(AlertNews { line, headline, direction, story_score: sc, agrees, score_adj: news_score_adj(alert_score, agrees) })
 }
 
 /// The news block for the decision gate's prompt, when `TRADOOR_NEWS_CONTEXT` asks for one.
@@ -1348,6 +1414,21 @@ mod tests {
 
     fn row(direction: &str, state: &str, ret_1h: Option<f64>) -> EvalRow {
         EvalRow { direction: direction.into(), state: state.into(), category: "security".into(), fast_lane: true, magnitude: 4.0, latency_ms: 3 * MINUTE, ret_15m: None, ret_1h, ret_4h: None }
+    }
+
+    #[test]
+    fn alert_news_tags_only_big_news() {
+        assert_eq!(news_agreement("bullish", "bullish", Some(55)), Some(true));
+        assert_eq!(news_agreement("bearish", "bullish", Some(40)), Some(false));
+        assert_eq!(news_agreement("bullish", "bullish", Some(39)), None);
+        assert_eq!(news_agreement("bullish", "bullish", None), None);
+        assert_eq!(news_agreement("conflicted", "bearish", Some(80)), None);
+        assert_eq!(news_score_adj(3, Some(true)), 1);
+        assert_eq!(news_score_adj(-2, Some(true)), -1);
+        assert_eq!(news_score_adj(-2, Some(false)), 1);
+        assert_eq!(news_score_adj(2, Some(false)), -1);
+        assert_eq!(news_score_adj(0, Some(false)), 0);
+        assert_eq!(news_score_adj(3, None), 0);
     }
 
     #[test]

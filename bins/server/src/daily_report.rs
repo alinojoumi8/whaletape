@@ -1,0 +1,229 @@
+//! Daily report: once a day, one Telegram message with the top news, the AI paper trader's checks and
+//! leans, whale alerts with their news tags, and the paper-trade scorecard. `/digest` sends it on demand.
+//!
+//! It only reads what the other parts already store; it calls no model.
+
+use std::time::Duration;
+
+use axum::extract::{Query, State};
+use axum::Json;
+use serde_json::{json, Value};
+
+use crate::api::{ApiResult, AppState};
+use tradoor_store::now_ms;
+
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 24 * HOUR;
+/// Stories below this score stay out of the report.
+const MIN_STORY_SCORE: i32 = 20;
+const TOP_STORIES: usize = 5;
+
+/// When the report goes out: `None` is off, else the UTC hour (0-23).
+pub fn parse_schedule(mode: &str, hour_utc: u32) -> Option<u32> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Some(hour_utc.min(23)),
+        _ => None,
+    }
+}
+
+/// Starts the daily sender when a schedule is set and Telegram or another notifier exists.
+pub fn spawn(state: AppState, hour_utc: Option<u32>) {
+    let Some(hour) = hour_utc else { return };
+    if state.notify.is_none() {
+        tracing::info!("daily report is on but no notifier is set up; nothing will be sent");
+        return;
+    }
+    tracing::info!(hour_utc = hour, "daily report scheduled");
+    tokio::spawn(async move {
+        let mut last_day: Option<i64> = None;
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let now = now_ms();
+            let day = now.div_euclid(DAY);
+            let hour_now = (now.rem_euclid(DAY) / HOUR) as u32;
+            if hour_now != hour || last_day == Some(day) {
+                continue;
+            }
+            last_day = Some(day);
+            let text = build(&state).await;
+            let owners = recipients(&state).await;
+            if let Some(notify) = &state.notify {
+                for own in &owners {
+                    let t = text.clone();
+                    notify.send_to_owner(own, move |_| t.clone()).await;
+                }
+            }
+            tracing::info!(owners = owners.len(), "daily report sent");
+        }
+    });
+}
+
+/// Owners with at least one Telegram chat that is not muted.
+async fn recipients(state: &AppState) -> Vec<String> {
+    let Ok(client) = state.pool.get().await else { return Vec::new() };
+    client
+        .query("SELECT DISTINCT owner FROM telegram_chat WHERE NOT muted", &[])
+        .await
+        .map(|rows| rows.iter().map(|r| r.get(0)).collect())
+        .unwrap_or_default()
+}
+
+fn pct(v: &Value) -> String {
+    v.as_f64().map_or_else(|| "–".to_string(), |x| format!("{}{x:.2}%", if x > 0.0 { "+" } else { "" }))
+}
+
+fn rate(v: &Value) -> String {
+    v.as_f64().map_or_else(|| "–".to_string(), |x| format!("{:.0}%", x * 100.0))
+}
+
+fn arrow(direction: &str) -> &'static str {
+    match direction {
+        "bullish" => "▲",
+        "bearish" => "▼",
+        _ => "•",
+    }
+}
+
+/// The top stories of the last 24h, highest score first.
+async fn news_section(state: &AppState) -> Vec<String> {
+    let q = crate::news::NewsQuery { coin: None, since: None, limit: Some(200), hours: Some(24), min_score: Some(MIN_STORY_SCORE) };
+    let Ok(Json(v)) = crate::news::get_stories(State(state.clone()), Query(q)).await else {
+        return vec!["📰 News: not available".into()];
+    };
+    let mut stories: Vec<&Value> = v["stories"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    stories.sort_by_key(|s| -s["score"].as_i64().unwrap_or(0));
+    let mut out = vec![format!("📰 Top news (24h, score {MIN_STORY_SCORE}+): {} stories", stories.len())];
+    for s in stories.iter().take(TOP_STORIES) {
+        let coins: Vec<&str> = s["coins"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        let headline: String = s["headline"].as_str().unwrap_or("").chars().take(110).collect();
+        let moved = &s["event"]["ret1hPct"];
+        let moved = if moved.is_null() { String::new() } else { format!(" · 1h {}", pct(moved)) };
+        out.push(format!(
+            "{} {} [{}] {}{moved}",
+            arrow(s["direction"].as_str().unwrap_or("")),
+            s["score"].as_i64().unwrap_or(0),
+            if coins.is_empty() { "macro".to_string() } else { coins.join(",") },
+            headline
+        ));
+    }
+    out
+}
+
+fn lean_line(name: &str, m: &Value) -> String {
+    let a = &m["all"];
+    let s = &m["strong"];
+    format!(
+        "  {name}: {} leans · 1h hit {} · 4h hit {} ({} graded, avg {}) · strong 4h {} (n={})",
+        a["count"].as_u64().unwrap_or(0),
+        rate(&a["hitRate1h"]),
+        rate(&a["hitRate4h"]),
+        a["graded4h"].as_u64().unwrap_or(0),
+        pct(&a["avgRet4hPct"]),
+        rate(&s["hitRate4h"]),
+        s["count"].as_u64().unwrap_or(0),
+    )
+}
+
+fn report_line(name: &str, r: &Value) -> String {
+    format!(
+        "  {name}: {} trades ({} open) · win {} · {:+.2}R total · exp {}",
+        r["totalTrades"].as_u64().unwrap_or(0),
+        r["openCount"].as_u64().unwrap_or(0),
+        rate(&r["winRate"]),
+        r["totalR"].as_f64().unwrap_or(0.0),
+        r["expectancyR"].as_f64().map_or_else(|| "–".to_string(), |x| format!("{x:+.2}R")),
+    )
+}
+
+/// AI checks of the last 24h, leans over 7 days, and the paper scorecard per source.
+async fn ai_section(state: &AppState) -> Vec<String> {
+    let q = |hours| crate::ai_trader::AiQuery { hours: Some(hours), coin: None, limit: Some(1) };
+    let day = crate::ai_trader::get_ai_trader(State(state.clone()), Query(q(24))).await;
+    let week = crate::ai_trader::get_ai_trader(State(state.clone()), Query(q(24 * 7))).await;
+    let (Ok(Json(day)), Ok(Json(week))) = (day, week) else {
+        return vec!["🤖 AI trader: not available".into()];
+    };
+    let mode = day["status"]["mode"].as_str().unwrap_or("off");
+    let picks = &day["picks"];
+    let n = |k: &str| picks[k]["count"].as_u64().unwrap_or(0);
+    let mut out = vec![format!(
+        "🤖 AI paper trader ({mode}) 24h: {} checks · {} long · {} short · {} skip",
+        n("long") + n("short") + n("skip"),
+        n("long"),
+        n("short"),
+        n("skip")
+    )];
+    out.push("  Leans, 7 days (side each model tilted to, graded even on skips):".into());
+    for (k, name) in [("jev", "Jev"), ("openai", "OpenAI"), ("both", "Both same side")] {
+        let m = &week["leans"]["models"][k];
+        if !m.is_null() {
+            out.push(lean_line(name, m));
+        }
+    }
+    if let Some(reports) = week["reports"].as_object().filter(|r| !r.is_empty()) {
+        out.push("📒 Paper trades, 7 days:".into());
+        let mut keys: Vec<&String> = reports.keys().collect();
+        keys.sort();
+        for k in keys {
+            out.push(report_line(k, &reports[k]));
+        }
+    }
+    out
+}
+
+/// Whale alerts of the last 24h and how many had big news on the same or the other side.
+fn alerts_section(state: &AppState) -> Vec<String> {
+    let since = now_ms() - DAY;
+    let alerts: Vec<_> = state.confluence_alerts.recent(None, 50).into_iter().filter(|a| a.at >= since).collect();
+    let agree = alerts.iter().filter(|a| a.news.as_ref().and_then(|n| n.agrees) == Some(true)).count();
+    let against = alerts.iter().filter(|a| a.news.as_ref().and_then(|n| n.agrees) == Some(false)).count();
+    let mut coins: Vec<String> = alerts.iter().map(|a| a.coin.clone()).collect();
+    coins.sort();
+    coins.dedup();
+    vec![format!(
+        "🐋 Whale alerts 24h: {}{} · news agrees {agree} · news disagrees {against}",
+        alerts.len(),
+        if coins.is_empty() { String::new() } else { format!(" ({})", coins.join(" ")) }
+    )]
+}
+
+/// The whole report as plain text.
+pub async fn build(state: &AppState) -> String {
+    let mut lines = vec!["☀️ Tradoor daily report".to_string()];
+    lines.extend(news_section(state).await);
+    lines.push(String::new());
+    lines.extend(alerts_section(state));
+    lines.push(String::new());
+    lines.extend(ai_section(state).await);
+    lines.push(String::new());
+    lines.push("Paper only. No real orders.".into());
+    lines.join("\n")
+}
+
+/// `GET /api/daily-report`: the report text as it would be sent now.
+pub async fn get_daily_report(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({ "text": build(&state).await, "now": now_ms() })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedule_parses() {
+        assert_eq!(parse_schedule("on", 12), Some(12));
+        assert_eq!(parse_schedule("ON", 30), Some(23));
+        assert_eq!(parse_schedule("off", 12), None);
+        assert_eq!(parse_schedule("", 12), None);
+    }
+
+    #[test]
+    fn formats_numbers() {
+        assert_eq!(pct(&json!(1.234)), "+1.23%");
+        assert_eq!(pct(&json!(-0.5)), "-0.50%");
+        assert_eq!(pct(&Value::Null), "–");
+        assert_eq!(rate(&json!(0.58)), "58%");
+        let m = json!({ "all": { "count": 3, "hitRate1h": 0.5, "hitRate4h": null, "graded4h": 0, "avgRet4hPct": null }, "strong": { "count": 1, "hitRate4h": null } });
+        assert!(lean_line("Jev", &m).contains("3 leans · 1h hit 50%"));
+    }
+}

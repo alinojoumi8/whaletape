@@ -1059,3 +1059,6 @@
 }
 .wh-eval-tbl td.bull { color: var(--bull); font-weight: 600; }
 .wh-eval-tbl td.bear { color: var(--bear); font-weight: 600; }
+.wh-ctx-row .bull { color: var(--bull); }
+.wh-ctx-row .bear { color: var(--bear); }
+.wh-news-head { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }

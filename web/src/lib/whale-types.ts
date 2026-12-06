@@ -502,6 +502,10 @@ export interface ConfluenceAlertRecord {
   price?: number;
   bias: 'bullish' | 'bearish' | 'conflicted' | 'neutral';
   score: number;
+  /** Tape score before news moved it, when news changed it. */
+  rawScore?: number;
+  /** News Radar check: top story on the coin (3h) and whether big news agrees with the alert. */
+  news?: { line: string; headline: string; direction: string; storyScore: number | null; agrees: boolean | null; scoreAdj: number };
   anomalyCount: number;
   bullishFactors: string[];
   bearishFactors: string[];
