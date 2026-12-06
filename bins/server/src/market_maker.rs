@@ -72,7 +72,7 @@ const WHALE_TTL_MS: i64 = 15 * 60_000;
 const WHALE_PULL: f64 = 0.75;
 const DAY_MS: i64 = 86_400_000;
 /// Default UTC daily loss stop per strategy, in USDT (0 disables).
-pub const DEFAULT_DAILY_LOSS_USD: f64 = 500.0;
+pub const DEFAULT_DAILY_LOSS_USD: f64 = 5_000.0;
 const STRATEGIES: [&str; 3] = ["fixed", "stoikov", "flow"];
 
 /// Binance perpetuals' price step, per coin.
