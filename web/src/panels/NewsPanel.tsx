@@ -214,7 +214,9 @@ function AiView() {
       setSheet(errorText(e));
     }
   };
-  const pickText = (d: AiDecision) => `Jev: ${d.jev?.choice ?? 'no answer'} · OpenAI: ${d.openai?.choice ?? 'no answer'}`;
+  const leanText = (p: AiDecision['jev']) => (p?.lean ? ` (leans ${p.lean} ${prob(p.leanEdge)})` : '');
+  const pickText = (d: AiDecision) => `Jev: ${d.jev?.choice ?? 'no answer'}${leanText(d.jev)} · OpenAI: ${d.openai?.choice ?? 'no answer'}${leanText(d.openai)}`;
+  const arrow = (p: AiDecision['jev']) => (p?.lean === 'long' ? '▲' : p?.lean === 'short' ? '▼' : '·');
 
   return (
     <div class="nw-list">
@@ -257,6 +259,41 @@ function AiView() {
               </For>
             </div>
 
+            <Show when={d().leans}>
+              {(l) => (
+                <>
+                  <div class="nw-sect" data-tip={`Even on a skip, each model gives long and short odds. The bigger one is its lean. We grade the lean as if it were a trade. Strong = gap of ${Math.round(l().strongEdge * 100)} points or more.`}>
+                    {tl('Leans (graded even on skips)')}
+                  </div>
+                  <div class="nw-leans">
+                    <span class="nw-dim" />
+                    <span class="nw-dim">{tl('leans')}</span>
+                    <span class="nw-dim">1h {tl('hit')}</span>
+                    <span class="nw-dim">4h {tl('hit')}</span>
+                    <span class="nw-dim">4h {tl('avg')}</span>
+                    <span class="nw-dim">{tl('strong')} 4h</span>
+                    <For each={[['jev', 'Jev'], ['openai', 'OpenAI'], ['both', tl('Both same side')]] as const}>
+                      {([k, name]) => {
+                        const m = () => l().models[k];
+                        return (
+                          <>
+                            <b>{name}</b>
+                            <span class="num">{m()?.all.count ?? 0}</span>
+                            <span class="num" data-tip={`${m()?.all.graded1h ?? 0} graded`}>{prob(m()?.all.hitRate1h)}</span>
+                            <span class="num" data-tip={`${m()?.all.graded4h ?? 0} graded`}>{prob(m()?.all.hitRate4h)}</span>
+                            <span class="num" classList={{ up: (m()?.all.avgRet4hPct ?? 0) > 0, down: (m()?.all.avgRet4hPct ?? 0) < 0 }}>{pct(m()?.all.avgRet4hPct)}</span>
+                            <span class="num" data-tip={`${m()?.strong.count ?? 0} strong leans, ${m()?.strong.graded4h ?? 0} graded`}>
+                              {prob(m()?.strong.hitRate4h)} <span class="nw-dim">({m()?.strong.count ?? 0})</span>
+                            </span>
+                          </>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </>
+              )}
+            </Show>
+
             <Show when={d().open.length > 0}>
               <div class="nw-sect">{tl('Open AI trades')}</div>
               <For each={d().open}>
@@ -292,6 +329,9 @@ function AiView() {
                   <span class="nw-act" classList={{ up: x.action === 'long', down: x.action === 'short' }}>
                     {x.action.toUpperCase()}
                     <Show when={x.actionP !== null}> {prob(x.actionP)}</Show>
+                  </span>
+                  <span class="nw-dim nw-lean" data-tip="Lean of Jev / OpenAI: the side each tilted to">
+                    J{arrow(x.jev)} O{arrow(x.openai)}
                   </span>
                   <span class="nw-dim nw-why">
                     {x.trigger.replace('_', ' ')} · {x.why}

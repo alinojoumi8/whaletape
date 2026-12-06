@@ -130,6 +130,20 @@ export interface AiPick {
   longP: number | null;
   shortP: number | null;
   skipP: number | null;
+  /** The side the model tilted to, even on a skip; null when long and short are about equal. */
+  lean?: 'long' | 'short' | null;
+  leanEdge?: number | null;
+}
+
+/** How often a model's lean was right after 1h and 4h (signed moves, in %). */
+export interface AiLeanStats {
+  count: number;
+  graded1h: number;
+  hitRate1h: number | null;
+  avgRet1hPct: number | null;
+  graded4h: number;
+  hitRate4h: number | null;
+  avgRet4hPct: number | null;
 }
 
 /** One check by the AI paper trader: both models' picks and what came of it. */
@@ -182,6 +196,7 @@ export interface AiTraderData {
   now: number;
   status: { mode: string; coins: string[]; minP: number; everyMin: number; configured: boolean; sinceStart: { checks: number; trades: number; skips: number; disagreements: number; failures: number; lastCheckAt: number } };
   picks: Record<string, { count: number; graded4h: number; avgSignedRet4hPct: number | null; hitRate4h: number | null }>;
+  leans?: { minEdge: number; strongEdge: number; models: Record<string, { all: AiLeanStats; strong: AiLeanStats }> };
   reports: Record<string, PaperReportSummary>;
   open: PaperTrade[];
   closed: PaperTrade[];

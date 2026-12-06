@@ -578,6 +578,55 @@ fn signed_ret(action: &str, ret: Option<f64>) -> Option<f64> {
     }
 }
 
+/// Smallest long/short gap that counts as a lean; below it the model has no side (OpenAI often gives 0 and 0).
+const LEAN_MIN_EDGE: f64 = 0.02;
+/// A lean at least this wide is "strong".
+const LEAN_STRONG_EDGE: f64 = 0.15;
+
+/// The side a model tilted to, even when it said skip, and how far: `(side, longP - shortP gap)`.
+fn lean(long_p: Option<f64>, short_p: Option<f64>) -> Option<(&'static str, f64)> {
+    let (l, s) = (long_p?, short_p?);
+    let edge = (l - s).abs();
+    (edge >= LEAN_MIN_EDGE).then(|| (if l > s { "long" } else { "short" }, edge))
+}
+
+/// Running score of leans: how often the tilted side was right after 1h and 4h.
+#[derive(Default)]
+struct LeanStats {
+    count: usize,
+    g1: usize,
+    sum1: f64,
+    win1: usize,
+    g4: usize,
+    sum4: f64,
+    win4: usize,
+}
+
+impl LeanStats {
+    fn add(&mut self, side: &str, ret1: Option<f64>, ret4: Option<f64>) {
+        self.count += 1;
+        if let Some(r) = signed_ret(side, ret1) {
+            self.g1 += 1;
+            self.sum1 += r;
+            self.win1 += usize::from(r > 0.0);
+        }
+        if let Some(r) = signed_ret(side, ret4) {
+            self.g4 += 1;
+            self.sum4 += r;
+            self.win4 += usize::from(r > 0.0);
+        }
+    }
+
+    fn json(&self) -> Value {
+        let avg = |sum: f64, n: usize| (n > 0).then(|| sum / n as f64);
+        json!({
+            "count": self.count,
+            "graded1h": self.g1, "hitRate1h": avg(self.win1 as f64, self.g1), "avgRet1hPct": avg(self.sum1, self.g1),
+            "graded4h": self.g4, "hitRate4h": avg(self.win4 as f64, self.g4), "avgRet4hPct": avg(self.sum4, self.g4),
+        })
+    }
+}
+
 /// `GET /api/ai-trader?hours=&coin=&limit=`: status, recent checks, and the paper scorecard of AI trades next to the others.
 pub async fn get_ai_trader(State(state): State<AppState>, Query(q): Query<AiQuery>) -> ApiResult<Json<Value>> {
     let ai = &state.ai_trader;
@@ -598,7 +647,12 @@ pub async fn get_ai_trader(State(state): State<AppState>, Query(q): Query<AiQuer
         )
         .await
         .map_err(db_error)?;
-    let pick = |c: Option<String>, l: Option<f64>, s: Option<f64>, k: Option<f64>| c.map(|c| json!({ "choice": c, "longP": l, "shortP": s, "skipP": k }));
+    let pick = |c: Option<String>, l: Option<f64>, s: Option<f64>, k: Option<f64>| {
+        let ln = lean(l, s);
+        c.map(|c| json!({ "choice": c, "longP": l, "shortP": s, "skipP": k, "lean": ln.map(|(side, _)| side), "leanEdge": ln.map(|(_, e)| e) }))
+    };
+    // Leans per model ("all" and "strong"), and when both models tilt the same way.
+    let mut leans: HashMap<&'static str, (LeanStats, LeanStats)> = HashMap::new();
     let mut by_action: HashMap<String, (usize, usize, f64, usize)> = HashMap::new();
     let decisions: Vec<Value> = rows
         .iter()
@@ -606,6 +660,22 @@ pub async fn get_ai_trader(State(state): State<AppState>, Query(q): Query<AiQuer
         .filter_map(|(i, r)| {
             let action: String = r.get(14);
             let ret4: Option<f64> = r.get(19);
+            let ret1: Option<f64> = r.get(18);
+            let jl = lean(r.get(6), r.get(7));
+            let ol = lean(r.get(10), r.get(11));
+            let both = match (jl, ol) {
+                (Some((a, ea)), Some((b, eb))) if a == b => Some((a, ea.min(eb))),
+                _ => None,
+            };
+            for (name, l) in [("jev", jl), ("openai", ol), ("both", both)] {
+                if let Some((side, edge)) = l {
+                    let e = leans.entry(name).or_default();
+                    e.0.add(side, ret1, ret4);
+                    if edge >= LEAN_STRONG_EDGE {
+                        e.1.add(side, ret1, ret4);
+                    }
+                }
+            }
             let e = by_action.entry(action.clone()).or_default();
             e.0 += 1;
             if let Some(s) = signed_ret(&action, ret4) {
@@ -629,7 +699,7 @@ pub async fn get_ai_trader(State(state): State<AppState>, Query(q): Query<AiQuer
                     "actionP": r.get::<_, Option<f64>>(15),
                     "why": r.get::<_, String>(16),
                     "paperTradeId": r.get::<_, Option<i64>>(17),
-                    "ret1hPct": r.get::<_, Option<f64>>(18),
+                    "ret1hPct": ret1,
                     "ret4hPct": ret4,
                 })
             })
@@ -664,6 +734,11 @@ pub async fn get_ai_trader(State(state): State<AppState>, Query(q): Query<AiQuer
             "sinceStart": { "checks": st.checks, "trades": st.trades, "skips": st.skips, "disagreements": st.disagreements, "failures": st.failures, "lastCheckAt": st.last_check_at },
         },
         "picks": picks,
+        "leans": {
+            "minEdge": LEAN_MIN_EDGE,
+            "strongEdge": LEAN_STRONG_EDGE,
+            "models": leans.iter().map(|(k, (all, strong))| (k.to_string(), json!({ "all": all.json(), "strong": strong.json() }))).collect::<serde_json::Map<String, Value>>(),
+        },
         "reports": reports,
         "open": ai_open,
         "closed": ai_closed,
@@ -737,6 +812,26 @@ mod tests {
         assert_eq!(AiMode::parse("paper"), AiMode::Paper);
         assert_eq!(AiMode::parse("SHADOW"), AiMode::Shadow);
         assert_eq!(AiMode::parse(""), AiMode::Off);
+    }
+
+    #[test]
+    fn leans_pick_the_tilted_side() {
+        let (side, edge) = lean(Some(0.03), Some(0.32)).unwrap();
+        assert_eq!(side, "short");
+        assert!((edge - 0.29).abs() < 1e-9);
+        assert_eq!(lean(Some(0.09), Some(0.04)).map(|l| l.0), Some("long"));
+        assert_eq!(lean(Some(0.0), Some(0.0)), None);
+        assert_eq!(lean(Some(0.0), Some(0.01)), None);
+        assert_eq!(lean(None, Some(0.5)), None);
+        let mut st = LeanStats::default();
+        st.add("short", Some(-1.0), Some(0.5));
+        st.add("long", Some(2.0), None);
+        let j = st.json();
+        assert_eq!(j["count"], 2);
+        assert_eq!(j["graded1h"], 2);
+        assert_eq!(j["hitRate1h"], 1.0);
+        assert_eq!(j["graded4h"], 1);
+        assert_eq!(j["hitRate4h"], 0.0);
     }
 
     #[test]

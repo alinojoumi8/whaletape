@@ -2107,6 +2107,11 @@ textarea.jr-in { resize: vertical; line-height: 1.5; }
 .nw-card.main { border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); }
 .nw-picks { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 2px 10px 6px; font-size: .6875rem; color: var(--muted); }
 .nw-picks b { color: var(--text); text-transform: capitalize; }
+.nw-leans { display: grid; grid-template-columns: auto repeat(5, minmax(0, 1fr)); gap: 2px 10px; padding: 2px 10px 8px; font-size: .6875rem; align-items: baseline; }
+.nw-leans b { color: var(--text); font-weight: 600; white-space: nowrap; }
+.nw-leans .up { color: var(--bull); }
+.nw-leans .down { color: var(--bear); }
+.nw-lean { font-size: .625rem; white-space: nowrap; }
 .nw-trade { padding: 4px 10px; font-size: .75rem; color: var(--text); }
 .nw-trade .nw-dim { margin-left: 8px; font-size: .6875rem; }
 .nw-sheetbtn { padding: 1px 7px; font-size: .65rem; text-transform: none; }
