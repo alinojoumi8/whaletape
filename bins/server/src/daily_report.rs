@@ -1,5 +1,6 @@
 //! Daily report: once a day, one Telegram message with the top news, the AI paper trader's checks and
-//! leans, whale alerts with their news tags, and the paper-trade scorecard. `/digest` sends it on demand.
+//! leans, whale alerts with their news tags, the paper-trade scorecard, and market-making bots.
+//! `/digest` sends it on demand.
 //!
 //! It only reads what the other parts already store; it calls no model.
 
@@ -74,6 +75,57 @@ fn pct(v: &Value) -> String {
 
 fn rate(v: &Value) -> String {
     v.as_f64().map_or_else(|| "–".to_string(), |x| format!("{:.0}%", x * 100.0))
+}
+
+fn signed_usd(x: f64) -> String {
+    if x >= 0.0 { format!("+${x:.2}") } else { format!("-${:.2}", -x) }
+}
+
+fn bp_opt(v: &Value) -> String {
+    v.as_f64().map_or_else(|| "–".to_string(), |x| format!("{x:+.1}"))
+}
+
+fn mm_line(s: &Value) -> String {
+    let name = s["strategy"].as_str().unwrap_or("?");
+    let pnl = s["pnl"].as_f64().unwrap_or(0.0);
+    let day = s["dayPnl"].as_f64().unwrap_or(0.0);
+    let edge = s["edge"].as_f64().unwrap_or(0.0);
+    let inv = s["inventoryPnl"].as_f64().unwrap_or(0.0);
+    let fees = s["fees"].as_f64().unwrap_or(0.0);
+    let stopped = if s["stopped"].as_bool().unwrap_or(false) { " · STOPPED" } else { "" };
+    let w = &s["window"];
+    let fills_24h = w["fills"].as_u64().unwrap_or(0);
+    let mo = &w["markoutBps"];
+    format!(
+        "  {name}: {} (day {}{stopped}) · edge {} · inv {} · fees -${fees:.2} · {fills_24h} fills (24h) · mo 1/10/60s {}/{}/{} bp",
+        signed_usd(pnl),
+        signed_usd(day),
+        signed_usd(edge),
+        signed_usd(inv),
+        bp_opt(&mo["1s"]),
+        bp_opt(&mo["10s"]),
+        bp_opt(&mo["60s"]),
+    )
+}
+
+/// Paper market-making bots: per-strategy PnL split, 24h fill count, markouts, and daily stop state.
+async fn market_maker_section(state: &AppState) -> Vec<String> {
+    let q = crate::market_maker::MmQuery { hours: Some(24) };
+    let Ok(Json(v)) = crate::market_maker::get_market_maker(State(state.clone()), Query(q)).await else {
+        return vec!["⚖️ Market maker: not available".into()];
+    };
+    let on = v["on"].as_bool().unwrap_or(false);
+    let strats = v["strategies"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+    if !on && strats.iter().all(|s| s["fills"].as_u64().unwrap_or(0) == 0) {
+        return vec!["⚖️ Market maker: off".into()];
+    }
+    let limit = v["dailyLossLimitUsd"].as_f64().unwrap_or(0.0);
+    let cap_note = if limit > 0.0 { format!(" · daily stop ${limit:.0}") } else { String::new() };
+    let mut out = vec![format!("⚖️ Market maker ({}{cap_note}):", if on { "paper" } else { "off" })];
+    for s in strats {
+        out.push(mm_line(s));
+    }
+    out
 }
 
 fn arrow(direction: &str) -> &'static str {
@@ -199,6 +251,8 @@ pub async fn build(state: &AppState) -> String {
     lines.push(String::new());
     lines.extend(ai_section(state).await);
     lines.push(String::new());
+    lines.extend(market_maker_section(state).await);
+    lines.push(String::new());
     lines.push("Paper only. No real orders.".into());
     lines.join("\n")
 }
@@ -228,5 +282,12 @@ mod tests {
         assert_eq!(rate(&json!(0.58)), "58%");
         let m = json!({ "all": { "count": 3, "hitRate1h": 0.5, "hitRate4h": null, "graded4h": 0, "avgRet4hPct": null }, "strong": { "count": 1, "hitRate4h": null } });
         assert!(lean_line("Jev", &m).contains("3 leans · 1h hit 50%"));
+        let mm = json!({
+            "strategy": "flow", "pnl": -12.5, "dayPnl": -12.5, "edge": 1.25, "inventoryPnl": -3.75, "fees": 10.0, "stopped": true,
+            "window": { "fills": 42, "markoutBps": { "1s": -0.5, "10s": 0.4, "60s": 2.3 } }
+        });
+        let line = mm_line(&mm);
+        assert!(line.contains("flow: -$12.50 (day -$12.50 · STOPPED)"), "{line}");
+        assert!(line.contains("42 fills (24h) · mo 1/10/60s -0.5/+0.4/+2.3 bp"), "{line}");
     }
 }

@@ -50,6 +50,7 @@ pub struct AppState {
     /// News Radar: fast feeds and World Monitor, graded and checked against the tape.
     pub news: Arc<crate::news::News>,
     pub ai_trader: Arc<crate::ai_trader::AiTrader>,
+    pub market_maker: Arc<crate::market_maker::MarketMaker>,
     /// Event-driven multi-pillar confluence alert tracker & ring buffer.
     pub confluence_alerts: Arc<whale_alerts::ConfluenceAlerts>,
     /// Absent when no Telegram bot token was given.
@@ -243,6 +244,7 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/news/eval", get(crate::news::get_eval))
         .route("/news/status", get(crate::news::get_status))
         .route("/ai-trader", get(crate::ai_trader::get_ai_trader))
+        .route("/market-maker", get(crate::market_maker::get_market_maker))
         .route("/ai-trader/sheet", get(crate::ai_trader::get_sheet))
         .route("/daily-report", get(crate::daily_report::get_daily_report))
         .route("/whales/visual/heatmap.png", get(heatmap_vision::get_heatmap_png))

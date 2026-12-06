@@ -51,6 +51,7 @@ import {
 } from './model';
 import { tl, tlf } from '../lib/i18n';
 import { Tabs } from '../components/controls';
+import { MarketMaking } from './MarketMaking';
 
 /** The chart's own settings, kept in this browser: its coin, indicators and view. */
 const PANEL_KEY = 'trainingChart';
@@ -67,7 +68,7 @@ const REFRESH_MS = 3_000;
 const DECIMALS: Record<string, number> = { BTCUSDT: 1, ETHUSDT: 2, SOLUSDT: 3 };
 const SIZE_STEPS = [0.1, 0.25, 0.5, 1];
 
-type Tab = 'positions' | 'orders' | 'history' | 'stats';
+type Tab = 'positions' | 'orders' | 'history' | 'stats' | 'mm';
 
 function startPanel(): ChartPanelState {
   const saved = (readJson(PANEL_KEY) ?? {}) as Partial<ChartPanelState>;
@@ -432,6 +433,7 @@ export function Training(props: { chart: typeof ChartPanel }) {
                   { id: 'orders', label: <>{tl('Orders')} <span class="dim">{state()?.orders.length ?? 0}</span></> },
                   { id: 'history', label: tl('History') },
                   { id: 'stats', label: tl('Statistics') },
+                  { id: 'mm', label: tl('Market Making') },
                 ]}
                 value={tab()}
                 onChange={setTab}
@@ -448,6 +450,9 @@ export function Training(props: { chart: typeof ChartPanel }) {
                 </Show>
                 <Show when={tab() === 'stats'}>
                   <Statistics history={history()} onRun={(run) => void trainingApi.history(run).then(setHistory, (e) => setError(errorText(e)))} />
+                </Show>
+                <Show when={tab() === 'mm'}>
+                  <MarketMaking decimals={decimals} onPick={(s) => holdMarket(s)} />
                 </Show>
               </div>
             </div>

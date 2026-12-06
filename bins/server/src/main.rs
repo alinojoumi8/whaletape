@@ -43,6 +43,7 @@ mod news_feeds;
 mod news_story;
 mod news_tg;
 mod ai_trader;
+mod market_maker;
 mod daily_report;
 mod news_wm;
 mod notify;
@@ -253,6 +254,12 @@ struct Cli {
     /// Most checks per hour (each check is two model calls).
     #[arg(long, env = "TRADOOR_AI_TRADER_MAX_PER_HOUR", default_value_t = 20)]
     ai_trader_max_per_hour: u32,
+    /// Paper market-making bots on Binance's live book: `paper` to run them, `off` not to. Never real orders.
+    #[arg(long, env = "TRADOOR_MARKET_MAKER", default_value = "off")]
+    market_maker: String,
+    /// UTC daily loss stop per market-making strategy, in USDT (0 disables).
+    #[arg(long, env = "TRADOOR_MM_DAILY_LOSS_USD", default_value_t = market_maker::DEFAULT_DAILY_LOSS_USD)]
+    market_maker_daily_loss_usd: f64,
     /// Daily Telegram report (top news, AI checks and leans, whale alerts, paper scorecard): `on` or `off`.
     #[arg(long, env = "TRADOOR_DAILY_REPORT", default_value = "off")]
     daily_report: String,
@@ -498,6 +505,8 @@ async fn main() -> anyhow::Result<()> {
             });
             let confluence_alerts = whale_alerts::ConfluenceAlerts::new(cli.confluence_cooldown_min);
             confluence_alerts.load(&pool).await;
+            let market_maker = market_maker::MarketMaker::new(&cli.market_maker, cli.market_maker_daily_loss_usd);
+            market_maker.start(work.clone(), doh.clone(), confluence_alerts.clone());
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let state = api::AppState {
                 econ,
@@ -511,6 +520,7 @@ async fn main() -> anyhow::Result<()> {
                 decisions,
                 news,
                 ai_trader,
+                market_maker,
                 confluence_alerts,
                 telegram,
                 discord,
