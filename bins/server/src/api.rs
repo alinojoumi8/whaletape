@@ -49,6 +49,7 @@ pub struct AppState {
     pub decisions: Arc<decisions::DecisionRouter>,
     /// News Radar: fast feeds and World Monitor, graded and checked against the tape.
     pub news: Arc<crate::news::News>,
+    pub ai_trader: Arc<crate::ai_trader::AiTrader>,
     /// Event-driven multi-pillar confluence alert tracker & ring buffer.
     pub confluence_alerts: Arc<whale_alerts::ConfluenceAlerts>,
     /// Absent when no Telegram bot token was given.
@@ -241,6 +242,8 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/news/events", get(crate::news::get_events))
         .route("/news/eval", get(crate::news::get_eval))
         .route("/news/status", get(crate::news::get_status))
+        .route("/ai-trader", get(crate::ai_trader::get_ai_trader))
+        .route("/ai-trader/sheet", get(crate::ai_trader::get_sheet))
         .route("/whales/visual/heatmap.png", get(heatmap_vision::get_heatmap_png))
         .route("/whales/visual/verify", axum::routing::post(decisions::post_visual_verify))
         .route("/whales/positions", get(whale_positions))

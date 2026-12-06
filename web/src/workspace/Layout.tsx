@@ -18,6 +18,7 @@ import { doc, focusedPanelId, focusPanel, marketOf, maximized, setMaximized, set
 import { tl, tlf } from '../lib/i18n';
 
 // Side panels, fetched when a layout shows one: the chart and watchlist come first.
+const NewsPanel = lazy(() => import('../panels/NewsPanel').then((m) => ({ default: m.NewsPanel })));
 const EconPanel = lazy(() => import('../panels/EconPanel').then((m) => ({ default: m.EconPanel })));
 const Trading = lazy(() => import('../panels/trading'));
 const WatchlistPanel = lazy(() => import('../panels/WatchlistPanel').then((m) => ({ default: m.WatchlistPanel })));
@@ -40,7 +41,7 @@ export function panelTitle(p: Panel): string {
   // Flow and Signal list what the server follows, whatever chart they drive.
   if (p.type === 'flow') return 'Flow';
   if (p.type === 'signals') return 'Signal';
-  if (p.type === 'econ' || p.type === 'positions') return tl(PANEL_TITLE[p.type]);
+  if (p.type === 'econ' || p.type === 'news' || p.type === 'positions') return tl(PANEL_TITLE[p.type]);
   // Every trade and the book now: no timeframe to them.
   if (p.type === 'dom' || p.type === 'tape' || p.type === 'trade' || p.type === 'whales' || p.type === 'flowcol') return `${tl(PANEL_TITLE[p.type])} · ${symbolOf(marketOf(p))}`;
   const label = `${symbolOf(marketOf(p))} ${tfLabel(timeframeOf(p))}`;
@@ -544,6 +545,8 @@ function PanelView(props: { panel: Panel }) {
       return <TapePanel panel={p} />;
     case 'econ':
       return <EconPanel panel={p} />;
+    case 'news':
+      return <NewsPanel panel={p} />;
     case 'trade':
     case 'positions':
       return <Trading panel={p} />;

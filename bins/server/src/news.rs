@@ -178,6 +178,11 @@ impl News {
         true
     }
 
+    /// World Monitor's last macro context, if it is read and has answered.
+    pub fn macro_context(&self) -> Option<Value> {
+        self.wm.as_ref().and_then(WorldMonitor::context)
+    }
+
     fn llm_used(&self, now: i64) -> usize {
         self.llm_calls.lock().unwrap().iter().filter(|t| now - **t < HOUR).count()
     }
@@ -461,6 +466,9 @@ async fn classify_pending(state: &AppState) {
                 .await
                 .unwrap_or(0);
             opened += n;
+            if n > 0 {
+                state.ai_trader.nudge(coin, "news_watch");
+            }
         }
         if opened > 0 {
             let _ = client.execute("UPDATE news_story SET state = 'watch' WHERE id = $1", &[&id]).await;
@@ -572,6 +580,7 @@ async fn check_watches(state: &AppState) {
             state.news.stats.lock().unwrap().events_confirmed += 1;
             let paper = if matches!(state.news.mode, NewsMode::Paper | NewsMode::On) { open_paper_trade(state, &w, *px, brief).await } else { None };
             send_alert(state, &w, *px, tape, paper.as_deref()).await;
+            state.ai_trader.nudge(&w.coin, "news_confirmed");
             tracing::info!(story = w.story_id, coin = %w.coin, direction = %w.direction, "news event confirmed by the tape");
         } else if now - w.at >= WATCH_MS {
             let tape = checked.map(|(_, (_, t))| t);
@@ -589,7 +598,7 @@ async fn open_paper_trade(state: &AppState, w: &WatchRow, entry: f64, brief: &Va
         _ => return None,
     };
     let client = state.work.get().await.ok()?;
-    let open: i64 = client.query_one("SELECT COUNT(*) FROM whale_paper_trade WHERE coin = $1 AND status = 'open'", &[&w.coin]).await.map(|r| r.get(0)).unwrap_or(1);
+    let open: i64 = client.query_one("SELECT COUNT(*) FROM whale_paper_trade WHERE coin = $1 AND status = 'open' AND source <> 'ai'", &[&w.coin]).await.map(|r| r.get(0)).unwrap_or(1);
     if open > 0 {
         return None;
     }
@@ -618,7 +627,7 @@ fn fmt_price(p: f64) -> String {
     }
 }
 
-fn fmt_age(ms: i64) -> String {
+pub(crate) fn fmt_age(ms: i64) -> String {
     let m = (ms / MINUTE).max(0);
     if m < 90 {
         format!("{m}m")
@@ -737,17 +746,17 @@ async fn grade_pending(state: &AppState) -> usize {
 
 // ---------------------------------------------------------------- Context for the whale gate
 
-struct ContextStory {
-    headline: String,
-    direction: String,
-    magnitude: f64,
-    relevance_p: f64,
-    source_count: i32,
-    first_at: i64,
-    state: String,
+pub(crate) struct ContextStory {
+    pub headline: String,
+    pub direction: String,
+    pub magnitude: f64,
+    pub relevance_p: f64,
+    pub source_count: i32,
+    pub first_at: i64,
+    pub state: String,
 }
 
-async fn recent_stories_for(state: &AppState, coin: &str, since: i64, limit: i64) -> Vec<ContextStory> {
+pub(crate) async fn recent_stories_for(state: &AppState, coin: &str, since: i64, limit: i64) -> Vec<ContextStory> {
     let Ok(client) = state.work.get().await else { return Vec::new() };
     let min_rel = state.news.min_relevance;
     client
@@ -1099,6 +1108,8 @@ pub struct NewsQuery {
     pub since: Option<i64>,
     pub limit: Option<i64>,
     pub hours: Option<i64>,
+    #[serde(rename = "minScore")]
+    pub min_score: Option<i32>,
 }
 
 fn coin_param(q: &NewsQuery) -> ApiResult<Option<String>> {
@@ -1114,29 +1125,63 @@ fn db_error(e: impl std::fmt::Display) -> ApiError {
     ApiError(axum::http::StatusCode::SERVICE_UNAVAILABLE, "news data is not available right now".to_string())
 }
 
-/// `GET /api/news/stories?coin=&since=&limit=`: graded stories, newest first.
+/// How much a graded story matters for trading, 0 to 100.
+/// Relevance counts most, then size, then how one-sided the models were; models that disagree halve it.
+pub fn story_score(relevance_p: Option<f64>, magnitude: Option<f64>, bull_p: Option<f64>, bear_p: Option<f64>, models_agreed: Option<bool>) -> Option<i32> {
+    let rel = relevance_p?.clamp(0.0, 1.0);
+    let size = ((magnitude?.clamp(1.0, 5.0) - 1.0) / 4.0) * 0.6 + 0.4;
+    let edge = (bull_p.unwrap_or(0.0) - bear_p.unwrap_or(0.0)).abs().clamp(0.0, 1.0);
+    let agree = if models_agreed == Some(false) { 0.5 } else { 1.0 };
+    let s = 100.0 * rel * size * (0.5 + 0.5 * edge) * agree;
+    s.is_finite().then(|| s.round() as i32)
+}
+
+/// `GET /api/news/stories?coin=&since=&limit=&minScore=`: graded stories, newest first, each with its score
+/// and, when it opened a watch, what the price did after.
 pub async fn get_stories(State(state): State<AppState>, Query(q): Query<NewsQuery>) -> ApiResult<Json<Value>> {
     let coin = coin_param(&q)?;
     let since = q.since.unwrap_or_else(|| now_ms() - 24 * HOUR);
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let min_score = q.min_score.unwrap_or(0);
+    // A score filter drops rows after the query: read more so the page still fills.
+    let read = if min_score > 0 { 600 } else { limit };
     let client = state.pool.get().await.map_err(db_error)?;
     let rows = client
         .query(
-            "SELECT id, first_seen_at, last_seen_at, first_published_at, headline, url, item_count, source_count, sources, fast_lane,
-                    wm_credibility, category, coins, direction, bull_p, bear_p, relevance_p, magnitude, novelty, models_agreed, model,
-                    classified_at, state
-             FROM news_story
-             WHERE last_seen_at >= $1 AND ($2::TEXT IS NULL OR $2 = ANY(coins))
-             ORDER BY last_seen_at DESC, id DESC
+            "SELECT s.id, s.first_seen_at, s.last_seen_at, s.first_published_at, s.headline, s.url, s.item_count, s.source_count, s.sources, s.fast_lane,
+                    s.wm_credibility, s.category, s.coins, s.direction, s.bull_p, s.bear_p, s.relevance_p, s.magnitude, s.novelty, s.models_agreed, s.model,
+                    s.classified_at, s.state, e.coin, e.state, e.ret_15m_pct, e.ret_1h_pct, e.ret_4h_pct, e.ret_24h_pct
+             FROM news_story s
+             LEFT JOIN LATERAL (
+                 SELECT coin, state, ret_15m_pct, ret_1h_pct, ret_4h_pct, ret_24h_pct
+                 FROM news_event_eval WHERE story_id = s.id ORDER BY id LIMIT 1
+             ) e ON TRUE
+             WHERE s.last_seen_at >= $1 AND ($2::TEXT IS NULL OR $2 = ANY(s.coins)) AND s.classified_at IS NOT NULL
+               AND COALESCE(s.model, '') <> 'prefilter'
+             ORDER BY s.last_seen_at DESC, s.id DESC
              LIMIT $3",
-            &[&since, &coin, &limit],
+            &[&since, &coin, &read],
         )
         .await
         .map_err(db_error)?;
     let stories: Vec<Value> = rows
         .iter()
-        .map(|r| {
-            json!({
+        .filter_map(|r| {
+            let score = story_score(r.get(16), r.get(17), r.get(14), r.get(15), r.get(19));
+            if score.unwrap_or(0) < min_score {
+                return None;
+            }
+            let event = r.get::<_, Option<String>>(23).map(|coin| {
+                json!({
+                    "coin": coin,
+                    "state": r.get::<_, Option<String>>(24),
+                    "ret15mPct": r.get::<_, Option<f64>>(25),
+                    "ret1hPct": r.get::<_, Option<f64>>(26),
+                    "ret4hPct": r.get::<_, Option<f64>>(27),
+                    "ret24hPct": r.get::<_, Option<f64>>(28),
+                })
+            });
+            Some(json!({
                 "id": r.get::<_, i64>(0),
                 "firstSeenAt": r.get::<_, i64>(1),
                 "lastSeenAt": r.get::<_, i64>(2),
@@ -1160,8 +1205,11 @@ pub async fn get_stories(State(state): State<AppState>, Query(q): Query<NewsQuer
                 "model": r.get::<_, Option<String>>(20),
                 "classifiedAt": r.get::<_, Option<i64>>(21),
                 "state": r.get::<_, String>(22),
-            })
+                "score": score,
+                "event": event,
+            }))
         })
+        .take(limit as usize)
         .collect();
     Ok(Json(json!({ "stories": stories, "now": now_ms() })))
 }
@@ -1300,6 +1348,17 @@ mod tests {
 
     fn row(direction: &str, state: &str, ret_1h: Option<f64>) -> EvalRow {
         EvalRow { direction: direction.into(), state: state.into(), category: "security".into(), fast_lane: true, magnitude: 4.0, latency_ms: 3 * MINUTE, ret_15m: None, ret_1h, ret_4h: None }
+    }
+
+    #[test]
+    fn story_score_ranks_big_sure_news_first() {
+        let big = story_score(Some(0.95), Some(5.0), Some(0.85), Some(0.05), Some(true)).unwrap();
+        let small = story_score(Some(0.7), Some(2.0), Some(0.5), Some(0.3), Some(true)).unwrap();
+        let split = story_score(Some(0.95), Some(5.0), Some(0.85), Some(0.05), Some(false)).unwrap();
+        assert!(big >= 85 && big <= 100, "{big}");
+        assert!(small < 40, "{small}");
+        assert_eq!(split, (big as f64 / 2.0).round() as i32);
+        assert_eq!(story_score(None, Some(3.0), None, None, None), None);
     }
 
     #[test]

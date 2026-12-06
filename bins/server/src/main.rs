@@ -42,6 +42,7 @@ mod news_classify;
 mod news_feeds;
 mod news_story;
 mod news_tg;
+mod ai_trader;
 mod news_wm;
 mod notify;
 mod liquidations;
@@ -236,6 +237,21 @@ struct Cli {
     news_min_relevance: f64,
     #[arg(long, env = "TRADOOR_NEWS_MIN_MAGNITUDE", default_value_t = 3.0)]
     news_min_magnitude: f64,
+    /// AI paper trader: `off`, `shadow` (ask and record, never trade) or `paper` (open paper trades). Never real orders.
+    #[arg(long, env = "TRADOOR_AI_TRADER", default_value = "off")]
+    ai_trader: String,
+    /// Coins the AI paper trader checks, comma separated.
+    #[arg(long, env = "TRADOOR_AI_TRADER_COINS", default_value = "BTC,ETH,SOL")]
+    ai_trader_coins: String,
+    /// Minutes between the routine checks of each coin (events check sooner).
+    #[arg(long, env = "TRADOOR_AI_TRADER_EVERY_MIN", default_value_t = 60)]
+    ai_trader_every_min: u64,
+    /// Both models must give the chosen side at least this average probability.
+    #[arg(long, env = "TRADOOR_AI_TRADER_MIN_P", default_value_t = 0.6)]
+    ai_trader_min_p: f64,
+    /// Most checks per hour (each check is two model calls).
+    #[arg(long, env = "TRADOOR_AI_TRADER_MAX_PER_HOUR", default_value_t = 20)]
+    ai_trader_max_per_hour: u32,
 }
 
 #[derive(Subcommand)]
@@ -466,6 +482,13 @@ async fn main() -> anyhow::Result<()> {
                 },
                 &doh,
             )?;
+            let ai_trader = ai_trader::AiTrader::start(ai_trader::AiTraderEnv {
+                mode: cli.ai_trader.clone(),
+                coins: cli.ai_trader_coins.clone(),
+                every_min: cli.ai_trader_every_min,
+                min_p: cli.ai_trader_min_p,
+                max_checks_per_hour: cli.ai_trader_max_per_hour,
+            });
             let confluence_alerts = whale_alerts::ConfluenceAlerts::new(cli.confluence_cooldown_min);
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let state = api::AppState {
@@ -479,6 +502,7 @@ async fn main() -> anyhow::Result<()> {
                 llm,
                 decisions,
                 news,
+                ai_trader,
                 confluence_alerts,
                 telegram,
                 discord,
@@ -504,6 +528,7 @@ async fn main() -> anyhow::Result<()> {
             }
             whale_alerts::start(state.clone());
             news::spawn(state.clone());
+            ai_trader::spawn(state.clone());
             let app = api::router(state, cli.data_dir.clone(), cli.web_dir.clone());
             let listener = tokio::net::TcpListener::bind(cli.bind).await.with_context(|| format!("binding {}", cli.bind))?;
             tracing::info!(addr = %cli.bind, "listening");

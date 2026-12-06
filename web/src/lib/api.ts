@@ -101,6 +101,93 @@ export function catalog(fresh = false): Promise<Catalog> {
   return indexed.value;
 }
 
+/** A graded news story from the News Radar, with its trading score (0 to 100) and, once it opened a watch, the price move after. */
+export interface NewsStory {
+  id: number;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  publishedAt: number | null;
+  headline: string;
+  url: string | null;
+  sourceCount: number;
+  sources: string[];
+  coins: string[];
+  category: string | null;
+  direction: 'bullish' | 'bearish' | 'neutral' | null;
+  bullP: number | null;
+  bearP: number | null;
+  relevanceP: number | null;
+  magnitude: number | null;
+  novelty: string | null;
+  modelsAgreed: boolean | null;
+  state: string;
+  score: number | null;
+  event: { coin: string; state: string | null; ret15mPct: number | null; ret1hPct: number | null; ret4hPct: number | null; ret24hPct: number | null } | null;
+}
+
+export interface AiPick {
+  choice: string;
+  longP: number | null;
+  shortP: number | null;
+  skipP: number | null;
+}
+
+/** One check by the AI paper trader: both models' picks and what came of it. */
+export interface AiDecision {
+  id: number;
+  at: number;
+  coin: string;
+  trigger: string;
+  price: number;
+  jev: AiPick | null;
+  openai: AiPick | null;
+  agreed: boolean;
+  action: 'long' | 'short' | 'skip';
+  actionP: number | null;
+  why: string;
+  paperTradeId: number | null;
+  ret1hPct: number | null;
+  ret4hPct: number | null;
+}
+
+export interface PaperReportSummary {
+  totalTrades: number;
+  openCount: number;
+  closedCount: number;
+  wins: number;
+  losses: number;
+  winRate: number | null;
+  totalR: number;
+  expectancyR: number | null;
+  profitFactor: number | null;
+  maxDrawdownR: number;
+}
+
+export interface PaperTrade {
+  id: number;
+  openedAt: number;
+  coin: string;
+  side: string;
+  source: string;
+  entryPrice: number;
+  stopPrice: number;
+  target2r: number;
+  status: string;
+  exitPrice?: number;
+  exitAt?: number;
+  realizedR?: number;
+}
+
+export interface AiTraderData {
+  now: number;
+  status: { mode: string; coins: string[]; minP: number; everyMin: number; configured: boolean; sinceStart: { checks: number; trades: number; skips: number; disagreements: number; failures: number; lastCheckAt: number } };
+  picks: Record<string, { count: number; graded4h: number; avgSignedRet4hPct: number | null; hitRate4h: number | null }>;
+  reports: Record<string, PaperReportSummary>;
+  open: PaperTrade[];
+  closed: PaperTrade[];
+  decisions: AiDecision[];
+}
+
 /** A US release on the economic calendar; figures are as published, `0.4%` or `194K`. */
 export interface EconEvent {
   at: number;
@@ -730,6 +817,9 @@ export const api = {
     return body ?? { ok: false, db: false };
   },
   /** `fresh`: today read again from Nasdaq, which the server allows once a minute whoever asks. */
+  newsStories: (minScore: number, hours = 24) => json<{ stories: NewsStory[]; now: number }>(`/api/news/stories?minScore=${minScore}&limit=100&since=${Date.now() - hours * 3_600_000}`),
+  aiTrader: (hours = 168) => json<AiTraderData>(`/api/ai-trader?hours=${hours}`),
+  aiSheet: (coin: string) => json<{ coin: string; sheet: string }>(`/api/ai-trader/sheet?coin=${encodeURIComponent(coin)}`),
   econ: (fresh = false) => json<{ events: EconEvent[]; pending: number }>(fresh ? '/api/econ?fresh=1' : '/api/econ'),
   drawings: (market: string, timeframe: string, chart: ChartKind) => json<{ count: number; drawings: Drawing[] }>(`/api/drawings?${scope(market, timeframe, chart)}`),
   createDrawing: (market: string, timeframe: string, chart: ChartKind, input: { kind: string; points: DrawingPoint[]; label?: string; style?: Style }) =>

@@ -226,7 +226,7 @@ pub async fn maybe_open_from_alert(
     let Ok(client) = pool.get().await else { return None };
     let existing: i64 = client
         .query_one(
-            "SELECT COUNT(*) FROM whale_paper_trade WHERE coin = $1 AND status = 'open'",
+            "SELECT COUNT(*) FROM whale_paper_trade WHERE coin = $1 AND status = 'open' AND source <> 'ai'",
             &[&coin],
         )
         .await

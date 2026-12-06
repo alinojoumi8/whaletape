@@ -472,6 +472,7 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
             }
         }
         state.confluence_alerts.mark_fired(&coin, bias, score, now);
+        state.ai_trader.nudge(&coin, "whale_alert");
 
         // Phase 5.3: Auto-open shadow paper trade on high-conviction consensus directional alerts.
         let opened_paper = if let (Some(b), Some(px)) = (&decision, price) {

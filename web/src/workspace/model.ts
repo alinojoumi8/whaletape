@@ -14,7 +14,7 @@ const isSectionItem = (v: unknown): v is string => typeof v === 'string' && isSe
 import { allTimeframes, FAVORITE_TIMEFRAMES, isTimeframe, TIMEFRAMES, tfLonger, tfMs } from '../lib/timeframes';
 
 /** What a new panel can be. `tpo` is a preset: a chart drawn as TPO profiles. */
-export type PanelType = 'chart' | 'watchlist' | 'tpo' | 'values' | 'liquidations' | 'flow' | 'flowcol' | 'whales' | 'signals' | 'alerts' | 'dom' | 'tape' | 'econ' | 'trade' | 'positions';
+export type PanelType = 'chart' | 'watchlist' | 'tpo' | 'values' | 'liquidations' | 'flow' | 'flowcol' | 'whales' | 'signals' | 'alerts' | 'dom' | 'tape' | 'econ' | 'news' | 'trade' | 'positions';
 
 /** How a footprint level reads, named as every footprint chart names them. */
 export const FOOTPRINT_MODES: readonly { value: string; label: string }[] = [
@@ -64,8 +64,8 @@ export function tpoFits(period: string, timeframe: string): boolean {
 export type LinkColor = 'green' | 'blue' | 'red' | 'yellow';
 
 export const LINK_COLORS: readonly LinkColor[] = ['green', 'blue', 'red', 'yellow'];
-export const PANEL_TYPES: readonly PanelType[] = ['chart', 'watchlist', 'tpo', 'values', 'dom', 'tape', 'trade', 'positions', 'liquidations', 'flow', 'flowcol', 'whales', 'signals', 'alerts', 'econ'];
-export const PANEL_TITLE: Record<PanelType, string> = { chart: 'Chart', watchlist: 'Watchlist', tpo: 'TPO', values: 'Values', liquidations: 'Liquidations', flow: 'Flow', flowcol: 'Flow Column', whales: 'Whales', signals: 'Signal', alerts: 'Alerts', dom: 'DOM', tape: 'Tape', econ: 'US Economic Calendar', trade: 'Trade · Testnet', positions: 'Positions · Testnet' };
+export const PANEL_TYPES: readonly PanelType[] = ['chart', 'watchlist', 'tpo', 'values', 'dom', 'tape', 'trade', 'positions', 'liquidations', 'flow', 'flowcol', 'whales', 'signals', 'alerts', 'econ', 'news'];
+export const PANEL_TITLE: Record<PanelType, string> = { chart: 'Chart', watchlist: 'Watchlist', tpo: 'TPO', values: 'Values', liquidations: 'Liquidations', flow: 'Flow', flowcol: 'Flow Column', whales: 'Whales', signals: 'Signal', alerts: 'Alerts', dom: 'DOM', tape: 'Tape', econ: 'US Economic Calendar', news: 'News & AI Trades', trade: 'Trade · Testnet', positions: 'Positions · Testnet' };
 
 interface PanelBase {
   id: string;
@@ -243,6 +243,14 @@ export interface EconPanelState extends PanelBase {
   scope: 'all' | 'core';
 }
 
+/** Important news with its score, and the AI paper trader; see panels/NewsPanel. */
+export interface NewsPanelState extends PanelBase {
+  type: 'news';
+  tab: 'news' | 'ai';
+  /** Stories under this score (0 to 100) are hidden. */
+  minScore: number;
+}
+
 /** The order ticket for its market, on Hyperliquid; see panels/TradePanel. */
 /** The order ticket; its kind and account are kept in the browser (trade/), not here. */
 export interface TradePanelState extends PanelBase {
@@ -256,7 +264,7 @@ export interface PositionsPanelState extends PanelBase {
   type: 'positions';
 }
 
-export type Panel = ChartPanelState | WatchlistPanelState | ValuesPanelState | LiquidationsPanelState | FlowPanelState | FlowColumnPanelState | WhalesPanelState | SignalsPanelState | AlertsPanelState | DomPanelState | TapePanelState | EconPanelState | TradePanelState | PositionsPanelState;
+export type Panel = ChartPanelState | WatchlistPanelState | ValuesPanelState | LiquidationsPanelState | FlowPanelState | FlowColumnPanelState | WhalesPanelState | SignalsPanelState | AlertsPanelState | DomPanelState | TapePanelState | EconPanelState | NewsPanelState | TradePanelState | PositionsPanelState;
 
 export interface SplitNode {
   kind: 'split';
@@ -372,6 +380,8 @@ export function newPanel(type: PanelType, from?: Partial<Pick<PanelBase, 'link' 
       return { ...base, type, minUsd: 0, unit: 'usd' };
     case 'econ':
       return { ...base, type, scope: 'all' };
+    case 'news':
+      return { ...base, type, tab: 'news', minScore: 20 };
     case 'trade':
     case 'positions':
     case 'whales':
@@ -457,6 +467,10 @@ function readPanel(id: string, raw: unknown): Panel | null {
   });
   p.id = id;
   if (p.type === 'econ') p.scope = raw.scope === 'core' ? 'core' : 'all';
+  if (p.type === 'news') {
+    p.tab = raw.tab === 'ai' ? 'ai' : 'news';
+    p.minScore = typeof raw.minScore === 'number' && raw.minScore >= 0 && raw.minScore <= 100 ? raw.minScore : 20;
+  }
   if (p.type === 'chart') {
     p.studies = str(raw.studies, p.studies);
     p.hidden = str(raw.hidden, '');
