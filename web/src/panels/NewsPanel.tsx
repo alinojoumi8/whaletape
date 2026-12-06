@@ -176,7 +176,13 @@ function NewsView(props: { panel: NewsPanelState }) {
   );
 }
 
-const SOURCE_LABEL: Record<string, string> = { ai: 'AI trader', gate_alert: 'Whale gate', consensus_shadow: 'Whale consensus', news: 'News rule' };
+const SOURCE_LABEL: Record<string, string> = {
+  ai: 'AI trader',
+  gate_alert: 'Whale gate',
+  consensus_shadow: 'Whale consensus',
+  news_only: 'News only (4h)',
+  news: 'News + tape (4h)',
+};
 
 function ReportCard(props: { name: string; r: PaperReportSummary; main?: boolean }) {
   return (

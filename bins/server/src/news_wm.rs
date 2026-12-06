@@ -65,6 +65,7 @@ pub fn parse_digest(val: &Value, only: Option<&[&str]>, baseline: bool) -> Vec<R
                 wm_phase: it["storyMeta"]["phase"].as_str().map(|s| s.trim_start_matches("STORY_PHASE_").to_ascii_lowercase()),
                 wm_threat_level: it["threat"]["level"].as_str().map(|s| s.trim_start_matches("THREAT_LEVEL_").to_ascii_lowercase()),
                 baseline,
+                ..RawItem::default()
             });
         }
     }

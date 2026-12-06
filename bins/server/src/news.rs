@@ -42,12 +42,22 @@ const WATCH_MS: i64 = 30 * MINUTE;
 const CONFIRM_PCT_MAJOR: f64 = 0.4;
 const CONFIRM_PCT_OTHER: f64 = 0.8;
 const WARMUP: Duration = Duration::from_secs(20);
-const WATCH_EVERY: Duration = Duration::from_secs(60);
+const WATCH_EVERY: Duration = Duration::from_secs(15);
 const CONTEXT_EVERY: Duration = Duration::from_secs(15 * 60);
 /// A story the models failed on is tried this many times, then left.
 const MAX_CLASSIFY_TRIES: u8 = 2;
 /// Stories graded in one pass.
 const CLASSIFY_BATCH: i64 = 12;
+/// Reserve the last 15 LLM slots/hr exclusively for fast-lane or keyword-bypass shocks.
+const LLM_PRIORITY_RESERVE: u32 = 15;
+/// Maximum total classifications per story (1 initial + 1 corroboration re-classification).
+const MAX_RECLASS_COUNT: i32 = 2;
+/// Immediate `news_only` 4h shadow-trade gates (at watch creation `t0`, before tape confirmation).
+const NEWS_ONLY_MAX_LATENCY_MS: i64 = 20 * MINUTE;
+const NEWS_ONLY_MIN_REL: f64 = 0.55;
+const NEWS_ONLY_MIN_MAG: f64 = 2.7;
+const NEWS_ONLY_SEC_MIN_REL: f64 = 0.50;
+const NEWS_ONLY_SEC_MIN_MAG: f64 = 2.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewsMode {
@@ -104,6 +114,11 @@ pub struct NewsEnvInputs {
     pub wm_poll_secs: u64,
     pub feeds_path: String,
     pub tg_channels: String,
+    pub hn_mode: String,
+    pub hn_min_points: u32,
+    pub hn_min_vel: f64,
+    pub hn_bypass_points: u32,
+    pub hn_bypass_vel: f64,
     pub fast_poll_secs: u64,
     pub llm_max_per_hour: u32,
     pub min_relevance: f64,
@@ -127,6 +142,7 @@ pub struct News {
     context_mode: ContextMode,
     fast: FastLane,
     tg: crate::news_tg::TgLane,
+    hn: crate::news_hn::HnLane,
     wm: Option<WorldMonitor>,
     wm_poll: Duration,
     fast_poll: Duration,
@@ -145,13 +161,29 @@ impl News {
         let mode = NewsMode::parse(&inp.mode);
         let fast = FastLane::new(http.clone(), load_feed_list(&inp.feeds_path));
         let tg = crate::news_tg::TgLane::new(http.clone(), crate::news_tg::channel_list(&inp.tg_channels));
+        let hn_cfg = crate::news_hn::HnConfig::from_env(
+            &inp.hn_mode,
+            inp.hn_min_points,
+            inp.hn_min_vel,
+            inp.hn_bypass_points,
+            inp.hn_bypass_vel,
+        );
+        let hn = crate::news_hn::HnLane::new(http.clone(), hn_cfg);
         let wm = WorldMonitor::new(http, &inp.wm_url, &inp.wm_key);
-        tracing::info!(mode = mode.as_str(), feeds = fast.feed_count(), telegram = tg.channel_count(), world_monitor = wm.is_some(), "news radar configured");
+        tracing::info!(
+            mode = mode.as_str(),
+            feeds = fast.feed_count(),
+            telegram = tg.channel_count(),
+            hacker_news = hn.enabled(),
+            world_monitor = wm.is_some(),
+            "news radar configured"
+        );
         Ok(Arc::new(Self {
             mode,
             context_mode: ContextMode::parse(&inp.context),
             fast,
             tg,
+            hn,
             wm,
             wm_poll: Duration::from_secs(inp.wm_poll_secs.clamp(60, 3_600)),
             fast_poll: Duration::from_secs(inp.fast_poll_secs.clamp(20, 600)),
@@ -166,12 +198,18 @@ impl News {
     }
 
     /// One model slot this hour, if the budget has one.
-    fn take_llm_slot(&self, now: i64) -> bool {
+    /// Reserves the final `LLM_PRIORITY_RESERVE` slots exclusively for `high_priority` (`fast_lane || bypass_prefilter`).
+    fn take_llm_slot(&self, now: i64, high_priority: bool) -> bool {
         let mut calls = self.llm_calls.lock().unwrap();
         while calls.front().is_some_and(|t| now - *t >= HOUR) {
             calls.pop_front();
         }
-        if calls.len() as u32 >= self.llm_max_per_hour {
+        let cap = if high_priority {
+            self.llm_max_per_hour
+        } else {
+            self.llm_max_per_hour.saturating_sub(LLM_PRIORITY_RESERVE)
+        };
+        if calls.len() as u32 >= cap {
             return false;
         }
         calls.push_back(now);
@@ -212,8 +250,9 @@ pub fn spawn(state: AppState) {
         loop {
             tokio::select! {
                 _ = fast_tick.tick() => {
-                    let (mut items, tg_items) = tokio::join!(news.fast.poll(), news.tg.poll());
+                    let (mut items, tg_items, hn_items) = tokio::join!(news.fast.poll(), news.tg.poll(), news.hn.poll());
                     items.extend(tg_items);
+                    items.extend(hn_items);
                     news.stats.lock().unwrap().last_fast_poll = now_ms();
                     ingest(&state, items).await;
                     classify_pending(&state).await;
@@ -248,11 +287,36 @@ pub fn spawn(state: AppState) {
 async fn load_recent_stories(state: &AppState) {
     let Ok(client) = state.work.get().await else { return };
     let since = now_ms() - STORY_WINDOW_MS;
-    let Ok(rows) = client.query("SELECT id, norm_title, last_seen_at FROM news_story WHERE last_seen_at >= $1", &[&since]).await else { return };
+    let Ok(rows) = client
+        .query(
+            "SELECT id, norm_title, last_seen_at FROM news_story
+             WHERE last_seen_at >= $1 AND COALESCE(model, '') <> 'recap_filter'",
+            &[&since],
+        )
+        .await
+    else {
+        return;
+    };
     let mut mem = state.news.stories.lock().unwrap();
     for r in rows {
         let norm: String = r.get(1);
         mem.push(StoryKey { id: r.get(0), tokens: tokens(&norm), norm, last_seen: r.get(2) });
+    }
+}
+
+/// Merge `RawItem.meta_json` and `RawItem.velocity_note` into one persisted JSON blob.
+fn item_meta_json(it: &RawItem) -> Option<Value> {
+    match (&it.meta_json, &it.velocity_note) {
+        (None, None) => None,
+        (Some(v), None) => Some(v.clone()),
+        (None, Some(note)) => Some(json!({ "velocityNote": note })),
+        (Some(v), Some(note)) => {
+            let mut m = v.clone();
+            if let Some(obj) = m.as_object_mut() {
+                obj.insert("velocityNote".to_string(), Value::String(note.clone()));
+            }
+            Some(m)
+        }
     }
 }
 
@@ -292,10 +356,35 @@ async fn ingest(state: &AppState, items: Vec<RawItem>) -> usize {
         stored += 1;
 
         let toks = tokens(&norm);
-        // Both direct lanes are fast; only World Monitor's digest is slow.
+        // Direct RSS, Telegram and HN are fast; World Monitor's digest is slow.
         let fast = it.lane != "wm";
         // An undated article from a first read is old news of unknown age.
         let first_published = published.or_else(|| it.baseline.then_some(now - 24 * HOUR));
+        let meta = item_meta_json(&it);
+
+        // Stage-0 deterministic recap/digest killer: store for audit trail with 0 LLM calls
+        // and NEVER push into `news.stories` so multi-topic digests cannot swallow real stories.
+        if classify::is_recap_or_digest(&it.title, &it.snippet) {
+            let sources = vec![it.source.clone()];
+            let inserted = client
+                .query_one(
+                    "INSERT INTO news_story (first_seen_at, last_seen_at, first_published_at, headline, norm_title, url, snippet,
+                                             sources, fast_lane, bypass_prefilter, wm_credibility, meta_json,
+                                             classified_at, classified_sources, model, relevance_p, direction, novelty)
+                     VALUES ($1, $1, $2, $3, $4, $5, $6, $7, $8, FALSE, $9, $10, $1, 1, 'recap_filter', 0, 'neutral', 'recap')
+                     RETURNING id",
+                    &[&now, &first_published, &it.title, &norm, &it.url, &it.snippet, &sources, &fast, &it.wm_credibility, &meta],
+                )
+                .await
+                .ok()
+                .map(|r| r.get::<_, i64>(0));
+            if let Some(sid) = inserted {
+                made += 1;
+                let _ = client.execute("UPDATE news_item SET story_id = $2 WHERE id = $1", &[&item_id, &sid]).await;
+            }
+            continue;
+        }
+
         let existing = find_story(&news.stories.lock().unwrap(), &norm, &toks, now);
         let story_id = if let Some(id) = existing {
             let _ = client
@@ -306,10 +395,12 @@ async fn ingest(state: &AppState, items: Vec<RawItem>) -> usize {
                          source_count = CASE WHEN $3 = ANY(sources) THEN source_count ELSE source_count + 1 END,
                          sources = CASE WHEN $3 = ANY(sources) THEN sources ELSE array_append(sources, $3) END,
                          fast_lane = fast_lane OR $4,
-                         wm_credibility = GREATEST(wm_credibility, $5),
-                         first_published_at = LEAST(first_published_at, $6)
+                         bypass_prefilter = bypass_prefilter OR $5,
+                         wm_credibility = GREATEST(wm_credibility, $6),
+                         first_published_at = LEAST(first_published_at, $7),
+                         meta_json = COALESCE(meta_json, $8)
                      WHERE id = $1",
-                    &[&id, &now, &it.source, &fast, &it.wm_credibility, &first_published],
+                    &[&id, &now, &it.source, &fast, &it.bypass_prefilter, &it.wm_credibility, &first_published, &meta],
                 )
                 .await;
             if let Some(s) = news.stories.lock().unwrap().iter_mut().find(|s| s.id == id) {
@@ -321,10 +412,10 @@ async fn ingest(state: &AppState, items: Vec<RawItem>) -> usize {
             let inserted = client
                 .query_one(
                     "INSERT INTO news_story (first_seen_at, last_seen_at, first_published_at, headline, norm_title, url, snippet,
-                                             sources, fast_lane, wm_credibility)
-                     VALUES ($1, $1, $2, $3, $4, $5, $6, $7, $8, $9)
+                                             sources, fast_lane, bypass_prefilter, wm_credibility, meta_json)
+                     VALUES ($1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                      RETURNING id",
-                    &[&now, &first_published, &it.title, &norm, &it.url, &it.snippet, &sources, &fast, &it.wm_credibility],
+                    &[&now, &first_published, &it.title, &norm, &it.url, &it.snippet, &sources, &fast, &it.bypass_prefilter, &it.wm_credibility, &meta],
                 )
                 .await
                 .ok()
@@ -367,6 +458,23 @@ async fn ask_models(state: &AppState, text: &str) -> Option<NewsVerdict> {
     classify::combine(jev, oai)
 }
 
+/// Does a fresh graded shock qualify for an immediate `t0` `news_only` 4h shadow paper trade?
+pub fn should_open_news_only(v: &NewsVerdict, fast_lane: bool, latency_ms: i64, sources: &[String]) -> bool {
+    if !fast_lane || latency_ms > NEWS_ONLY_MAX_LATENCY_MS {
+        return false;
+    }
+    // Phase-2 guard: synthetic prediction-market shocks never auto-open paper trades.
+    if !sources.is_empty() && sources.iter().all(|s| s.ends_with("(PM)")) {
+        return false;
+    }
+    if v.models_agreed != Some(true) || v.novelty != "new" || !matches!(v.direction.as_str(), "bullish" | "bearish") {
+        return false;
+    }
+    let standard = v.relevance_p >= NEWS_ONLY_MIN_REL && v.magnitude >= NEWS_ONLY_MIN_MAG;
+    let security_fast = v.category == "security" && v.relevance_p >= NEWS_ONLY_SEC_MIN_REL && v.magnitude >= NEWS_ONLY_SEC_MIN_MAG;
+    standard || security_fast
+}
+
 /// Grade the fresh stories nobody graded yet, and open a watch for those that matter.
 async fn classify_pending(state: &AppState) {
     let news = &state.news;
@@ -378,15 +486,17 @@ async fn classify_pending(state: &AppState) {
     let Ok(rows) = client
         .query(
             "SELECT id, headline, COALESCE(snippet, ''), sources, wm_credibility, fast_lane,
-                    COALESCE(first_published_at, first_seen_at), source_count
+                    COALESCE(first_published_at, first_seen_at), source_count, bypass_prefilter,
+                    meta_json
              FROM news_story
              WHERE last_seen_at >= $1
                AND COALESCE(first_published_at, first_seen_at) >= $2
+               AND COALESCE(model, '') NOT IN ('prefilter', 'recap_filter')
                AND (classified_at IS NULL
-                    OR (model <> 'prefilter' AND state = 'seen' AND source_count >= 2 * GREATEST(classified_sources, 1)))
-             ORDER BY fast_lane DESC, source_count DESC, id DESC
-             LIMIT $3",
-            &[&(now - 2 * HOUR), &(now - FRESH_MS), &CLASSIFY_BATCH],
+                    OR (state = 'seen' AND reclass_count < $3 AND source_count >= 2 * GREATEST(classified_sources, 1)))
+             ORDER BY (fast_lane OR bypass_prefilter) DESC, fast_lane DESC, source_count DESC, id DESC
+             LIMIT $4",
+            &[&(now - 2 * HOUR), &(now - FRESH_MS), &MAX_RECLASS_COUNT, &CLASSIFY_BATCH],
         )
         .await
     else {
@@ -403,9 +513,19 @@ async fn classify_pending(state: &AppState) {
         let fast: bool = r.get(5);
         let first_at: i64 = r.get(6);
         let source_count: i32 = r.get(7);
-        let coins = classify::affected_coins(&headline, &snippet, &known);
+        let bypass: bool = r.get(8);
+        let meta_json: Option<Value> = r.get(9);
 
-        if !classify::passes_prefilter(&headline, &snippet, fast) {
+        if classify::is_recap_or_digest(&headline, &snippet) {
+            let _ = client
+                .execute(
+                    "UPDATE news_story SET classified_at = $2, classified_sources = $3, model = 'recap_filter', relevance_p = 0, direction = 'neutral', novelty = 'recap' WHERE id = $1",
+                    &[&id, &now, &source_count],
+                )
+                .await;
+            continue;
+        }
+        if !classify::passes_prefilter(&headline, &snippet, bypass) {
             let _ = client
                 .execute(
                     "UPDATE news_story SET classified_at = $2, classified_sources = $3, model = 'prefilter', relevance_p = 0, direction = 'neutral' WHERE id = $1",
@@ -417,20 +537,27 @@ async fn classify_pending(state: &AppState) {
         if news.classify_tries.lock().unwrap().get(&id).copied().unwrap_or(0) >= MAX_CLASSIFY_TRIES {
             continue;
         }
-        if !news.take_llm_slot(now) {
-            tracing::debug!("news classifier budget for this hour is spent");
-            break;
+        let high_priority = fast || bypass;
+        if !news.take_llm_slot(now, high_priority) {
+            tracing::debug!(high_priority, "news classifier budget slot unavailable this hour");
+            if high_priority {
+                break;
+            }
+            continue;
         }
-        let text = classify::build_state_text(&headline, &snippet, &sources, credibility, (now - first_at) / MINUTE);
+        let velocity_note = meta_json.as_ref().and_then(|m| m["velocityNote"].as_str());
+        let text = classify::build_state_text_with_velocity(&headline, &snippet, &sources, credibility, (now - first_at) / MINUTE, velocity_note);
         let Some(v) = ask_models(state, &text).await else {
             *news.classify_tries.lock().unwrap().entry(id).or_insert(0) += 1;
             continue;
         };
+        let coins = classify::affected_coins_post(&headline, &snippet, &v.category, &v.direction, v.magnitude, &known);
         news.stats.lock().unwrap().stories_classified += 1;
         let _ = client
             .execute(
                 "UPDATE news_story
-                 SET classified_at = $2, classified_sources = $3, model = $4, relevance_p = $5, direction = $6,
+                 SET classified_at = $2, classified_sources = $3, reclass_count = reclass_count + 1,
+                     model = $4, relevance_p = $5, direction = $6,
                      bull_p = $7, bear_p = $8, neutral_p = $9, magnitude = $10, novelty = $11, category = $12,
                      models_agreed = $13, coins = $14
                  WHERE id = $1",
@@ -444,30 +571,49 @@ async fn classify_pending(state: &AppState) {
             magnitude = format!("{:.1}", v.magnitude),
             category = %v.category,
             novelty = %v.novelty,
+            coins = %coins.join(","),
             headline = %headline.chars().take(90).collect::<String>(),
             "news story graded"
         );
 
-        if !classify::crosses_threshold(&v, news.min_relevance, news.min_magnitude) || v.novelty == "denial" {
+        if !classify::crosses_threshold_with_sources(&v, news.min_relevance, news.min_magnitude, source_count) {
             continue;
         }
+        let latency_ms = (now - first_at).max(0);
+        let open_news_only = matches!(news.mode, NewsMode::Paper | NewsMode::On) && should_open_news_only(&v, fast, latency_ms, &sources);
         let mut opened = 0u64;
-        for coin in &coins {
+        for (idx, coin) in coins.iter().enumerate() {
+            let primary_coin = idx == 0;
             let brief = build_coin_brief(state, coin, 15, false).await;
             let Some(px) = brief["price"].as_f64().filter(|p| p.is_finite() && *p > 0.0) else { continue };
             let n = client
                 .execute(
                     "INSERT INTO news_event_eval (story_id, coin, at, price_t0, direction, magnitude, relevance_p, category,
-                                                  fast_lane, mode, latency_ms, max_price_24h, min_price_24h)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $4, $4)
+                                                  fast_lane, mode, latency_ms, max_price_24h, min_price_24h, primary_coin)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $4, $4, $12)
                      ON CONFLICT (story_id, coin) DO NOTHING",
-                    &[&id, coin, &now, &px, &v.direction, &v.magnitude, &v.relevance_p, &v.category, &fast, &news.mode.as_str(), &(now - first_at)],
+                    &[&id, coin, &now, &px, &v.direction, &v.magnitude, &v.relevance_p, &v.category, &fast, &news.mode.as_str(), &latency_ms, &primary_coin],
                 )
                 .await
                 .unwrap_or(0);
             opened += n;
             if n > 0 {
                 state.ai_trader.nudge(coin, "news_watch");
+                if primary_coin && open_news_only {
+                    let side = if v.direction == "bullish" { "long" } else { "short" };
+                    let _ = crate::paper_trades::open_news_paper_trade(
+                        &state.work,
+                        "news_only",
+                        coin,
+                        side,
+                        px,
+                        &brief,
+                        &v.category,
+                        v.relevance_p,
+                        v.models_agreed,
+                    )
+                    .await;
+                }
             }
         }
         if opened > 0 {
@@ -521,6 +667,8 @@ struct WatchRow {
     url: String,
     bull_p: f64,
     bear_p: f64,
+    primary_coin: bool,
+    models_agreed: Option<bool>,
 }
 
 /// Each open watch: confirmed by the tape, still waiting, or out of time.
@@ -530,7 +678,7 @@ async fn check_watches(state: &AppState) {
         .query(
             "SELECT e.id, e.story_id, e.coin, e.at, e.price_t0, e.direction, COALESCE(e.magnitude, 0), COALESCE(e.relevance_p, 0),
                     COALESCE(e.category, 'other'), COALESCE(e.latency_ms, 0), s.headline, s.sources, COALESCE(s.url, ''),
-                    COALESCE(s.bull_p, 0), COALESCE(s.bear_p, 0)
+                    COALESCE(s.bull_p, 0), COALESCE(s.bear_p, 0), e.primary_coin, s.models_agreed
              FROM news_event_eval e JOIN news_story s ON s.id = e.story_id
              WHERE e.state = 'watch'
              ORDER BY e.at ASC
@@ -541,6 +689,9 @@ async fn check_watches(state: &AppState) {
     else {
         return;
     };
+    if rows.is_empty() {
+        return;
+    }
     let now = now_ms();
     let mut briefs: HashMap<String, Value> = HashMap::new();
     for r in rows {
@@ -560,6 +711,8 @@ async fn check_watches(state: &AppState) {
             url: r.get(12),
             bull_p: r.get(13),
             bear_p: r.get(14),
+            primary_coin: r.get(15),
+            models_agreed: r.get(16),
         };
         if !briefs.contains_key(&w.coin) {
             briefs.insert(w.coin.clone(), build_coin_brief(state, &w.coin, 15, false).await);
@@ -578,7 +731,12 @@ async fn check_watches(state: &AppState) {
                 .await;
             let _ = client.execute("UPDATE news_story SET state = 'confirmed' WHERE id = $1", &[&w.story_id]).await;
             state.news.stats.lock().unwrap().events_confirmed += 1;
-            let paper = if matches!(state.news.mode, NewsMode::Paper | NewsMode::On) { open_paper_trade(state, &w, *px, brief).await } else { None };
+            let pm_only = !w.sources.is_empty() && w.sources.iter().all(|s| s.ends_with("(PM)"));
+            let paper = if w.primary_coin && !pm_only && matches!(state.news.mode, NewsMode::Paper | NewsMode::On) {
+                open_paper_trade(state, &w, *px, brief).await
+            } else {
+                None
+            };
             send_alert(state, &w, *px, tape, paper.as_deref()).await;
             state.ai_trader.nudge(&w.coin, "news_confirmed");
             tracing::info!(story = w.story_id, coin = %w.coin, direction = %w.direction, "news event confirmed by the tape");
@@ -590,31 +748,34 @@ async fn check_watches(state: &AppState) {
     }
 }
 
-/// A paper trade on a confirmed news event, at most one open per coin. Returns a line for the alert.
+/// A catalyst-tuned 4h paper trade on a tape-confirmed news event (`source = 'news'`, per-source mutex).
 async fn open_paper_trade(state: &AppState, w: &WatchRow, entry: f64, brief: &Value) -> Option<String> {
     let side = match w.direction.as_str() {
         "bullish" => "long",
         "bearish" => "short",
         _ => return None,
     };
-    let client = state.work.get().await.ok()?;
-    let open: i64 = client.query_one("SELECT COUNT(*) FROM whale_paper_trade WHERE coin = $1 AND status = 'open' AND source <> 'ai'", &[&w.coin]).await.map(|r| r.get(0)).unwrap_or(1);
-    if open > 0 {
-        return None;
-    }
-    let (stop, risk_pct, reason) = crate::paper_trades::select_structural_stop(side, entry, brief);
-    let risk = (entry - stop).abs();
-    let (t2, t3) = if side == "long" { (entry + 2.0 * risk, entry + 3.0 * risk) } else { (entry - 2.0 * risk, entry - 3.0 * risk) };
-    client
-        .execute(
-            "INSERT INTO whale_paper_trade (opened_at, coin, side, source, entry_price, stop_price, target_2r, target_3r,
-                                            risk_pct, stop_reason, archetype, alert_p, status, high_price, low_price)
-             VALUES ($1, $2, $3, 'news', $4, $5, $6, $7, $8, $9, $10, $11, 'open', $4, $4)",
-            &[&now_ms(), &w.coin, &side, &entry, &stop, &t2, &t3, &risk_pct, &reason, &format!("news_{}", w.category), &w.relevance_p],
-        )
-        .await
-        .ok()?;
-    Some(format!("Paper Trade: {} @ {} · Stop {} ({risk_pct:.2}%, {reason}) · 2R {}", side.to_uppercase(), fmt_price(entry), fmt_price(stop), fmt_price(t2)))
+    let pt = crate::paper_trades::open_news_paper_trade(
+        &state.work,
+        "news",
+        &w.coin,
+        side,
+        entry,
+        brief,
+        &w.category,
+        w.relevance_p,
+        w.models_agreed,
+    )
+    .await?;
+    Some(format!(
+        "Paper Trade (4h): {} @ {} · Stop {} ({:.2}%, {}) · 1.5R {}",
+        side.to_uppercase(),
+        fmt_price(pt.entry_price),
+        fmt_price(pt.stop_price),
+        pt.risk_pct,
+        pt.stop_reason,
+        fmt_price(pt.target_2r)
+    ))
 }
 
 fn fmt_price(p: f64) -> String {
@@ -765,6 +926,8 @@ pub(crate) async fn recent_stories_for(state: &AppState, coin: &str, since: i64,
                     COALESCE(first_published_at, first_seen_at), state
              FROM news_story
              WHERE $1 = ANY(coins) AND classified_at >= $2 AND relevance_p >= $3 AND direction <> 'neutral'
+               AND COALESCE(model, '') NOT IN ('prefilter', 'recap_filter')
+               AND COALESCE(novelty, '') NOT IN ('recap', 'denial')
              ORDER BY magnitude DESC, relevance_p DESC, id DESC
              LIMIT $4",
             &[&coin, &since, &min_rel, &limit],
@@ -839,6 +1002,8 @@ pub async fn alert_news(state: &AppState, coin: &str, alert_bias: &str, alert_sc
                     source_count, COALESCE(first_published_at, first_seen_at)
              FROM news_story
              WHERE $1 = ANY(coins) AND classified_at >= $2 AND relevance_p >= $3 AND direction <> 'neutral'
+               AND COALESCE(model, '') NOT IN ('prefilter', 'recap_filter')
+               AND COALESCE(novelty, '') NOT IN ('recap', 'denial')
              ORDER BY magnitude DESC, relevance_p DESC, id DESC
              LIMIT 20",
             &[&coin, &(now - ALERT_NEWS_WINDOW_MS), &state.news.min_relevance],
@@ -997,7 +1162,7 @@ fn group_by(rows: &[EvalRow], key: impl Fn(&EvalRow) -> String) -> Value {
     Value::Object(groups.into_iter().map(|(k, v)| (k, summarize(&v))).collect())
 }
 
-fn build_report(rows: &[EvalRow], baseline_up_rate_1h: Option<f64>, baseline_n: i64, hours: i64) -> Value {
+fn build_report(rows: &[EvalRow], baseline_up_rate_1h: Option<f64>, baseline_n: i64, baseline_up_rate_4h: Option<f64>, baseline_n4h: i64, hours: i64) -> Value {
     let all: Vec<&EvalRow> = rows.iter().collect();
     json!({
         "hours": hours,
@@ -1013,9 +1178,9 @@ fn build_report(rows: &[EvalRow], baseline_up_rate_1h: Option<f64>, baseline_n: 
             m if m < 60 => "20to60m".into(),
             _ => "over60m".into(),
         }),
-        // Share of plain baseline samples that were up after 1h: a bullish call must beat this,
-        // a bearish call must beat one minus it.
-        "baseline": { "upRate1h": baseline_up_rate_1h, "n": baseline_n },
+        // Share of plain periodic_sample baselines that were up after 1h/4h:
+        // a bullish call must beat this, a bearish call must beat one minus it.
+        "baseline": { "upRate1h": baseline_up_rate_1h, "n": baseline_n, "upRate4h": baseline_up_rate_4h, "n4h": baseline_n4h },
         "gates": { "minDays": 21, "minGradedEvents": 60, "minConfirmedHitRate1h": 0.58, "minEdgeOverBaseline": 0.08 },
     })
 }
@@ -1028,7 +1193,7 @@ async fn load_report(state: &AppState, hours: i64, coin: Option<&str>) -> Value 
             "SELECT direction, state, COALESCE(category, 'other'), fast_lane, COALESCE(magnitude, 0), COALESCE(latency_ms, 0),
                     ret_15m_pct, ret_1h_pct, ret_4h_pct
              FROM news_event_eval
-             WHERE at >= $1 AND ($2::TEXT IS NULL OR coin = $2)",
+             WHERE at >= $1 AND primary_coin = TRUE AND ($2::TEXT IS NULL OR coin = $2)",
             &[&since, &coin],
         )
         .await
@@ -1050,16 +1215,19 @@ async fn load_report(state: &AppState, hours: i64, coin: Option<&str>) -> Value 
         .unwrap_or_default();
     let base = client
         .query_opt(
-            "SELECT AVG(CASE WHEN ret_1h_pct > 0 THEN 1.0 ELSE 0.0 END)::DOUBLE PRECISION, COUNT(*)
+            "SELECT AVG(CASE WHEN ret_1h_pct > 0 THEN 1.0 ELSE 0.0 END)::DOUBLE PRECISION,
+                    COUNT(ret_1h_pct),
+                    AVG(CASE WHEN ret_4h_pct > 0 THEN 1.0 ELSE 0.0 END) FILTER (WHERE ret_4h_pct IS NOT NULL)::DOUBLE PRECISION,
+                    COUNT(ret_4h_pct)
              FROM whale_decision_eval
-             WHERE source = 'baseline' AND at >= $1 AND ret_1h_pct IS NOT NULL AND ($2::TEXT IS NULL OR coin = $2)",
+             WHERE source = 'periodic_sample' AND at >= $1 AND ret_1h_pct IS NOT NULL AND ($2::TEXT IS NULL OR coin = $2)",
             &[&since, &coin],
         )
         .await
         .ok()
         .flatten();
-    let (up, n): (Option<f64>, i64) = base.map_or((None, 0), |r| (r.get(0), r.get(1)));
-    build_report(&rows, up, n, hours)
+    let (up1, n1, up4, n4): (Option<f64>, i64, Option<f64>, i64) = base.map_or((None, 0, None, 0), |r| (r.get(0), r.get(1), r.get(2), r.get(3)));
+    build_report(&rows, up1, n1, up4, n4, hours)
 }
 
 fn pct(v: &Value) -> String {
@@ -1132,7 +1300,9 @@ pub async fn telegram_news(state: &AppState, args: &str) -> String {
             "SELECT headline, COALESCE(direction, 'neutral'), COALESCE(magnitude, 0), COALESCE(relevance_p, 0), source_count,
                     COALESCE(first_published_at, first_seen_at), state, coins
              FROM news_story
-             WHERE classified_at >= $1 AND model <> 'prefilter'
+             WHERE classified_at >= $1
+               AND COALESCE(model, '') NOT IN ('prefilter', 'recap_filter')
+               AND COALESCE(novelty, '') <> 'recap'
              ORDER BY (COALESCE(relevance_p, 0) * COALESCE(magnitude, 0)) DESC, id DESC
              LIMIT 8",
             &[&(now - 6 * HOUR)],
@@ -1223,7 +1393,7 @@ pub async fn get_stories(State(state): State<AppState>, Query(q): Query<NewsQuer
                  FROM news_event_eval WHERE story_id = s.id ORDER BY id LIMIT 1
              ) e ON TRUE
              WHERE s.last_seen_at >= $1 AND ($2::TEXT IS NULL OR $2 = ANY(s.coins)) AND s.classified_at IS NOT NULL
-               AND COALESCE(s.model, '') <> 'prefilter'
+               AND COALESCE(s.model, '') NOT IN ('prefilter', 'recap_filter')
              ORDER BY s.last_seen_at DESC, s.id DESC
              LIMIT $3",
             &[&since, &coin, &read],
@@ -1233,6 +1403,10 @@ pub async fn get_stories(State(state): State<AppState>, Query(q): Query<NewsQuer
     let stories: Vec<Value> = rows
         .iter()
         .filter_map(|r| {
+            let novelty: Option<String> = r.get(18);
+            if min_score > 0 && matches!(novelty.as_deref(), Some("recap" | "denial")) {
+                return None;
+            }
             let score = story_score(r.get(16), r.get(17), r.get(14), r.get(15), r.get(19));
             if score.unwrap_or(0) < min_score {
                 return None;
@@ -1356,13 +1530,14 @@ pub async fn get_status(State(state): State<AppState>) -> Json<Value> {
         "startedAt": st.started_at,
         "fastLane": { "pollSecs": news.fast_poll.as_secs(), "lastPoll": st.last_fast_poll, "status": news.fast.status() },
         "telegram": news.tg.status(),
+        "hackerNews": news.hn.status(),
         "worldMonitor": news.wm.as_ref().map_or_else(|| json!({ "enabled": false }), |w| {
             let mut v = w.status();
             v["pollSecs"] = json!(news.wm_poll.as_secs());
             v["lastPoll"] = json!(st.last_wm_poll);
             v
         }),
-        "llm": { "usedThisHour": news.llm_used(now), "maxPerHour": news.llm_max_per_hour },
+        "llm": { "usedThisHour": news.llm_used(now), "maxPerHour": news.llm_max_per_hour, "priorityReserve": LLM_PRIORITY_RESERVE },
         "thresholds": { "minRelevance": news.min_relevance, "minMagnitude": news.min_magnitude, "watchMin": WATCH_MS / MINUTE, "freshMin": FRESH_MS / MINUTE },
         "sinceStart": {
             "itemsStored": st.items_stored, "storiesMade": st.stories_made, "storiesClassified": st.stories_classified,
@@ -1446,7 +1621,7 @@ mod tests {
     fn scorecard_signs_returns_by_direction() {
         // Bearish call, price fell 1%: a hit. Bullish call, price fell 1%: a miss. One not graded yet.
         let rows = vec![row("bearish", "confirmed", Some(-1.0)), row("bullish", "expired", Some(-1.0)), row("bearish", "watch", None)];
-        let rep = build_report(&rows, Some(0.5), 10, 24);
+        let rep = build_report(&rows, Some(0.5), 10, Some(0.55), 8, 24);
         assert_eq!(rep["overall"]["n"], 3);
         assert_eq!(rep["overall"]["graded1h"], 2);
         assert_eq!(rep["overall"]["hitRate1h"], 0.5);
@@ -1456,6 +1631,40 @@ mod tests {
         assert!(rep["byState"]["watch"]["hitRate1h"].is_null());
         assert_eq!(rep["byLatency"]["under5m"]["n"], 3);
         assert_eq!(rep["baseline"]["upRate1h"], 0.5);
+        assert_eq!(rep["baseline"]["upRate4h"], 0.55);
+        assert_eq!(rep["baseline"]["n4h"], 8);
+    }
+
+    #[test]
+    fn news_only_gate_enforces_freshness_agreement_and_security_fast_track() {
+        let mut v = NewsVerdict {
+            model: "j+o".into(),
+            relevance_p: 0.56,
+            direction: "bearish".into(),
+            bull_p: 0.05,
+            bear_p: 0.85,
+            neutral_p: 0.10,
+            magnitude: 2.8,
+            novelty: "new".into(),
+            category: "macro".into(),
+            models_agreed: Some(true),
+        };
+        let srcs = vec!["BWEnews (Telegram)".to_string()];
+        assert!(should_open_news_only(&v, true, 5 * MINUTE, &srcs));
+        // Too old (>20m) or slow WM lane -> rejected
+        assert!(!should_open_news_only(&v, true, 25 * MINUTE, &srcs));
+        assert!(!should_open_news_only(&v, false, 5 * MINUTE, &srcs));
+        // Phase-2 PM-only guard -> rejected
+        assert!(!should_open_news_only(&v, true, 5 * MINUTE, &["Polymarket (PM)".to_string()]));
+        // Security fast-track passes at 0.50 / 2.5, macro does not
+        v.relevance_p = 0.51;
+        v.magnitude = 2.55;
+        assert!(!should_open_news_only(&v, true, 2 * MINUTE, &srcs));
+        v.category = "security".into();
+        assert!(should_open_news_only(&v, true, 2 * MINUTE, &srcs));
+        // Recap or non-agreed rejected
+        v.novelty = "recap".into();
+        assert!(!should_open_news_only(&v, true, 2 * MINUTE, &srcs));
     }
 
     #[test]
@@ -1476,6 +1685,8 @@ mod tests {
             url: "https://example.com/a".into(),
             bull_p: 0.05,
             bear_p: 0.8,
+            primary_coin: true,
+            models_agreed: Some(true),
         };
         let tape = json!({ "movePct": -0.62, "confluenceBias": "bearish", "confluenceScore": -3 });
         let shadow = format_alert(NewsMode::Shadow, &w, 42_733.4, &tape, None, 0, 0);

@@ -9,7 +9,7 @@
 //! Exposes `GET /api/whales/paper-trades`, Telegram `/paper`, and a compact summary
 //! embedded in `GET /api/whales/decisions/eval` for the Whales `AI` scorecard UI.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Query, State};
 use axum::Json;
@@ -27,7 +27,18 @@ const MIN_STOP_PCT: f64 = 0.0045; // 0.45% minimum structural stop distance
 const MAX_STOP_PCT: f64 = 0.0260; // 2.60% maximum structural stop distance
 const DEFAULT_STOP_PCT: f64 = 0.0125; // 1.25% fallback if no nearby structural level
 const STOP_BUFFER_PCT: f64 = 0.0010; // 0.10% breathing buffer beyond structural level
-const EXPIRY_MS: i64 = 24 * 3_600_000;
+pub const EXPIRY_MS: i64 = 24 * 3_600_000;
+
+/// Catalyst-tuned paper-trade defaults for `news_only` and `news` (15m–4h half-life).
+pub const NEWS_EXPIRY_MS: i64 = 4 * 3_600_000;
+const NEWS_MIN_STOP_MAJOR: f64 = 0.0050; // 0.50%
+const NEWS_MAX_STOP_MAJOR: f64 = 0.0125; // 1.25%
+const NEWS_DEFAULT_STOP_MAJOR: f64 = 0.0080; // 0.80%
+const NEWS_MIN_STOP_ALT: f64 = 0.0080; // 0.80%
+const NEWS_MAX_STOP_ALT: f64 = 0.0180; // 1.80%
+const NEWS_DEFAULT_STOP_ALT: f64 = 0.0120; // 1.20%
+pub const NEWS_TP1_R: f64 = 1.5;
+pub const NEWS_TP2_R: f64 = 2.5;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +71,8 @@ pub struct PaperTradeRow {
     pub realized_r: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pnl_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -162,8 +175,85 @@ pub fn select_structural_stop(side: &str, entry_price: f64, brief: &Value) -> (f
     (stop_price, risk_pct, stop_reason)
 }
 
+/// Choose a catalyst-tuned structural invalidation stop for breaking news trades (`news_only` / `news`).
+/// Clamps final buffered risk distance to 0.50–1.25% (0.80% fallback) for BTC/ETH and
+/// 0.80–1.80% (1.20% fallback) for alts.
+pub fn select_catalyst_stop(side: &str, coin: &str, entry_price: f64, brief: &Value) -> (f64, f64, String) {
+    let is_long = side == "long";
+    let is_major = matches!(coin, "BTC" | "ETH");
+    let (min_pct, max_pct, default_pct) = if is_major {
+        (NEWS_MIN_STOP_MAJOR, NEWS_MAX_STOP_MAJOR, NEWS_DEFAULT_STOP_MAJOR)
+    } else {
+        (NEWS_MIN_STOP_ALT, NEWS_MAX_STOP_ALT, NEWS_DEFAULT_STOP_ALT)
+    };
+    let mut best: Option<(i32, f64, f64, String)> = None;
+
+    if let Some(levels) = brief["confluence"]["keyLevels"].as_array() {
+        for lvl in levels {
+            let Some(px) = lvl["price"].as_f64().filter(|p| p.is_finite() && *p > 0.0) else { continue };
+            let buffered = if is_long {
+                px * (1.0 - STOP_BUFFER_PCT)
+            } else {
+                px * (1.0 + STOP_BUFFER_PCT)
+            };
+            let dist_frac = if is_long {
+                (entry_price - buffered) / entry_price
+            } else {
+                (buffered - entry_price) / entry_price
+            };
+            if !(min_pct..=max_pct).contains(&dist_frac) {
+                continue;
+            }
+            let kind = lvl["kind"].as_str().unwrap_or("");
+            let lvl_side = lvl["side"].as_str().unwrap_or("");
+            let priority = match (is_long, kind, lvl_side) {
+                (true, "whale_buy_vwap", _) => 0,
+                (false, "whale_sell_vwap", _) => 0,
+                (true, "l2_wall" | "wall", "buy") => 1,
+                (false, "l2_wall" | "wall", "sell") => 1,
+                (true, "iceberg_absorption", "buy") => 2,
+                (false, "iceberg_absorption", "sell") => 2,
+                (_, "oi_buildup_zone", _) => 3,
+                _ => continue,
+            };
+            let reason = match kind {
+                "whale_buy_vwap" => "Whale Buy VWAP".to_string(),
+                "whale_sell_vwap" => "Whale Sell VWAP".to_string(),
+                "l2_wall" | "wall" => if is_long { "Bid Wall" } else { "Ask Wall" }.to_string(),
+                "iceberg_absorption" => if is_long { "Bid Iceberg" } else { "Ask Iceberg" }.to_string(),
+                "oi_buildup_zone" => "OI Buildup Zone".to_string(),
+                _ => "Structural Level".to_string(),
+            };
+            let replace = match &best {
+                None => true,
+                Some((bp, bd, _, _)) => priority < *bp || (priority == *bp && dist_frac < *bd),
+            };
+            if replace {
+                best = Some((priority, dist_frac, buffered, reason));
+            }
+        }
+    }
+
+    let (stop_price, stop_reason) = match best {
+        Some((_, _, sp, reason)) => (sp, reason),
+        None => {
+            let sp = if is_long {
+                entry_price * (1.0 - default_pct)
+            } else {
+                entry_price * (1.0 + default_pct)
+            };
+            (sp, format!("Default {:.2}% catalyst stop", default_pct * 100.0))
+        }
+    };
+    let risk_pct = ((entry_price - stop_price).abs() / entry_price) * 100.0;
+    (stop_price, risk_pct, stop_reason)
+}
+
 /// Evaluate a live mark price against an open trade and decide if it exits.
+/// Computes actual R-multiples from `(target - entry) / risk` (supports 1.5R/2.5R news trades
+/// as well as 2R/3R whale/AI trades) and honors `expires_at` (`None` falls back to `opened_at + 24h`).
 /// Returns `Some((new_status, exit_price, realized_r, pnl_pct))` if closed.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_open_trade_exit(
     side: &str,
     entry: f64,
@@ -171,6 +261,7 @@ pub fn evaluate_open_trade_exit(
     target_2r: f64,
     target_3r: f64,
     opened_at: i64,
+    expires_at: Option<i64>,
     mark_price: f64,
     now: i64,
 ) -> Option<(&'static str, f64, f64, f64)> {
@@ -185,20 +276,137 @@ pub fn evaluate_open_trade_exit(
         return Some(("stopped", stop, -1.0, pnl_pct));
     }
     if (is_long && mark_price >= target_3r) || (!is_long && mark_price <= target_3r) {
-        let pnl_pct = ((3.0 * risk) / entry) * 100.0;
-        return Some(("tp3", target_3r, 3.0, pnl_pct));
+        let signed = if is_long { target_3r - entry } else { entry - target_3r };
+        let r = signed / risk;
+        let pnl_pct = (signed / entry) * 100.0;
+        return Some(("tp3", target_3r, r, pnl_pct));
     }
     if (is_long && mark_price >= target_2r) || (!is_long && mark_price <= target_2r) {
-        let pnl_pct = ((2.0 * risk) / entry) * 100.0;
-        return Some(("tp2", target_2r, 2.0, pnl_pct));
+        let signed = if is_long { target_2r - entry } else { entry - target_2r };
+        let r = signed / risk;
+        let pnl_pct = (signed / entry) * 100.0;
+        return Some(("tp2", target_2r, r, pnl_pct));
     }
-    if now - opened_at >= EXPIRY_MS {
+    let deadline = expires_at.unwrap_or(opened_at + EXPIRY_MS);
+    if now >= deadline {
         let signed = if is_long { mark_price - entry } else { entry - mark_price };
         let r = signed / risk;
         let pnl_pct = (signed / entry) * 100.0;
         return Some(("expired", mark_price, r, pnl_pct));
     }
     None
+}
+
+/// Open a catalyst-tuned shadow paper trade (`news_only` at `t0` or tape-confirmed `news`),
+/// locked per-source (`max 1 open per coin per source`), with tight catalyst stop, 1.5R/2.5R targets,
+/// and 4-hour expiry.
+#[allow(clippy::too_many_arguments)]
+pub async fn open_news_paper_trade(
+    pool: &deadpool_postgres::Pool,
+    source: &str,
+    coin: &str,
+    side: &str,
+    entry_price: f64,
+    brief: &Value,
+    category: &str,
+    relevance_p: f64,
+    models_agreed: Option<bool>,
+) -> Option<PaperTradeRow> {
+    if !entry_price.is_finite() || entry_price <= 0.0 || !matches!(side, "long" | "short") {
+        return None;
+    }
+    let Ok(client) = pool.get().await else { return None };
+    let existing: i64 = client
+        .query_one(
+            "SELECT COUNT(*) FROM whale_paper_trade WHERE coin = $1 AND status = 'open' AND source = $2",
+            &[&coin, &source],
+        )
+        .await
+        .map(|r| r.get(0))
+        .unwrap_or(1);
+    if existing > 0 {
+        return None;
+    }
+
+    let (stop_price, risk_pct, stop_reason) = select_catalyst_stop(side, coin, entry_price, brief);
+    let risk = (entry_price - stop_price).abs();
+    let (target_2r, target_3r) = if side == "long" {
+        (entry_price + NEWS_TP1_R * risk, entry_price + NEWS_TP2_R * risk)
+    } else {
+        (entry_price - NEWS_TP1_R * risk, entry_price - NEWS_TP2_R * risk)
+    };
+    let opened_at = now_ms();
+    let expires_at = opened_at + NEWS_EXPIRY_MS;
+    let archetype = format!("{source}_{category}");
+
+    let Ok(row) = client
+        .query_one(
+            "INSERT INTO whale_paper_trade (
+                opened_at, coin, side, source, entry_price, stop_price, target_2r, target_3r,
+                risk_pct, stop_reason, archetype, alert_p, models_agreed, status, high_price, low_price, expires_at
+             ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8,
+                $9, $10, $11, $12, $13, 'open', $5, $5, $14
+             ) RETURNING id",
+            &[
+                &opened_at,
+                &coin,
+                &side,
+                &source,
+                &entry_price,
+                &stop_price,
+                &target_2r,
+                &target_3r,
+                &risk_pct,
+                &stop_reason,
+                &archetype,
+                &relevance_p,
+                &models_agreed,
+                &expires_at,
+            ],
+        )
+        .await
+    else {
+        return None;
+    };
+    let id: i64 = row.get(0);
+    tracing::info!(
+        id,
+        source,
+        coin,
+        side,
+        entry = entry_price,
+        stop = stop_price,
+        target_1_5r = target_2r,
+        risk_pct = format!("{risk_pct:.2}%"),
+        stop_reason = %stop_reason,
+        "opened catalyst news shadow paper trade (4h)"
+    );
+
+    Some(PaperTradeRow {
+        id,
+        opened_at,
+        coin: coin.to_string(),
+        side: side.to_string(),
+        source: source.to_string(),
+        entry_price,
+        stop_price,
+        target_2r,
+        target_3r,
+        risk_pct,
+        stop_reason,
+        archetype: Some(archetype),
+        alert_p: Some(relevance_p),
+        models_agreed,
+        status: "open".to_string(),
+        high_price: entry_price,
+        low_price: entry_price,
+        exit_price: None,
+        exit_at: None,
+        realized_r: None,
+        pnl_pct: None,
+        expires_at: Some(expires_at),
+    })
 }
 
 /// Open a shadow paper trade when a System-1 consensus directional alert passes (max 1 open per coin).
@@ -223,11 +431,12 @@ pub async fn maybe_open_from_alert(
     if c.models_agreed == Some(false) || c.alert_worthy < alert_min_p {
         return None;
     }
+    let source = if bundle.mode == "gate" { "gate_alert" } else { "consensus_shadow" };
     let Ok(client) = pool.get().await else { return None };
     let existing: i64 = client
         .query_one(
-            "SELECT COUNT(*) FROM whale_paper_trade WHERE coin = $1 AND status = 'open' AND source <> 'ai'",
-            &[&coin],
+            "SELECT COUNT(*) FROM whale_paper_trade WHERE coin = $1 AND status = 'open' AND source = $2",
+            &[&coin, &source],
         )
         .await
         .map(|r| r.get(0))
@@ -243,17 +452,17 @@ pub async fn maybe_open_from_alert(
     } else {
         (entry_price - 2.0 * risk, entry_price - 3.0 * risk)
     };
-    let source = if bundle.mode == "gate" { "gate_alert" } else { "consensus_shadow" };
     let opened_at = bundle.evaluated_at;
+    let expires_at = opened_at + EXPIRY_MS;
 
     let Ok(row) = client
         .query_one(
             "INSERT INTO whale_paper_trade (
                 opened_at, coin, side, source, entry_price, stop_price, target_2r, target_3r,
-                risk_pct, stop_reason, archetype, alert_p, models_agreed, status, high_price, low_price
+                risk_pct, stop_reason, archetype, alert_p, models_agreed, status, high_price, low_price, expires_at
              ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8,
-                $9, $10, $11, $12, $13, 'open', $5, $5
+                $9, $10, $11, $12, $13, 'open', $5, $5, $14
              ) RETURNING id",
             &[
                 &opened_at,
@@ -269,6 +478,7 @@ pub async fn maybe_open_from_alert(
                 &c.archetype,
                 &c.alert_worthy,
                 &c.models_agreed,
+                &expires_at,
             ],
         )
         .await
@@ -310,6 +520,7 @@ pub async fn maybe_open_from_alert(
         exit_at: None,
         realized_r: None,
         pnl_pct: None,
+        expires_at: Some(expires_at),
     })
 }
 
@@ -318,7 +529,7 @@ pub async fn update_open_paper_trades(state: &AppState) -> usize {
     let Ok(client) = state.work.get().await else { return 0 };
     let Ok(rows) = client
         .query(
-            "SELECT id, opened_at, coin, side, entry_price, stop_price, target_2r, target_3r, high_price, low_price
+            "SELECT id, opened_at, coin, side, entry_price, stop_price, target_2r, target_3r, high_price, low_price, expires_at
              FROM whale_paper_trade
              WHERE status = 'open'
              ORDER BY opened_at ASC",
@@ -347,6 +558,7 @@ pub async fn update_open_paper_trades(state: &AppState) -> usize {
         let target_3r: f64 = r.get(7);
         let high_prev: f64 = r.get(8);
         let low_prev: f64 = r.get(9);
+        let expires_at: Option<i64> = r.get(10);
 
         let mark = if let Some(&p) = prices.get(&coin) {
             p
@@ -362,7 +574,7 @@ pub async fn update_open_paper_trades(state: &AppState) -> usize {
         let new_high = high_prev.max(mark);
         let new_low = low_prev.min(mark);
         if let Some((status, exit_px, realized_r, pnl_pct)) =
-            evaluate_open_trade_exit(&side, entry, stop, target_2r, target_3r, opened_at, mark, now)
+            evaluate_open_trade_exit(&side, entry, stop, target_2r, target_3r, opened_at, expires_at, mark, now)
         {
             if client
                 .execute(
@@ -482,14 +694,14 @@ pub async fn load_paper_trades(
     let since = now_ms() - hours.clamp(1, 24 * 90) * 3_600_000;
     let sql_all = "SELECT id, opened_at, coin, side, source, entry_price, stop_price, target_2r, target_3r,
                           risk_pct, stop_reason, archetype, alert_p, models_agreed, status,
-                          high_price, low_price, exit_price, exit_at, realized_r, pnl_pct
+                          high_price, low_price, exit_price, exit_at, realized_r, pnl_pct, expires_at
                    FROM whale_paper_trade
                    WHERE opened_at >= $1 OR status = 'open'
                    ORDER BY opened_at DESC
                    LIMIT 500";
     let sql_coin = "SELECT id, opened_at, coin, side, source, entry_price, stop_price, target_2r, target_3r,
                            risk_pct, stop_reason, archetype, alert_p, models_agreed, status,
-                           high_price, low_price, exit_price, exit_at, realized_r, pnl_pct
+                           high_price, low_price, exit_price, exit_at, realized_r, pnl_pct, expires_at
                     FROM whale_paper_trade
                     WHERE (opened_at >= $1 OR status = 'open') AND coin = $2
                     ORDER BY opened_at DESC
@@ -522,8 +734,32 @@ pub async fn load_paper_trades(
             exit_at: r.get(18),
             realized_r: r.get(19),
             pnl_pct: r.get(20),
+            expires_at: r.get(21),
         })
         .collect())
+}
+
+/// Group paper trades by `source` (`gate_alert`, `news_only`, `news`, `ai`, ...) and compute a report for each.
+pub fn compute_reports_by_source(rows: &[PaperTradeRow], hours: i64) -> serde_json::Map<String, Value> {
+    let mut grouped: BTreeMap<&str, Vec<PaperTradeRow>> = BTreeMap::new();
+    for r in rows {
+        grouped.entry(r.source.as_str()).or_default().push(r.clone());
+    }
+    grouped
+        .into_iter()
+        .map(|(src, group)| (src.to_string(), json!(compute_paper_report(&group, hours))))
+        .collect()
+}
+
+fn source_label(src: &str) -> &str {
+    match src {
+        "gate_alert" => "Whale gate (24h)",
+        "consensus_shadow" => "Whale consensus (24h)",
+        "news_only" => "News only (4h)",
+        "news" => "News + tape (4h)",
+        "ai" => "AI trader (24h)",
+        other => other,
+    }
 }
 
 fn fmt_px(p: f64) -> String {
@@ -552,10 +788,35 @@ pub fn format_telegram_paper_report(report: &PaperReport, rows: &[PaperTradeRow]
             report.total_r, report.max_drawdown_r,
         ),
         format!(
-            "Exits: TP2={} · TP3={} · Stopped={} · 24h Expired={}",
+            "Exits: TP1/2={} · TP_Runner={} · Stopped={} · Expired={}",
             report.tp2_hits, report.tp3_hits, report.stopped_hits, report.expired_hits,
         ),
     ];
+
+    // Split scorecard cleanly by source so 4h catalyst tracks and 24h whale/AI tracks never blend.
+    let mut by_src: BTreeMap<&str, Vec<PaperTradeRow>> = BTreeMap::new();
+    for r in rows {
+        by_src.entry(r.source.as_str()).or_default().push(r.clone());
+    }
+    if !by_src.is_empty() {
+        lines.push(String::new());
+        lines.push("By Source:".into());
+        for (src, group) in &by_src {
+            let sr = compute_paper_report(group, report.hours);
+            let sexp = sr.expectancy_r.map_or_else(|| "n/a".into(), |v| format!("{v:+.2}R"));
+            lines.push(format!(
+                "  {}: {} ({} open · {}W/{}L) · Win {} · {:+.2}R · Exp {}",
+                source_label(src),
+                sr.total_trades,
+                sr.open_count,
+                sr.wins,
+                sr.losses,
+                pct(sr.win_rate),
+                sr.total_r,
+                sexp,
+            ));
+        }
+    }
 
     let open: Vec<&PaperTradeRow> = rows.iter().filter(|r| r.status == "open").collect();
     if !open.is_empty() {
@@ -568,14 +829,18 @@ pub fn format_telegram_paper_report(report: &PaperReport, rows: &[PaperTradeRow]
                 .as_deref()
                 .map(humanize_archetype)
                 .unwrap_or_else(|| "Consensus".into());
+            let risk = (t.entry_price - t.stop_price).abs();
+            let tp_r = if risk > 0.0 { (t.target_2r - t.entry_price).abs() / risk } else { 2.0 };
             lines.push(format!(
-                "{icon} {} {} @ {} · Stop {} ({:.2}%, {}) · 2R {}",
+                "{icon} [{}] {} {} @ {} · Stop {} ({:.2}%, {}) · {:.1}R {}",
+                t.source,
                 t.coin,
                 t.side.to_uppercase(),
                 fmt_px(t.entry_price),
                 fmt_px(t.stop_price),
                 t.risk_pct,
                 t.stop_reason,
+                tp_r,
                 fmt_px(t.target_2r),
             ));
             lines.push(format!("   └ {arch}"));
@@ -590,7 +855,8 @@ pub fn format_telegram_paper_report(report: &PaperReport, rows: &[PaperTradeRow]
             let rr = t.realized_r.unwrap_or(0.0);
             let icon = if rr > 0.0 { "✅" } else { "❌" };
             lines.push(format!(
-                "{icon} {} {} ({}) · {:+.2}R ({:+.2}%) · stop {}",
+                "{icon} [{}] {} {} ({}) · {:+.2}R ({:+.2}%) · stop {}",
+                t.source,
                 t.coin,
                 t.side.to_uppercase(),
                 t.status.to_uppercase(),
@@ -613,10 +879,12 @@ pub async fn compact_summary_json(pool: &deadpool_postgres::Pool, hours: i64, co
         return Value::Null;
     };
     let report = compute_paper_report(&rows, hours);
+    let by_source = compute_reports_by_source(&rows, hours);
     let open: Vec<&PaperTradeRow> = rows.iter().filter(|r| r.status == "open").take(5).collect();
     let recent_closed: Vec<&PaperTradeRow> = rows.iter().filter(|r| r.status != "open").take(5).collect();
     json!({
         "report": report,
+        "bySource": by_source,
         "open": open,
         "recentClosed": recent_closed,
     })
@@ -628,9 +896,14 @@ pub async fn compact_summary_json(pool: &deadpool_postgres::Pool, hours: i64, co
 pub struct PaperQuery {
     pub hours: Option<i64>,
     pub coin: Option<String>,
+    pub source: Option<String>,
 }
 
-/// `GET /api/whales/paper-trades?hours=168&coin=`
+fn valid_source(s: &str) -> bool {
+    (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// `GET /api/whales/paper-trades?hours=168&coin=&source=`
 pub async fn get_paper_trades(
     State(state): State<AppState>,
     Query(q): Query<PaperQuery>,
@@ -647,13 +920,30 @@ pub async fn get_paper_trades(
             return Err(ApiError::bad_request("invalid coin"));
         }
     }
-    let rows = load_paper_trades(&state.pool, hours, coin.as_deref()).await?;
-    let report = compute_paper_report(&rows, hours);
-    let open: Vec<&PaperTradeRow> = rows.iter().filter(|r| r.status == "open").collect();
-    let closed: Vec<&PaperTradeRow> = rows.iter().filter(|r| r.status != "open").take(30).collect();
+    let source = q
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    if let Some(s) = source.as_deref() {
+        if !valid_source(s) {
+            return Err(ApiError::bad_request("invalid source"));
+        }
+    }
+    let all_rows = load_paper_trades(&state.pool, hours, coin.as_deref()).await?;
+    let by_source = compute_reports_by_source(&all_rows, hours);
+    let view_rows: Vec<PaperTradeRow> = match source.as_deref() {
+        Some(src) => all_rows.into_iter().filter(|r| r.source == src).collect(),
+        None => all_rows,
+    };
+    let report = compute_paper_report(&view_rows, hours);
+    let open: Vec<&PaperTradeRow> = view_rows.iter().filter(|r| r.status == "open").collect();
+    let closed: Vec<&PaperTradeRow> = view_rows.iter().filter(|r| r.status != "open").take(30).collect();
     Ok(Json(json!({
         "now": now_ms(),
         "report": report,
+        "bySource": by_source,
         "open": open,
         "closed": closed,
     })))
@@ -690,29 +980,51 @@ mod tests {
     #[test]
     fn evaluates_stop_tp2_tp3_expiry_and_aggregates_expectancy_and_drawdown() {
         let t0 = 1_700_000_000_000;
-        // Entry 100, stop 99 (risk = 1), TP2 = 102, TP3 = 103
+        // Entry 100, stop 99 (risk = 1), TP2 = 102, TP3 = 103 (2R/3R, expires_at = None -> 24h)
         assert_eq!(
-            evaluate_open_trade_exit("long", 100.0, 99.0, 102.0, 103.0, t0, 98.5, t0 + 60_000),
+            evaluate_open_trade_exit("long", 100.0, 99.0, 102.0, 103.0, t0, None, 98.5, t0 + 60_000),
             Some(("stopped", 99.0, -1.0, -1.0))
         );
         assert_eq!(
-            evaluate_open_trade_exit("long", 100.0, 99.0, 102.0, 103.0, t0, 102.2, t0 + 60_000),
+            evaluate_open_trade_exit("long", 100.0, 99.0, 102.0, 103.0, t0, None, 102.2, t0 + 60_000),
             Some(("tp2", 102.0, 2.0, 2.0))
         );
         assert_eq!(
-            evaluate_open_trade_exit("long", 100.0, 99.0, 102.0, 103.0, t0, 103.5, t0 + 60_000),
+            evaluate_open_trade_exit("long", 100.0, 99.0, 102.0, 103.0, t0, None, 103.5, t0 + 60_000),
             Some(("tp3", 103.0, 3.0, 3.0))
         );
-        let exp = evaluate_open_trade_exit("short", 100.0, 101.0, 98.0, 97.0, t0, 99.2, t0 + EXPIRY_MS + 1000).unwrap();
+        let exp = evaluate_open_trade_exit("short", 100.0, 101.0, 98.0, 97.0, t0, None, 99.2, t0 + EXPIRY_MS + 1000).unwrap();
         assert_eq!(exp.0, "expired");
         assert!((exp.2 - 0.8).abs() < 1e-6);
 
-        let mk = |id: i64, at: i64, status: &str, rr: Option<f64>| PaperTradeRow {
+        // Catalyst news trade: 1.5R / 2.5R dynamic R math + 4h expires_at
+        let news_exp = Some(t0 + NEWS_EXPIRY_MS);
+        // Entry 100, stop 99.2 (risk = 0.8), TP1 = 101.2 (1.5R), TP2 = 102.0 (2.5R)
+        let tp15 = evaluate_open_trade_exit("long", 100.0, 99.2, 101.2, 102.0, t0, news_exp, 101.3, t0 + 300_000).unwrap();
+        assert_eq!(tp15.0, "tp2");
+        assert!((tp15.2 - 1.5).abs() < 1e-6);
+        assert!((tp15.3 - 1.2).abs() < 1e-6);
+
+        let tp25 = evaluate_open_trade_exit("short", 100.0, 100.8, 98.8, 98.0, t0, news_exp, 97.9, t0 + 300_000).unwrap();
+        assert_eq!(tp25.0, "tp3");
+        assert!((tp25.2 - 2.5).abs() < 1e-6);
+        assert!((tp25.3 - 2.0).abs() < 1e-6);
+
+        // Not expired at 3h59m, expires at 4h00m
+        assert_eq!(
+            evaluate_open_trade_exit("long", 100.0, 99.2, 101.2, 102.0, t0, news_exp, 100.4, t0 + NEWS_EXPIRY_MS - 1_000),
+            None
+        );
+        let exp4h = evaluate_open_trade_exit("long", 100.0, 99.2, 101.2, 102.0, t0, news_exp, 100.4, t0 + NEWS_EXPIRY_MS).unwrap();
+        assert_eq!(exp4h.0, "expired");
+        assert!((exp4h.2 - 0.5).abs() < 1e-6);
+
+        let mk = |id: i64, at: i64, source: &str, status: &str, rr: Option<f64>| PaperTradeRow {
             id,
             opened_at: at,
             coin: "BTC".into(),
             side: "long".into(),
-            source: "gate_alert".into(),
+            source: source.into(),
             entry_price: 100.0,
             stop_price: 99.0,
             target_2r: 102.0,
@@ -729,22 +1041,66 @@ mod tests {
             exit_at: rr.map(|_| at + 3600_000),
             realized_r: rr,
             pnl_pct: rr,
+            expires_at: None,
         };
         let rows = vec![
-            mk(1, 1000, "tp2", Some(2.0)),
-            mk(2, 2000, "stopped", Some(-1.0)),
-            mk(3, 3000, "stopped", Some(-1.0)),
-            mk(4, 4000, "tp2", Some(2.0)),
-            mk(5, 5000, "open", None),
+            mk(1, 1000, "gate_alert", "tp2", Some(2.0)),
+            mk(2, 2000, "gate_alert", "stopped", Some(-1.0)),
+            mk(3, 3000, "news_only", "stopped", Some(-1.0)),
+            mk(4, 4000, "news_only", "tp2", Some(1.5)),
+            mk(5, 5000, "gate_alert", "open", None),
         ];
         let rep = compute_paper_report(&rows, 168);
         assert_eq!(rep.open_count, 1);
         assert_eq!(rep.closed_count, 4);
         assert_eq!(rep.wins, 2);
-        assert!((rep.total_r - 2.0).abs() < 1e-6);
-        assert!((rep.expectancy_r.unwrap() - 0.5).abs() < 1e-6);
-        assert!((rep.profit_factor.unwrap() - 2.0).abs() < 1e-6);
+        assert!((rep.total_r - 1.5).abs() < 1e-6);
+        assert!((rep.expectancy_r.unwrap() - 0.375).abs() < 1e-6);
+        assert!((rep.profit_factor.unwrap() - 1.75).abs() < 1e-6);
         assert!((rep.max_drawdown_r - 2.0).abs() < 1e-6);
         assert_eq!(rep.equity_curve.len(), 4);
+
+        let by_src = compute_reports_by_source(&rows, 168);
+        assert_eq!(by_src.len(), 2);
+        assert!((by_src["gate_alert"]["totalR"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+        assert!((by_src["news_only"]["totalR"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+
+        let tg = format_telegram_paper_report(&rep, &rows);
+        assert!(tg.contains("By Source:"));
+        assert!(tg.contains("Whale gate (24h):"));
+        assert!(tg.contains("News only (4h):"));
+    }
+
+    #[test]
+    fn catalyst_stop_clamps_tight_for_majors_and_wider_for_alts() {
+        // BTC major: 2% wall is outside 0.50-1.25%, so falls back to 0.80%; 0.90% wall is picked.
+        let wide_only = json!({
+            "confluence": { "keyLevels": [{ "kind": "l2_wall", "side": "buy", "price": 49_000.0 }] }
+        });
+        let (stop, risk, reason) = select_catalyst_stop("long", "BTC", 50_000.0, &wide_only);
+        assert!((risk - 0.80).abs() < 1e-6);
+        assert!((stop - 49_600.0).abs() < 1e-6);
+        assert!(reason.contains("0.80%"));
+
+        let tight_wall = json!({
+            "confluence": { "keyLevels": [{ "kind": "l2_wall", "side": "buy", "price": 49_600.0 }] }
+        });
+        let (stop2, risk2, reason2) = select_catalyst_stop("long", "BTC", 50_000.0, &tight_wall);
+        assert_eq!(reason2, "Bid Wall");
+        assert!((0.50..=1.25).contains(&risk2));
+        assert!(stop2 < 49_600.0);
+
+        // Alt (SOL): fallback 1.20%, accepts 1.50% structural stop.
+        let empty = json!({ "confluence": { "keyLevels": [] } });
+        let (_, alt_risk, alt_reason) = select_catalyst_stop("short", "SOL", 100.0, &empty);
+        assert!((alt_risk - 1.20).abs() < 1e-6);
+        assert!(alt_reason.contains("1.20%"));
+
+        let alt_wall = json!({
+            "confluence": { "keyLevels": [{ "kind": "l2_wall", "side": "sell", "price": 101.4 }] }
+        });
+        let (_, alt_risk2, alt_reason2) = select_catalyst_stop("short", "SOL", 100.0, &alt_wall);
+        assert_eq!(alt_reason2, "Ask Wall");
+        assert!((0.80..=1.80).contains(&alt_risk2));
     }
 }

@@ -40,6 +40,7 @@ mod messenger;
 mod news;
 mod news_classify;
 mod news_feeds;
+mod news_hn;
 mod news_story;
 mod news_tg;
 mod ai_trader;
@@ -228,6 +229,21 @@ struct Cli {
     /// Public Telegram channels read from t.me/s/<handle>, comma-separated (empty: built-in list; "off": none).
     #[arg(long, env = "TRADOOR_NEWS_TG_CHANNELS", default_value = "")]
     news_tg_channels: String,
+    /// Direct real-time Hacker News lane (Algolia + Firebase top-3 comments): `on` (default) or `off`.
+    #[arg(long, env = "TRADOOR_NEWS_HN", default_value = "on")]
+    news_hn: String,
+    /// Minimum HN points for keyword-matched Path A triggers.
+    #[arg(long, env = "TRADOOR_NEWS_HN_MIN_POINTS", default_value_t = news_hn::DEFAULT_MIN_POINTS)]
+    news_hn_min_points: u32,
+    /// Minimum HN points/min velocity for keyword-matched Path A triggers.
+    #[arg(long, env = "TRADOOR_NEWS_HN_MIN_VEL", default_value_t = news_hn::DEFAULT_MIN_VEL)]
+    news_hn_min_vel: f64,
+    /// Minimum HN points for mega-velocity keyword-bypass Path B triggers.
+    #[arg(long, env = "TRADOOR_NEWS_HN_BYPASS_POINTS", default_value_t = news_hn::DEFAULT_BYPASS_POINTS)]
+    news_hn_bypass_points: u32,
+    /// Minimum HN points/min velocity for mega-velocity keyword-bypass Path B triggers.
+    #[arg(long, env = "TRADOOR_NEWS_HN_BYPASS_VEL", default_value_t = news_hn::DEFAULT_BYPASS_VEL)]
+    news_hn_bypass_vel: f64,
     /// Seconds between fast-lane feed reads.
     #[arg(long, env = "TRADOOR_NEWS_POLL_SECS", default_value_t = 45)]
     news_poll_secs: u64,
@@ -235,9 +251,9 @@ struct Cli {
     #[arg(long, env = "TRADOOR_NEWS_LLM_MAX_PER_HOUR", default_value_t = 60)]
     news_llm_max_per_hour: u32,
     /// A story opens a tape watch at or above this relevance probability and this magnitude (1-5).
-    #[arg(long, env = "TRADOOR_NEWS_MIN_RELEVANCE", default_value_t = 0.6)]
+    #[arg(long, env = "TRADOOR_NEWS_MIN_RELEVANCE", default_value_t = 0.50)]
     news_min_relevance: f64,
-    #[arg(long, env = "TRADOOR_NEWS_MIN_MAGNITUDE", default_value_t = 3.0)]
+    #[arg(long, env = "TRADOOR_NEWS_MIN_MAGNITUDE", default_value_t = 2.5)]
     news_min_magnitude: f64,
     /// AI paper trader: `off`, `shadow` (ask and record, never trade) or `paper` (open paper trades). Never real orders.
     #[arg(long, env = "TRADOOR_AI_TRADER", default_value = "off")]
@@ -249,7 +265,7 @@ struct Cli {
     #[arg(long, env = "TRADOOR_AI_TRADER_EVERY_MIN", default_value_t = 60)]
     ai_trader_every_min: u64,
     /// Both models must give the chosen side at least this average probability.
-    #[arg(long, env = "TRADOOR_AI_TRADER_MIN_P", default_value_t = 0.6)]
+    #[arg(long, env = "TRADOOR_AI_TRADER_MIN_P", default_value_t = ai_trader::DEFAULT_MIN_P)]
     ai_trader_min_p: f64,
     /// Most checks per hour (each check is two model calls).
     #[arg(long, env = "TRADOOR_AI_TRADER_MAX_PER_HOUR", default_value_t = 20)]
@@ -489,6 +505,11 @@ async fn main() -> anyhow::Result<()> {
                     wm_poll_secs: cli.wm_poll_secs,
                     feeds_path: cli.news_feeds.clone(),
                     tg_channels: cli.news_tg_channels.clone(),
+                    hn_mode: cli.news_hn.clone(),
+                    hn_min_points: cli.news_hn_min_points,
+                    hn_min_vel: cli.news_hn_min_vel,
+                    hn_bypass_points: cli.news_hn_bypass_points,
+                    hn_bypass_vel: cli.news_hn_bypass_vel,
                     fast_poll_secs: cli.news_poll_secs,
                     llm_max_per_hour: cli.news_llm_max_per_hour,
                     min_relevance: cli.news_min_relevance,

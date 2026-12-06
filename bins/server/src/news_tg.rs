@@ -22,6 +22,8 @@ use crate::news_story::{clean_text, MAX_SNIPPET_CHARS, MAX_TITLE_CHARS};
 const TG_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_PAGE_BYTES: usize = 3 * 1024 * 1024;
 const FAIL_LOG_EVERY_MS: i64 = 60 * 60_000;
+/// Maximum number of channel previews fetched in parallel (avoids Telegram 429s).
+const TG_MAX_CONCURRENCY: usize = 4;
 
 pub const DEFAULT_CHANNELS: &[&str] = &[
     "WatcherGuru",
@@ -34,6 +36,10 @@ pub const DEFAULT_CHANNELS: &[&str] = &[
     "BitcoinMagazineTelegram",
     "financialjuice",
     "marketfeed",
+    "BWEnews",
+    "SolidIntel",
+    "TheHackerNews",
+    "investigations",
 ];
 
 /// One post as the preview page shows it.
@@ -96,6 +102,12 @@ pub fn parse_preview(html: &str) -> Vec<TgPost> {
     let mut out = Vec::new();
     let marks: Vec<usize> = html.match_indices("data-post=\"").map(|(i, _)| i).collect();
     for (n, &start) in marks.iter().enumerate() {
+        // Telegram service notices (e.g. "Channel pinned «...»") also carry `data-post` and
+        // `tgme_widget_message_text`, with `service_message` on the enclosing `<div ...>` tag.
+        let open_tag = html[..start].rfind('<').map_or("", |lt| &html[lt..start]);
+        if open_tag.contains("service_message") {
+            continue;
+        }
         let end = marks.get(n + 1).copied().unwrap_or(html.len());
         let block = &html[start..end];
         let id_start = "data-post=\"".len();
@@ -169,8 +181,12 @@ impl TgLane {
     }
 
     pub async fn poll(&self) -> Vec<RawItem> {
-        let reads = self.channels.iter().map(|c| self.read_one(c));
-        futures_util::future::join_all(reads).await.into_iter().flatten().collect()
+        let mut out = Vec::new();
+        for chunk in self.channels.chunks(TG_MAX_CONCURRENCY) {
+            let reads = chunk.iter().map(|c| self.read_one(c));
+            out.extend(futures_util::future::join_all(reads).await.into_iter().flatten());
+        }
+        out
     }
 
     async fn read_one(&self, handle: &str) -> Vec<RawItem> {
@@ -291,5 +307,35 @@ mod tests {
         assert_eq!(channel_list("").len(), DEFAULT_CHANNELS.len());
         assert!(channel_list("off").is_empty());
         assert_eq!(channel_list("@WatcherGuru, bad handle!, watcherguru, tree"), vec!["WatcherGuru"]);
+    }
+
+    #[test]
+    fn skips_service_message_pinned_notices_but_keeps_regular_posts() {
+        let html = r#"<div class="tgme_widget_message_wrap js-widget_message_wrap"><div class="tgme_widget_message text_not_supported_wrap service_message user-color-11 js-widget_message" data-post="solidintel/7079" data-view="e">
+          <div class="tgme_widget_message_text js-message_text" dir="auto">Solid Intel pinned « INTEL: ETHEREUM FOUNDATION WARNS BN254 »</div>
+          <time datetime="2026-12-06T14:50:10+00:00">14:50</time></div></div>
+        <div class="tgme_widget_message_wrap js-widget_message_wrap"><div class="tgme_widget_message js-widget_message" data-post="solidintel/7080" data-view="f">
+          <div class="tgme_widget_message_text js-message_text" dir="auto">INTEL: ETHEREUM FOUNDATION WARNS BN254 CRYPTOGRAPHY IS INSECURE (pinned in official blog)</div>
+          <time datetime="2026-12-06T14:51:00+00:00">14:51</time></div></div>"#;
+        let posts = parse_preview(html);
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].id, "solidintel/7080");
+        assert!(posts[0].text_lines[0].contains("BN254 CRYPTOGRAPHY IS INSECURE"));
+    }
+
+    #[test]
+    fn default_channels_are_valid_unique_and_include_phase1_wires() {
+        assert_eq!(DEFAULT_CHANNELS.len(), 14);
+        let mut lower: Vec<String> = Vec::with_capacity(DEFAULT_CHANNELS.len());
+        for &h in DEFAULT_CHANNELS {
+            assert!(valid_handle(h), "invalid default handle: {h}");
+            let lc = h.to_ascii_lowercase();
+            assert!(!lower.contains(&lc), "duplicate default handle: {h}");
+            lower.push(lc);
+        }
+        for required in ["BWEnews", "SolidIntel", "TheHackerNews", "investigations"] {
+            assert!(DEFAULT_CHANNELS.contains(&required), "missing Phase 1 channel: {required}");
+        }
+        assert!(!lower.contains(&"zachxbt".to_string()), "ZachXBT is an alias of investigations and must not be duplicated");
     }
 }
