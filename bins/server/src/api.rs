@@ -47,6 +47,8 @@ pub struct AppState {
     pub llm: Arc<llm::LlmRouter>,
     /// System-1 Decision API router (Jev + OpenAI Decisions API) & shadow calibration cache.
     pub decisions: Arc<decisions::DecisionRouter>,
+    /// News Radar: fast feeds and World Monitor, graded and checked against the tape.
+    pub news: Arc<crate::news::News>,
     /// Event-driven multi-pillar confluence alert tracker & ring buffer.
     pub confluence_alerts: Arc<whale_alerts::ConfluenceAlerts>,
     /// Absent when no Telegram bot token was given.
@@ -235,6 +237,10 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/whales/decisions/test", axum::routing::post(decisions::post_test))
         .route("/whales/decisions/mode", axum::routing::patch(decisions::patch_mode))
         .route("/whales/paper-trades", get(paper_trades::get_paper_trades))
+        .route("/news/stories", get(crate::news::get_stories))
+        .route("/news/events", get(crate::news::get_events))
+        .route("/news/eval", get(crate::news::get_eval))
+        .route("/news/status", get(crate::news::get_status))
         .route("/whales/visual/heatmap.png", get(heatmap_vision::get_heatmap_png))
         .route("/whales/visual/verify", axum::routing::post(decisions::post_visual_verify))
         .route("/whales/positions", get(whale_positions))

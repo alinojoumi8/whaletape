@@ -37,6 +37,12 @@ mod limits;
 mod llm;
 mod long_short;
 mod messenger;
+mod news;
+mod news_classify;
+mod news_feeds;
+mod news_story;
+mod news_tg;
+mod news_wm;
 mod notify;
 mod liquidations;
 mod open_interest;
@@ -198,6 +204,38 @@ struct Cli {
     /// Optional bearer/admin token required to change System-1 decision mode via HTTP PATCH (never logged).
     #[arg(long, env = "TRADOOR_DECISION_ADMIN_TOKEN", default_value = "", hide_env_values = true)]
     decision_admin_token: String,
+    /// News Radar mode: shadow (record, grade, alert with a SHADOW mark) | paper (also paper trades) | on | off.
+    #[arg(long, env = "TRADOOR_NEWS_MODE", default_value = "shadow")]
+    news_mode: String,
+    /// Give the System-1 decision prompts a news block: off | shadow (log only) | on.
+    #[arg(long, env = "TRADOOR_NEWS_CONTEXT", default_value = "off")]
+    news_context: String,
+    /// World Monitor base address, e.g. http://127.0.0.1:3010 (empty: that lane is off). Use an IP, not "localhost".
+    #[arg(long, env = "TRADOOR_WM_URL", default_value = "")]
+    wm_url: String,
+    /// World Monitor API key, sent as X-WorldMonitor-Key (never logged).
+    #[arg(long, env = "TRADOOR_WM_KEY", default_value = "", hide_env_values = true)]
+    wm_key: String,
+    /// Seconds between World Monitor digest reads (its digest is cached for up to an hour).
+    #[arg(long, env = "TRADOOR_WM_POLL_SECS", default_value_t = 300)]
+    wm_poll_secs: u64,
+    /// JSON file of fast-lane feeds, [{"name":"..","url":".."}] (empty: the built-in list).
+    #[arg(long, env = "TRADOOR_NEWS_FEEDS", default_value = "")]
+    news_feeds: String,
+    /// Public Telegram channels read from t.me/s/<handle>, comma-separated (empty: built-in list; "off": none).
+    #[arg(long, env = "TRADOOR_NEWS_TG_CHANNELS", default_value = "")]
+    news_tg_channels: String,
+    /// Seconds between fast-lane feed reads.
+    #[arg(long, env = "TRADOOR_NEWS_POLL_SECS", default_value_t = 45)]
+    news_poll_secs: u64,
+    /// Most stories sent to the decision models in one hour.
+    #[arg(long, env = "TRADOOR_NEWS_LLM_MAX_PER_HOUR", default_value_t = 60)]
+    news_llm_max_per_hour: u32,
+    /// A story opens a tape watch at or above this relevance probability and this magnitude (1-5).
+    #[arg(long, env = "TRADOOR_NEWS_MIN_RELEVANCE", default_value_t = 0.6)]
+    news_min_relevance: f64,
+    #[arg(long, env = "TRADOOR_NEWS_MIN_MAGNITUDE", default_value_t = 3.0)]
+    news_min_magnitude: f64,
 }
 
 #[derive(Subcommand)]
@@ -412,6 +450,22 @@ async fn main() -> anyhow::Result<()> {
                 admin_token: cli.decision_admin_token.clone(),
             };
             let decisions = decisions::DecisionRouter::start(&decision_inputs, &doh)?;
+            let news = news::News::start(
+                &news::NewsEnvInputs {
+                    mode: cli.news_mode.clone(),
+                    context: cli.news_context.clone(),
+                    wm_url: cli.wm_url.clone(),
+                    wm_key: cli.wm_key.clone(),
+                    wm_poll_secs: cli.wm_poll_secs,
+                    feeds_path: cli.news_feeds.clone(),
+                    tg_channels: cli.news_tg_channels.clone(),
+                    fast_poll_secs: cli.news_poll_secs,
+                    llm_max_per_hour: cli.news_llm_max_per_hour,
+                    min_relevance: cli.news_min_relevance,
+                    min_magnitude: cli.news_min_magnitude,
+                },
+                &doh,
+            )?;
             let confluence_alerts = whale_alerts::ConfluenceAlerts::new(cli.confluence_cooldown_min);
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let state = api::AppState {
@@ -424,6 +478,7 @@ async fn main() -> anyhow::Result<()> {
                 funding,
                 llm,
                 decisions,
+                news,
                 confluence_alerts,
                 telegram,
                 discord,
@@ -448,6 +503,7 @@ async fn main() -> anyhow::Result<()> {
                 tg.attach_app(state.clone());
             }
             whale_alerts::start(state.clone());
+            news::spawn(state.clone());
             let app = api::router(state, cli.data_dir.clone(), cli.web_dir.clone());
             let listener = tokio::net::TcpListener::bind(cli.bind).await.with_context(|| format!("binding {}", cli.bind))?;
             tracing::info!(addr = %cli.bind, "listening");

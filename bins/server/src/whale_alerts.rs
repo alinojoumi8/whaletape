@@ -385,7 +385,7 @@ pub fn start(state: AppState) {
     });
 }
 
-async fn watched_owners_by_coin(pool: &deadpool_postgres::Pool) -> HashMap<String, Vec<String>> {
+pub(crate) async fn watched_owners_by_coin(pool: &deadpool_postgres::Pool) -> HashMap<String, Vec<String>> {
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     let Ok(client) = pool.get().await else { return out };
     let Ok(rows) = client
@@ -438,7 +438,11 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
             .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
             .unwrap_or_default();
         let price = brief["price"].as_f64();
-        let md = render_brief_markdown(&brief);
+        let mut md = render_brief_markdown(&brief);
+        // News Radar block, only when TRADOOR_NEWS_CONTEXT=on; otherwise the prompt is unchanged.
+        if let Some(block) = crate::news::decision_context(state, &coin).await {
+            md.push_str(&block);
+        }
 
         // Tier-1 System-1 Decision Judge (Jev + OpenAI Decisions API in parallel).
         let decision = state.decisions.evaluate(&coin, &md, None).await;
@@ -517,6 +521,10 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
                 pt.stop_reason,
                 fmt_alert_price(pt.target_2r),
             ));
+        }
+        // News Radar: the strongest fresh story on this coin, so the alert says why it may be moving.
+        if let Some(line) = crate::news::explain_line(state, &coin, bias).await {
+            note_parts.push(line);
         }
         let decision_note = (!note_parts.is_empty()).then(|| note_parts.join("\n"));
 
@@ -1218,6 +1226,7 @@ fn telegram_help_text(state: &AppState, chat_provider: Option<LlmProvider>) -> S
          /watch [COIN] [250k|500k|1m|off] — View or edit alert coins\n\
          /eval [24h|72h|test COIN|mode shadow|gate] — System-1 scorecard & bake-off (alias: /stats)\n\
          /paper [7d|30d|COIN] — Shadow paper-trade R-multiple scorecard & open positions\n\
+         /news [eval 7d|macro] — News Radar: top graded stories, scorecard, macro context\n\
          /visual [BTC|ETH|SOL] — 3h heatmap PNG photo + multimodal sweep & structure check\n\
          /model [auto|claude|openai|openrouter|venice] — Switch AI model\n\
          /clear — Reset chat memory\n\
@@ -1988,6 +1997,7 @@ pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, r
             "/watch" | "/watches" => handle_telegram_watch(state, owner, args).await,
             "/eval" | "/decisions" | "/stats" => handle_telegram_eval(state, chat_id, &snap.last_coin, args).await,
             "/paper" | "/pnl" => handle_telegram_paper(state, args).await,
+            "/news" => crate::news::telegram_news(state, args).await,
             "/visual" | "/heatmap" => handle_telegram_visual(state, chat_id, &snap.last_coin, args).await,
             "/scan" => {
                 let w_min = args

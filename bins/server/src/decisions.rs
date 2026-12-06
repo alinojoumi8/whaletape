@@ -287,7 +287,7 @@ fn redact_secrets(msg: &str, secrets: &[&str]) -> String {
     out
 }
 
-fn clamp_prob(v: f64) -> f64 {
+pub(crate) fn clamp_prob(v: f64) -> f64 {
     if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
 }
 
@@ -582,6 +582,53 @@ impl DecisionRouter {
             }
         };
         parse_openai_decisions_response(&val, &cfg.model, ms)
+    }
+
+    /// Post any question set to one decision provider (`"jev"` or `"openai"`) and return the raw
+    /// answer JSON, the model name and the latency. `build` receives the configured model name.
+    /// Used by the News Radar classifier, which has its own questions and parsers.
+    pub(crate) async fn ask_raw(&self, provider: &str, build: &(dyn Fn(&str) -> Value + Sync)) -> Option<(Value, String, u64)> {
+        let (url, key, model) = match provider {
+            "jev" => {
+                let c = self.jev.as_ref()?;
+                (c.url.clone(), c.api_key.clone(), c.model.clone())
+            }
+            "openai" => {
+                let c = self.openai.as_ref()?;
+                (c.url.clone(), c.api_key.clone(), c.model.clone())
+            }
+            _ => return None,
+        };
+        let body = build(&model);
+        let t0 = Instant::now();
+        let resp = match self
+            .http
+            .post(&url)
+            .header("authorization", format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let clean = redact_secrets(&e.to_string(), &self.secret_slice());
+                tracing::warn!(provider, error = %clean, "decision API request failed (raw ask)");
+                return None;
+            }
+        };
+        let status = resp.status();
+        let bytes = resp.bytes().await.ok()?;
+        let ms = t0.elapsed().as_millis() as u64;
+        if !status.is_success() {
+            let preview = String::from_utf8_lossy(&bytes);
+            let clean = redact_secrets(&preview.chars().take(280).collect::<String>(), &self.secret_slice());
+            tracing::warn!(provider, status = status.as_u16(), ms, body = %clean, "decision API error (raw ask)");
+            return None;
+        }
+        let val: Value = serde_json::from_slice(&bytes).ok()?;
+        let model = val["model"].as_str().unwrap_or(&model).to_string();
+        Some((val, model, ms))
     }
 
     /// Phase 5.1: Sub-200ms System-1 chat intent & complexity router (Jev primary, OpenAI failover).
@@ -990,7 +1037,7 @@ pub fn format_visual_context_markdown(v: &VisualVerdict) -> String {
     )
 }
 
-fn extract_prob_map(val: &Value) -> HashMap<String, f64> {
+pub(crate) fn extract_prob_map(val: &Value) -> HashMap<String, f64> {
     let mut map = HashMap::new();
     if let Some(obj) = val.as_object() {
         for (k, v) in obj {
