@@ -21,7 +21,7 @@ use tradoor_store::now_ms;
 
 use crate::api::{ApiError, ApiResult, AppState};
 use crate::decisions::{clamp_prob, extract_prob_map};
-use crate::news::{fmt_age, macro_lines, recent_stories_for};
+use crate::news::{fmt_age, macro_lines, pm_context_lines, recent_stories_for};
 use crate::paper_trades::{compute_paper_report, load_paper_trades, select_structural_stop, EXPIRY_MS};
 use crate::whale_brief::{build_coin_brief, render_brief_markdown};
 
@@ -298,6 +298,14 @@ pub async fn build_sheet(state: &AppState, coin: &str, brief: &Value) -> String 
             for l in lines {
                 out.push_str(&format!("- {l}\n"));
             }
+        }
+    }
+
+    let pm_lines = pm_context_lines(state);
+    if !pm_lines.is_empty() {
+        out.push_str("\n## Prediction Markets (Polymarket)\n");
+        for l in pm_lines {
+            out.push_str(&format!("- {l}\n"));
         }
     }
 

@@ -41,6 +41,7 @@ mod news;
 mod news_classify;
 mod news_feeds;
 mod news_hn;
+mod news_pm;
 mod news_story;
 mod news_tg;
 mod ai_trader;
@@ -244,6 +245,15 @@ struct Cli {
     /// Minimum HN points/min velocity for mega-velocity keyword-bypass Path B triggers.
     #[arg(long, env = "TRADOOR_NEWS_HN_BYPASS_VEL", default_value_t = news_hn::DEFAULT_BYPASS_VEL)]
     news_hn_bypass_vel: f64,
+    /// Polymarket CLOB shock sensor & live macro/crypto odds context (shadow-only): `on` (default) or `off`.
+    #[arg(long, env = "TRADOOR_NEWS_PM", default_value = "on")]
+    news_pm: String,
+    /// Minimum Polymarket liquidity (USD) for tracked shock markets (whitelisted macro/crypto-security uses $25k).
+    #[arg(long, env = "TRADOOR_NEWS_PM_MIN_LIQ", default_value_t = news_pm::DEFAULT_MIN_LIQ_USD)]
+    news_pm_min_liq: f64,
+    /// Minimum 15m probability jump (percentage points) to trigger a Polymarket shock (ultra-liquid >=$500k uses 8 pts).
+    #[arg(long, env = "TRADOOR_NEWS_PM_JUMP_PTS", default_value_t = news_pm::DEFAULT_JUMP_PTS)]
+    news_pm_jump_pts: f64,
     /// Seconds between fast-lane feed reads.
     #[arg(long, env = "TRADOOR_NEWS_POLL_SECS", default_value_t = 45)]
     news_poll_secs: u64,
@@ -510,6 +520,9 @@ async fn main() -> anyhow::Result<()> {
                     hn_min_vel: cli.news_hn_min_vel,
                     hn_bypass_points: cli.news_hn_bypass_points,
                     hn_bypass_vel: cli.news_hn_bypass_vel,
+                    pm_mode: cli.news_pm.clone(),
+                    pm_min_liq: cli.news_pm_min_liq,
+                    pm_jump_pts: cli.news_pm_jump_pts,
                     fast_poll_secs: cli.news_poll_secs,
                     llm_max_per_hour: cli.news_llm_max_per_hour,
                     min_relevance: cli.news_min_relevance,
