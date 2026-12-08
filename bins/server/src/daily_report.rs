@@ -205,7 +205,14 @@ fn track_risk_tag(tr: &Value) -> String {
         return String::new();
     }
     if let Some(lbl) = tr["shadowLabel"].as_str() {
-        return format!(" · [{lbl}]");
+        let cal_note = tr["calibration"]["overconfidenceGap"]
+            .as_f64()
+            .map(|gap| {
+                let n = tr["calibration"]["sampleCount"].as_u64().unwrap_or(0);
+                format!(" · cal gap {:+.0}pp (n={n})", gap * 100.0)
+            })
+            .unwrap_or_default();
+        return format!(" · [{lbl}]{cal_note}");
     }
     if tr["halted"].as_bool().unwrap_or(false) {
         let reasons: Vec<&str> = tr["haltReasons"]
@@ -262,6 +269,16 @@ fn report_line(name: &str, r: &Value, track_risk: &Value) -> String {
     )
 }
 
+fn ai_mode_label(mode: &str, risk: &Value) -> String {
+    let ai_probation = risk["aiLiveBudget"].as_bool() == Some(false)
+        || risk["tracks"]["ai"]["shadowLabel"].as_str() == Some("shadow_ai_probation");
+    if mode != "off" && ai_probation {
+        format!("{mode} · shadow_ai_probation")
+    } else {
+        mode.to_string()
+    }
+}
+
 /// AI checks of the last 24h, leans over 7 days, and the paper scorecard per source.
 async fn ai_section(state: &AppState) -> Vec<String> {
     let q = |hours| crate::ai_trader::AiQuery { hours: Some(hours), coin: None, limit: Some(1) };
@@ -271,10 +288,11 @@ async fn ai_section(state: &AppState) -> Vec<String> {
         return vec!["🤖 AI trader: not available".into()];
     };
     let mode = day["status"]["mode"].as_str().unwrap_or("off");
+    let mode_label = ai_mode_label(mode, &week["risk"]);
     let picks = &day["picks"];
     let n = |k: &str| picks[k]["count"].as_u64().unwrap_or(0);
     let mut out = vec![format!(
-        "🤖 AI paper trader ({mode}) 24h: {} checks · {} long · {} short · {} skip",
+        "🤖 AI paper trader ({mode_label}) 24h: {} checks · {} long · {} short · {} skip",
         n("long") + n("short") + n("skip"),
         n("long"),
         n("short"),
@@ -392,5 +410,32 @@ mod tests {
         });
         let pl = portfolio_risk_line(&pr).unwrap();
         assert!(pl.contains("net -1.50R/1.75R cap · day -0.80R/-2.0R · DD -5.20R · mult 0.50x (halved)"), "{pl}");
+    }
+
+    #[test]
+    fn formats_ai_shadow_probation_tags() {
+        let rep = json!({
+            "totalTrades": 18, "openCount": 1, "winRate": 0.35,
+            "totalR": -1.40, "netTotalR": -1.40, "grossTotalR": -0.20,
+            "avgCostR": 0.11, "expectancyR": -0.08
+        });
+        let ai_prob_empty = json!({
+            "shadowLabel": "shadow_ai_probation",
+            "calibration": { "sampleCount": 0, "overconfidenceGap": null }
+        });
+        let line1 = report_line("ai", &rep, &ai_prob_empty);
+        assert!(line1.contains("[shadow_ai_probation]"), "{line1}");
+        assert!(!line1.contains("cal gap"), "{line1}");
+
+        let ai_prob_cal = json!({
+            "shadowLabel": "shadow_ai_probation",
+            "calibration": { "sampleCount": 12, "overconfidenceGap": 0.32 }
+        });
+        let line2 = report_line("ai", &rep, &ai_prob_cal);
+        assert!(line2.contains("[shadow_ai_probation] · cal gap +32pp (n=12)"), "{line2}");
+
+        assert_eq!(ai_mode_label("paper", &json!({ "aiLiveBudget": false })), "paper · shadow_ai_probation");
+        assert_eq!(ai_mode_label("paper", &json!({ "aiLiveBudget": true })), "paper");
+        assert_eq!(ai_mode_label("off", &json!({ "aiLiveBudget": false })), "off");
     }
 }

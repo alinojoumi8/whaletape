@@ -5,12 +5,15 @@
 //! - Binance VIP-0 cost-to-R deduction (`gross_r`, `fee_r`, `slippage_r`, `funding_r`, `net_r`)
 //! - Global cross-track exposure & correlation caps (`gate_alert > news > ai`, `<= 1.0R`/coin,
 //!   `1.0R / 0.50R / 0.25R` BTC+ETH+SOL correlated decay `<= 1.75R` net directional)
-//! - AI decoupling (`0R` additive when `gate_alert` holds same coin/side) + calibration kill-switch
+//! - AI shadow probation isolation (`TRADOOR_AI_LIVE_BUDGET`, default `false`): `ai` evaluates and grades
+//!   paper trades with full VIP-0 costs at `risk_mult = 0.0` (`shadow_ai_probation`) without consuming
+//!   `gate_alert`/`news` slots or portfolio daily/DD budgets; when promoted (`true`), enforces `0R`
+//!   additive dedup vs `gate_alert` + rolling 30-trade calibration kill-switch + DD tiers
 //! - `news_only` strict shadow isolation (`risk_mult = 0.0`, `shadow_do_not_deploy`)
 //! - UTC daily loss stops + Grossman–Zhou stepped drawdown throttling with 50% recovery hysteresis
-//! - Horizon & stop rules: `gate_alert`/`ai` `<= 1.50%` stop cap, `12h` expiry, pure `2R` limit TP;
-//!   `news` `0.85%`/`1.20%` stop floor, `2h` expiry, 60% partial limit TP at `+1.0R` -> stop `+0.15R`
-//!   -> remaining 40% at `+1.75R` or `2h` expiry.
+//! - Horizon & stop rules: `gate_alert`/`ai` `0.75%` (BTC/ETH) / `1.00%` (alts) min stop floor and
+//!   `<= 1.50%` stop cap, `12h` expiry, pure `2R` limit TP; `news` `0.85%`/`1.20%` stop floor, `2h`
+//!   expiry, 60% partial limit TP at `+1.0R` -> stop `+0.15R` -> remaining 40% at `+1.75R` or `2h` expiry.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -26,7 +29,8 @@ use crate::decisions::{humanize_archetype, DecisionBundle};
 use crate::whale_brief::build_coin_brief;
 use crate::whales::valid_coin;
 
-const MIN_STOP_PCT: f64 = 0.0045; // 0.45% minimum structural stop distance
+pub const MIN_STOP_PCT_MAJOR: f64 = 0.0075; // 0.75% minimum stop distance for BTC/ETH
+pub const MIN_STOP_PCT_ALT: f64 = 0.0100; // 1.00% minimum stop distance for alts (SOL, etc.)
 pub const MAX_STOP_PCT: f64 = 0.0150; // 1.50% hard cap for gate_alert & ai (skip if > 1.50%)
 const STRUCTURAL_SCAN_MAX_PCT: f64 = 0.0260; // inspect wider levels so >1.50% invalidations trigger skip
 const DEFAULT_STOP_PCT: f64 = 0.0125; // 1.25% fallback when no structural level exists
@@ -72,6 +76,7 @@ pub const AI_CALIBRATION_WINDOW: usize = 30;
 pub const AI_CALIBRATION_MIN_SAMPLES: usize = 10;
 pub const AI_CALIBRATION_MAX_GAP: f64 = 0.25;
 pub const SHADOW_DO_NOT_DEPLOY: &str = "shadow_do_not_deploy";
+pub const SHADOW_AI_PROBATION: &str = "shadow_ai_probation";
 
 const PORTFOLIO_DD_TIERS: &[(f64, f64)] = &[(4.0, 0.50), (8.0, 0.25), (12.0, 0.0)];
 const GATE_DD_TIERS: &[(f64, f64)] = &[(4.0, 0.50), (8.0, 0.25), (12.0, 0.0)];
@@ -311,6 +316,21 @@ pub fn compute_trade_costs(
 
 // ---------------------------------------------------------------- Cross-Track Risk Engine
 
+pub fn is_major_coin(coin: &str) -> bool {
+    let c = coin.trim();
+    c.eq_ignore_ascii_case("BTC") || c.eq_ignore_ascii_case("ETH")
+}
+
+/// Minimum structural stop fraction for directional `gate_alert` / `ai` tracks:
+/// `0.75%` for majors (`BTC`/`ETH`), `1.00%` for alts (`SOL`, etc.).
+pub fn min_stop_pct_for_coin(coin: &str) -> f64 {
+    if is_major_coin(coin) {
+        MIN_STOP_PCT_MAJOR
+    } else {
+        MIN_STOP_PCT_ALT
+    }
+}
+
 /// Priority ranking for live-eligible directional tracks: `gate_alert > news > ai`.
 pub fn source_priority(source: &str) -> u8 {
     match source {
@@ -321,8 +341,12 @@ pub fn source_priority(source: &str) -> u8 {
     }
 }
 
-pub fn is_live_eligible_source(source: &str) -> bool {
-    source_priority(source) > 0
+pub fn is_live_eligible_for_budget(source: &str, ai_live_budget: bool) -> bool {
+    match source {
+        "gate_alert" | "news" => true,
+        "ai" => ai_live_budget,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -484,6 +508,22 @@ fn parse_risk_epoch_ms(raw: Option<&str>) -> i64 {
         .unwrap_or(0)
 }
 
+/// Whether `ai` participates in the live directional risk budget (`TRADOOR_AI_LIVE_BUDGET`, default `false`).
+/// When `false`, `ai` runs in shadow probation (`risk_mult = 0.0`, `risk_note = "shadow_ai_probation"`):
+/// it evaluates, logs decisions, opens/grades paper trades with full VIP-0 costs, and updates its own
+/// per-track DD/daily/calibration telemetry, without consuming `gate_alert`/`news` slots or burning
+/// portfolio daily/DD budgets.
+pub fn ai_live_budget() -> bool {
+    parse_bool_env(std::env::var("TRADOOR_AI_LIVE_BUDGET").ok().as_deref())
+}
+
+fn parse_bool_env(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoinExposure {
@@ -525,6 +565,7 @@ pub struct PortfolioRiskSnapshot {
     pub as_of: i64,
     pub utc_day_start: i64,
     pub risk_epoch_ms: i64,
+    pub ai_live_budget: bool,
     pub open_live_count: usize,
     pub open_long_r: f64,
     pub open_short_r: f64,
@@ -546,34 +587,52 @@ pub struct PortfolioRiskSnapshot {
 }
 
 /// Compute portfolio + per-track live exposure, UTC daily stops, stepped DD throttle, and AI calibration state.
+/// Defaults to `risk_epoch_ms = 0` and `ai_live_budget = false` (shadow probation).
 #[cfg(test)]
 pub fn compute_portfolio_risk_snapshot(
     open_positions: &[OpenRiskPosition],
     closed_trades: &[ClosedRiskTrade],
     now: i64,
 ) -> PortfolioRiskSnapshot {
-    compute_portfolio_risk_snapshot_with_epoch(open_positions, closed_trades, now, 0)
+    compute_portfolio_risk_snapshot_with_config(open_positions, closed_trades, now, 0, false)
 }
 
-/// Compute portfolio + per-track risk snapshot anchored to an optional `risk_epoch_ms` floor.
-/// Closed trades opened or exited before `risk_epoch_ms` are excluded from DD/daily/calibration
-/// replay, while all open positions always count toward live directional exposure caps.
+/// Compute portfolio + per-track risk snapshot anchored to an optional `risk_epoch_ms` floor,
+/// using the default `ai_live_budget = false` (shadow probation).
+#[cfg(test)]
 pub fn compute_portfolio_risk_snapshot_with_epoch(
     open_positions: &[OpenRiskPosition],
     closed_trades: &[ClosedRiskTrade],
     now: i64,
     risk_epoch_ms: i64,
 ) -> PortfolioRiskSnapshot {
+    compute_portfolio_risk_snapshot_with_config(open_positions, closed_trades, now, risk_epoch_ms, false)
+}
+
+/// Compute portfolio + per-track risk snapshot anchored to `risk_epoch_ms` and `ai_live_budget`.
+/// Closed trades opened or exited before `risk_epoch_ms` are excluded from DD/daily/calibration
+/// replay, while open live-eligible positions count toward directional exposure caps.
+/// When `ai_live_budget == false`, `ai` is strictly isolated in `shadow_ai_probation`: existing
+/// and new `ai` positions do not consume live slots or burn portfolio daily/DD budgets, while
+/// `ai`'s own unweighted per-track DD, daily net R, and rolling 30-trade calibration telemetry
+/// continue updating normally.
+pub fn compute_portfolio_risk_snapshot_with_config(
+    open_positions: &[OpenRiskPosition],
+    closed_trades: &[ClosedRiskTrade],
+    now: i64,
+    risk_epoch_ms: i64,
+    ai_live_budget: bool,
+) -> PortfolioRiskSnapshot {
     let utc_day_start = now.div_euclid(DAY_MS) * DAY_MS;
     let epoch = risk_epoch_ms.max(0);
 
-    // 1. Live-eligible open exposure (`news_only` and `risk_mult <= 0` are strictly excluded).
+    // 1. Live-eligible open exposure (`news_only`, shadow-probation `ai`, and `risk_mult <= 0` are strictly excluded).
     let mut open_live_count = 0usize;
     let mut open_long_r = 0.0;
     let mut open_short_r = 0.0;
     let mut open_by_coin: BTreeMap<String, CoinExposure> = BTreeMap::new();
     for p in open_positions {
-        if !is_live_eligible_source(&p.source) || p.risk_mult <= 0.0 {
+        if !is_live_eligible_for_budget(&p.source, ai_live_budget) || p.risk_mult <= 0.0 {
             continue;
         }
         open_live_count += 1;
@@ -603,7 +662,7 @@ pub fn compute_portfolio_risk_snapshot_with_epoch(
     let mut by_track: HashMap<&str, Vec<&ClosedRiskTrade>> = HashMap::new();
     for t in &chrono {
         by_track.entry(t.source.as_str()).or_default().push(t);
-        if is_live_eligible_source(&t.source) && t.risk_mult > 0.0 {
+        if is_live_eligible_for_budget(&t.source, ai_live_budget) && t.risk_mult > 0.0 {
             let wr = t.net_r * t.risk_mult;
             port_rs.push(wr);
             if t.exit_at >= utc_day_start {
@@ -626,8 +685,8 @@ pub fn compute_portfolio_risk_snapshot_with_epoch(
     let mut tracks = BTreeMap::new();
     for src in ["gate_alert", "ai", "news", "news_only"] {
         let rows = by_track.get(src).map(Vec::as_slice).unwrap_or(&[]);
-        let live_eligible = is_live_eligible_source(src);
-        let priority = source_priority(src);
+        let live_eligible = is_live_eligible_for_budget(src, ai_live_budget);
+        let priority = if live_eligible { source_priority(src) } else { 0 };
 
         let mut daily_net_r = 0.0;
         let mut daily_losses = 0usize;
@@ -663,13 +722,14 @@ pub fn compute_portfolio_risk_snapshot_with_epoch(
         let calibration = (src == "ai").then(|| evaluate_ai_calibration(&ai_cal_samples));
 
         if !live_eligible {
+            let shadow_label = if src == "ai" { SHADOW_AI_PROBATION } else { SHADOW_DO_NOT_DEPLOY };
             tracks.insert(
                 src.to_string(),
                 TrackRiskStatus {
                     source: src.to_string(),
                     live_eligible: false,
                     priority: 0,
-                    shadow_label: Some(SHADOW_DO_NOT_DEPLOY.to_string()),
+                    shadow_label: Some(shadow_label.to_string()),
                     daily_net_r,
                     daily_losses,
                     daily_stop_r: 0.0,
@@ -682,8 +742,8 @@ pub fn compute_portfolio_risk_snapshot_with_epoch(
                     dd_tier: "shadow".to_string(),
                     effective_mult: 0.0,
                     halted: false,
-                    halt_reasons: vec![SHADOW_DO_NOT_DEPLOY.to_string()],
-                    calibration: None,
+                    halt_reasons: vec![shadow_label.to_string()],
+                    calibration,
                 },
             );
             continue;
@@ -750,6 +810,7 @@ pub fn compute_portfolio_risk_snapshot_with_epoch(
         as_of: now,
         utc_day_start,
         risk_epoch_ms: epoch,
+        ai_live_budget,
         open_live_count,
         open_long_r,
         open_short_r,
@@ -818,8 +879,38 @@ pub fn evaluate_entry_risk(
         };
     }
 
+    // 2. Structural stop bounds (`gate_alert` & `ai` enforce per-coin min stop floor and <= 1.50% cap
+    //    even when `ai` is in shadow probation so probation scorecards match deployable trade geometry).
+    if matches!(source, "gate_alert" | "ai") {
+        let min_pct = min_stop_pct_for_coin(coin) * 100.0;
+        if !risk_pct.is_finite() || risk_pct < min_pct - EPS {
+            return EntryRiskDecision::Skip {
+                reason: format!("stop_below_min_{min_pct:.2}pct({risk_pct:.2}%)"),
+            };
+        }
+        if risk_pct > MAX_STOP_PCT * 100.0 + EPS {
+            return EntryRiskDecision::Skip {
+                reason: format!("stop_exceeds_1.50pct({risk_pct:.2}%)"),
+            };
+        }
+    }
+
+    // 2b. AI shadow probation (`TRADOOR_AI_LIVE_BUDGET = false`):
+    //     evaluate/open/grade with full honest VIP-0 costs at `risk_mult = 0.0`, strictly isolated
+    //     from live `gate_alert`/`news` slots and portfolio daily/DD budgets.
+    if source == "ai" && !snapshot.ai_live_budget {
+        if open_positions.iter().any(|p| p.source == "ai" && p.coin == coin) {
+            return EntryRiskDecision::Skip { reason: "already_open_same_source(ai)".into() };
+        }
+        return EntryRiskDecision::Allow {
+            risk_mult: 0.0,
+            risk_note: SHADOW_AI_PROBATION.to_string(),
+            supersede_news_only_story: false,
+        };
+    }
+
     // Other non-live shadow sources (e.g. legacy `consensus_shadow`).
-    if !is_live_eligible_source(source) {
+    if !is_live_eligible_for_budget(source, snapshot.ai_live_budget) {
         if open_positions.iter().any(|p| p.source == source && p.coin == coin) {
             return EntryRiskDecision::Skip { reason: format!("already_open_same_source({source})") };
         }
@@ -827,13 +918,6 @@ pub fn evaluate_entry_risk(
             risk_mult: 0.0,
             risk_note: "shadow_only".to_string(),
             supersede_news_only_story: false,
-        };
-    }
-
-    // 2. Structural stop-cap check (`gate_alert` & `ai` skip if `risk_pct > 1.50%`).
-    if matches!(source, "gate_alert" | "ai") && risk_pct > MAX_STOP_PCT * 100.0 + EPS {
-        return EntryRiskDecision::Skip {
-            reason: format!("stop_exceeds_1.50pct({risk_pct:.2}%)"),
         };
     }
 
@@ -847,10 +931,10 @@ pub fn evaluate_entry_risk(
         return EntryRiskDecision::Skip { reason: format!("already_open_same_source({source})") };
     }
 
-    // 5. Live-eligible open positions only (strictly ignores `news_only` shadow rows).
+    // 5. Live-eligible open positions only (strictly ignores `news_only` and shadow-probation `ai` rows).
     let live_open: Vec<&OpenRiskPosition> = open_positions
         .iter()
-        .filter(|p| is_live_eligible_source(&p.source) && p.risk_mult > 0.0)
+        .filter(|p| is_live_eligible_for_budget(&p.source, snapshot.ai_live_budget) && p.risk_mult > 0.0)
         .collect();
 
     // 6. AI decoupling: 0R additive whenever `gate_alert` holds an open position on the same coin/side.
@@ -952,12 +1036,15 @@ pub fn evaluate_entry_risk(
 // ---------------------------------------------------------------- Stop Selection
 
 /// Choose a deterministic structural invalidation stop from `brief["confluence"]["keyLevels"]`.
-/// Prefers levels whose buffered stop fits within `0.45%..=1.50%`. If the only structural level on
-/// the invalidation side lies in `1.50%..=2.60%`, returns it so the `> 1.50%` risk gate skips the
-/// setup cleanly. Falls back to `1.25%` only when no structural level is present.
+/// Enforces per-coin minimum stop floors (`0.75%` BTC/ETH, `1.00%` alts) and prefers levels whose
+/// buffered stop fits within `min_stop_pct..=1.50%`. Sub-noise levels below the floor are ignored;
+/// if the only valid structural level on the invalidation side lies in `1.50%..=2.60%`, returns it
+/// so the `> 1.50%` risk gate skips the setup cleanly. Falls back to `1.25%` only when no valid
+/// structural level is present.
 /// Returns `(stop_price, risk_pct_percent, stop_reason)`.
-pub fn select_structural_stop(side: &str, entry_price: f64, brief: &Value) -> (f64, f64, String) {
+pub fn select_structural_stop(side: &str, coin: &str, entry_price: f64, brief: &Value) -> (f64, f64, String) {
     let is_long = side == "long";
+    let min_stop_pct = min_stop_pct_for_coin(coin);
     let mut best_in_cap: Option<(i32, f64, f64, String)> = None;
     let mut best_over_cap: Option<(i32, f64, f64, String)> = None;
 
@@ -974,7 +1061,7 @@ pub fn select_structural_stop(side: &str, entry_price: f64, brief: &Value) -> (f
             } else {
                 (buffered - entry_price) / entry_price
             };
-            if !(MIN_STOP_PCT..=STRUCTURAL_SCAN_MAX_PCT).contains(&dist_frac) {
+            if !(min_stop_pct..=STRUCTURAL_SCAN_MAX_PCT).contains(&dist_frac) {
                 continue;
             }
             let kind = lvl["kind"].as_str().unwrap_or("");
@@ -997,7 +1084,7 @@ pub fn select_structural_stop(side: &str, entry_price: f64, brief: &Value) -> (f
                 "oi_buildup_zone" => "OI Buildup Zone".to_string(),
                 _ => "Structural Level".to_string(),
             };
-            let slot = if dist_frac <= MAX_STOP_PCT + EPS { &mut best_in_cap } else { &mut best_over_cap };
+            let slot = if dist_frac <= MAX_STOP_PCT { &mut best_in_cap } else { &mut best_over_cap };
             let replace = match slot {
                 None => true,
                 Some((bp, bd, _, _)) => priority < *bp || (priority == *bp && dist_frac < *bd),
@@ -1028,7 +1115,7 @@ pub fn select_structural_stop(side: &str, entry_price: f64, brief: &Value) -> (f
 /// `1.20%–1.80%` (`1.40%` fallback) for alts (SOL, etc.).
 pub fn select_catalyst_stop(side: &str, coin: &str, entry_price: f64, brief: &Value) -> (f64, f64, String) {
     let is_long = side == "long";
-    let is_major = matches!(coin, "BTC" | "ETH");
+    let is_major = is_major_coin(coin);
     let (min_pct, max_pct, default_pct) = if is_major {
         (NEWS_MIN_STOP_MAJOR, NEWS_MAX_STOP_MAJOR, NEWS_DEFAULT_STOP_MAJOR)
     } else {
@@ -1437,6 +1524,7 @@ async fn load_risk_inputs(
         .collect();
 
     let risk_epoch_ms = paper_risk_epoch_ms();
+    let ai_live = ai_live_budget();
     let since = (now - 90 * DAY_MS).max(risk_epoch_ms);
     let closed_rows = client
         .query(
@@ -1464,7 +1552,7 @@ async fn load_risk_inputs(
         })
         .collect();
 
-    let snap = compute_portfolio_risk_snapshot_with_epoch(&open_positions, &closed_trades, now, risk_epoch_ms);
+    let snap = compute_portfolio_risk_snapshot_with_config(&open_positions, &closed_trades, now, risk_epoch_ms, ai_live);
     Ok((snap, open_positions))
 }
 
@@ -1814,7 +1902,7 @@ pub async fn maybe_open_from_alert(
     let opened_at = bundle.evaluated_at;
     let Ok((snapshot, open_positions)) = load_risk_inputs(&client, opened_at).await else { return None };
 
-    let (stop_price, risk_pct, stop_reason) = select_structural_stop(side, entry_price, brief);
+    let (stop_price, risk_pct, stop_reason) = select_structural_stop(side, coin, entry_price, brief);
     let (risk_mult, risk_note) = match evaluate_entry_risk(
         &snapshot,
         &open_positions,
@@ -1900,7 +1988,7 @@ pub async fn open_ai_paper_trade(
     let opened_at = now_ms();
     let (snapshot, open_positions) = load_risk_inputs(&client, opened_at).await.map_err(|_| "database error".to_string())?;
 
-    let (stop_price, risk_pct, stop_reason) = select_structural_stop(side, entry_price, brief);
+    let (stop_price, risk_pct, stop_reason) = select_structural_stop(side, coin, entry_price, brief);
     let (risk_mult, risk_note) = match evaluate_entry_risk(
         &snapshot,
         &open_positions,
@@ -2408,12 +2496,13 @@ pub fn compute_reports_by_source(rows: &[PaperTradeRow], hours: i64) -> serde_js
         .collect()
 }
 
-fn source_label(src: &str) -> &str {
+fn source_label(src: &str, ai_live: bool) -> &str {
     match src {
         "gate_alert" => "Whale gate (12h)",
         "consensus_shadow" => "Whale consensus (12h)",
         "news_only" => "News only [shadow_do_not_deploy]",
         "news" => "News + tape (2h)",
+        "ai" if !ai_live => "AI trader (12h) [shadow_ai_probation]",
         "ai" => "AI trader (12h)",
         other => other,
     }
@@ -2455,6 +2544,7 @@ pub fn format_telegram_paper_report(report: &PaperReport, rows: &[PaperTradeRow]
     for r in rows {
         by_src.entry(r.source.as_str()).or_default().push(r.clone());
     }
+    let ai_live = ai_live_budget();
     if !by_src.is_empty() {
         lines.push(String::new());
         lines.push("By Source:".into());
@@ -2463,7 +2553,7 @@ pub fn format_telegram_paper_report(report: &PaperReport, rows: &[PaperTradeRow]
             let sexp = sr.expectancy_r.map_or_else(|| "n/a".into(), |v| format!("{v:+.2}R"));
             lines.push(format!(
                 "  {}: {} ({} open · {}W/{}L) · Win {} · Net {:+.2}R (Gross {:+.2}R) · Exp {}",
-                source_label(src),
+                source_label(src, ai_live),
                 sr.total_trades,
                 sr.open_count,
                 sr.wins,
@@ -2717,7 +2807,7 @@ mod tests {
                 ]
             }
         });
-        let (stop, risk_pct, reason) = select_structural_stop("long", 50_000.0, &brief);
+        let (stop, risk_pct, reason) = select_structural_stop("long", "BTC", 50_000.0, &brief);
         assert_eq!(reason, "Whale Buy VWAP");
         assert!((stop - 49_400.0 * 0.999).abs() < 1e-6);
         assert!(risk_pct > 1.2 && risk_pct <= 1.50);
@@ -2730,7 +2820,7 @@ mod tests {
                 ]
             }
         });
-        let (_, wide_risk, wide_reason) = select_structural_stop("long", 50_000.0, &wide);
+        let (_, wide_risk, wide_reason) = select_structural_stop("long", "BTC", 50_000.0, &wide);
         assert_eq!(wide_reason, "Whale Buy VWAP");
         assert!(wide_risk > 1.50);
 
@@ -2746,7 +2836,7 @@ mod tests {
 
         // Empty keyLevels -> Default 1.25% stop (inside 1.50% cap).
         let empty = json!({ "confluence": { "keyLevels": [] } });
-        let (fb_stop, fb_risk, fb_reason) = select_structural_stop("short", 100.0, &empty);
+        let (fb_stop, fb_risk, fb_reason) = select_structural_stop("short", "SOL", 100.0, &empty);
         assert_eq!(fb_reason, "Default 1.25% stop");
         assert!((fb_stop - 101.25).abs() < 1e-6);
         assert!((fb_risk - 1.25).abs() < 1e-6);
@@ -2795,7 +2885,8 @@ mod tests {
             // Shadow news_only open on BTC short MUST NOT count toward live budget or block gate_alert/news/ai!
             OpenRiskPosition { id: 1, coin: "BTC".into(), side: "short".into(), source: "news_only".into(), risk_mult: 0.0, story_id: Some(77) },
         ];
-        let snap = compute_portfolio_risk_snapshot(&open, &[], now);
+        let snap = compute_portfolio_risk_snapshot_with_config(&open, &[], now, 0, true);
+        assert!(snap.ai_live_budget);
         assert_eq!(snap.open_live_count, 0);
         assert!((snap.net_directional_r).abs() < 1e-9);
 
@@ -2805,7 +2896,7 @@ mod tests {
         open.push(OpenRiskPosition { id: 2, coin: "BTC".into(), side: "short".into(), source: "gate_alert".into(), risk_mult: 1.0, story_id: None });
 
         // AI decoupling: AI BTC short while gate_alert holds BTC short -> SKIPPED (0R additive)!
-        let snap = compute_portfolio_risk_snapshot(&open, &[], now);
+        let snap = compute_portfolio_risk_snapshot_with_config(&open, &[], now, 0, true);
         match evaluate_entry_risk(&snap, &open, "ai", "BTC", "short", 1.0, None, false) {
             EntryRiskDecision::Skip { reason } => assert!(reason.contains("ai_decoupled_gate_alert_open"), "{reason}"),
             other => panic!("expected AI dedup skip, got {other:?}"),
@@ -2826,7 +2917,7 @@ mod tests {
         open.push(OpenRiskPosition { id: 3, coin: "ETH".into(), side: "short".into(), source: "news".into(), risk_mult: 0.50, story_id: Some(77) });
 
         // 3rd correlated coin: ai SOL short (orthogonal coin) -> 0.25R! Total net = -1.75R!
-        let snap = compute_portfolio_risk_snapshot(&open, &[], now);
+        let snap = compute_portfolio_risk_snapshot_with_config(&open, &[], now, 0, true);
         let d3 = evaluate_entry_risk(&snap, &open, "ai", "SOL", "short", 1.0, None, false);
         assert_eq!(
             d3,
@@ -2835,7 +2926,7 @@ mod tests {
         open.push(OpenRiskPosition { id: 4, coin: "SOL".into(), side: "short".into(), source: "ai".into(), risk_mult: 0.25, story_id: None });
 
         // 4th same-direction trade (even on a 4th coin DOGE) -> BLOCKED at 1.75R net cap!
-        let snap = compute_portfolio_risk_snapshot(&open, &[], now);
+        let snap = compute_portfolio_risk_snapshot_with_config(&open, &[], now, 0, true);
         assert!((snap.net_directional_r + 1.75).abs() < 1e-9);
         match evaluate_entry_risk(&snap, &open, "gate_alert", "DOGE", "short", 1.0, None, false) {
             EntryRiskDecision::Skip { reason } => assert!(reason.contains("correlated_portfolio_cap"), "{reason}"),
@@ -2911,18 +3002,18 @@ mod tests {
             other => panic!("expected news 2-loss daily stop, got {other:?}"),
         }
 
-        // 2. Portfolio daily stop at -2.0R halts ALL live tracks.
+        // 2. Portfolio daily stop at -2.0R halts ALL live tracks (with ai_live_budget=true, includes ai).
         let closed_port = vec![
             ClosedRiskTrade { id: 1, source: "gate_alert".into(), opened_at: day + 500, exit_at: day + 1_000, net_r: -1.1, risk_mult: 1.0, alert_p: Some(0.6) },
             ClosedRiskTrade { id: 2, source: "gate_alert".into(), opened_at: day + 1_500, exit_at: day + 2_000, net_r: -1.0, risk_mult: 1.0, alert_p: Some(0.6) },
         ];
-        let snap2 = compute_portfolio_risk_snapshot(&[], &closed_port, day + 3_000);
+        let snap2 = compute_portfolio_risk_snapshot_with_config(&[], &closed_port, day + 3_000, 0, true);
         assert!(snap2.daily_halted);
         assert!(snap2.tracks["gate_alert"].halted);
         assert!(snap2.tracks["news"].halted);
         assert!(snap2.tracks["ai"].halted);
 
-        // 3. AI rolling 30-trade calibration kill-switch: avg(action_p)=0.75, WR=4/12=0.333 -> gap=0.417 > 0.25 -> KILLED!
+        // 3. AI rolling 30-trade calibration kill-switch (when ai_live_budget=true): avg(action_p)=0.75, WR=4/12=0.333 -> gap=0.417 > 0.25 -> KILLED!
         // Spread across previous days so daily stop & DD don't mask the calibration kill-switch.
         let mut closed_ai = Vec::new();
         for i in 0..12i64 {
@@ -2938,7 +3029,7 @@ mod tests {
                 alert_p: Some(0.75),
             });
         }
-        let snap3 = compute_portfolio_risk_snapshot(&[], &closed_ai, day + 1000);
+        let snap3 = compute_portfolio_risk_snapshot_with_config(&[], &closed_ai, day + 1000, 0, true);
         let cal = snap3.tracks["ai"].calibration.as_ref().unwrap();
         assert!(cal.killed, "expected calibration kill: {cal:?}");
         assert!(cal.overconfidence_gap.unwrap() > 0.40);
@@ -3180,7 +3271,7 @@ mod tests {
             OpenRiskPosition { id: 83, coin: "ETH".into(), side: "short".into(), source: "ai".into(), risk_mult: 1.0, story_id: None },
             OpenRiskPosition { id: 84, coin: "BTC".into(), side: "short".into(), source: "news".into(), risk_mult: 1.0, story_id: Some(3859) },
         ];
-        let snap = compute_portfolio_risk_snapshot(&existing_stack, &[], now);
+        let snap = compute_portfolio_risk_snapshot_with_config(&existing_stack, &[], now, 0, true);
         assert_eq!(snap.open_live_count, 8);
         assert!((snap.net_directional_r + 8.0).abs() < 1e-9);
         match evaluate_entry_risk(&snap, &existing_stack, "news", "ETH", "short", 1.0, Some(9999), false) {
@@ -3222,7 +3313,7 @@ mod tests {
             ClosedRiskTrade { id: 8, source: "ai".into(), opened_at: day - DAY_MS + 4_000, exit_at: day - DAY_MS + 5_000, net_r: -1.10, risk_mult: 0.50, alert_p: Some(0.55) },
             ClosedRiskTrade { id: 9, source: "ai".into(), opened_at: day - DAY_MS + 6_000, exit_at: day - DAY_MS + 7_000, net_r: -1.10, risk_mult: 0.50, alert_p: Some(0.55) },
         ];
-        let snap = compute_portfolio_risk_snapshot(&[], &closed, day + 5_000);
+        let snap = compute_portfolio_risk_snapshot_with_config(&[], &closed, day + 5_000, 0, true);
 
         let ga = &snap.tracks["gate_alert"];
         assert!((ga.daily_net_r + 0.825).abs() < 1e-9, "got {}", ga.daily_net_r);
@@ -3300,14 +3391,14 @@ mod tests {
             OpenRiskPosition { id: 83, coin: "ETH".into(), side: "short".into(), source: "ai".into(), risk_mult: 1.0, story_id: None },
         ];
 
-        // Without epoch, portfolio is DD-killed (`dd_mult == 0.0`).
-        let unanchored = compute_portfolio_risk_snapshot(&open_legacy, &closed, now);
+        // Without epoch (and with ai_live_budget=true), portfolio is DD-killed (`dd_mult == 0.0`).
+        let unanchored = compute_portfolio_risk_snapshot_with_config(&open_legacy, &closed, now, 0, true);
         assert!(unanchored.halted);
         assert_eq!(unanchored.dd_mult, 0.0);
         assert_eq!(unanchored.risk_epoch_ms, 0);
 
         // With epoch anchor, only trade #101 (-0.50R) enters closed DD/daily; open exposure remains -4.0R!
-        let anchored = compute_portfolio_risk_snapshot_with_epoch(&open_legacy, &closed, now, epoch);
+        let anchored = compute_portfolio_risk_snapshot_with_config(&open_legacy, &closed, now, epoch, true);
         assert_eq!(anchored.risk_epoch_ms, epoch);
         assert_eq!(serde_json::to_value(&anchored).unwrap()["riskEpochMs"].as_i64(), Some(epoch));
         assert!(!anchored.halted, "unexpected halt: {:?}", anchored.halt_reasons);
@@ -3328,6 +3419,299 @@ mod tests {
         match evaluate_entry_risk(&anchored, &open_legacy, "gate_alert", "AVAX", "long", 1.0, None, false) {
             EntryRiskDecision::Allow { risk_mult, .. } => assert!((risk_mult - 1.0).abs() < 1e-9),
             other => panic!("expected risk-reducing long allow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ai_shadow_probation_isolates_slots_daily_stop_and_dd_while_tracking_telemetry() {
+        // Env parser: defaults false; accepts 1/true/yes/on case-insensitively.
+        assert!(!parse_bool_env(None));
+        assert!(!parse_bool_env(Some("")));
+        assert!(!parse_bool_env(Some("false")));
+        assert!(!parse_bool_env(Some("0")));
+        assert!(!parse_bool_env(Some("off")));
+        assert!(!parse_bool_env(Some("no")));
+        assert!(parse_bool_env(Some("1")));
+        assert!(parse_bool_env(Some("true")));
+        assert!(parse_bool_env(Some("TRUE")));
+        assert!(parse_bool_env(Some(" Yes ")));
+        assert!(parse_bool_env(Some("On")));
+
+        let day = 60 * DAY_MS;
+        let now = day + 60_000;
+
+        // Reproduce live bug from trades #85-#88:
+        // - Existing open `ai` rows (EVEN with legacy risk_mult=1.0 on BTC/ETH!) plus a probation row (risk_mult=0.0).
+        // - Closed `ai` losses burning -2.30R today (exceeding -2.0R portfolio daily stop) and -6.60R prior DD,
+        //   with severe overconfidence (avg action_p = 0.80, WR = 25% -> gap = +55pp).
+        let mut open = vec![
+            OpenRiskPosition { id: 85, coin: "BTC".into(), side: "short".into(), source: "ai".into(), risk_mult: 1.0, story_id: None },
+            OpenRiskPosition { id: 86, coin: "ETH".into(), side: "short".into(), source: "ai".into(), risk_mult: 1.0, story_id: None },
+            OpenRiskPosition { id: 89, coin: "DOGE".into(), side: "short".into(), source: "ai".into(), risk_mult: 0.0, story_id: None },
+        ];
+        let mut closed = Vec::new();
+        for i in 0..10i64 {
+            let win = i < 3; // 3 wins (+1.8R), 7 losses (-1.1R) across prior days -> peak +5.4R, trough -2.3R -> DD = 7.7R!
+            let exit_at = day - (12 - i) * DAY_MS;
+            closed.push(ClosedRiskTrade {
+                id: 1 + i,
+                source: "ai".into(),
+                opened_at: exit_at - 3_600_000,
+                exit_at,
+                net_r: if win { 1.8 } else { -1.1 },
+                risk_mult: 0.0, // shadow probation rows have risk_mult = 0.0
+                alert_p: Some(0.80),
+            });
+        }
+        // Today's `ai` stop-outs (including legacy risk_mult=1.0 like #87/#88): -1.28R + -1.10R = -2.38R!
+        closed.push(ClosedRiskTrade {
+            id: 87,
+            source: "ai".into(),
+            opened_at: day + 1_000,
+            exit_at: day + 10_000,
+            net_r: -1.28,
+            risk_mult: 1.0,
+            alert_p: Some(0.80),
+        });
+        closed.push(ClosedRiskTrade {
+            id: 88,
+            source: "ai".into(),
+            opened_at: day + 12_000,
+            exit_at: day + 20_000,
+            net_r: -1.10,
+            risk_mult: 0.0,
+            alert_p: Some(0.80),
+        });
+
+        // Default snapshot has `ai_live_budget = false` (exposed as `aiLiveBudget: false`).
+        let snap = compute_portfolio_risk_snapshot_with_epoch(&open, &closed, now, 0);
+        assert!(!snap.ai_live_budget);
+        assert_eq!(serde_json::to_value(&snap).unwrap()["aiLiveBudget"], json!(false));
+
+        // 1. Existing & probation `ai` open rows MUST NOT consume live exposure or count toward netDirectionalR / openLiveCount.
+        assert_eq!(snap.open_live_count, 0);
+        assert!((snap.net_directional_r).abs() < 1e-9);
+        assert!(snap.open_by_coin.is_empty());
+
+        // 2. Closed `ai` losses (even legacy risk_mult=1.0!) MUST NOT burn portfolio daily stop or portfolio DD!
+        assert!((snap.daily_net_r).abs() < 1e-9);
+        assert!(!snap.daily_halted);
+        assert!((snap.current_drawdown_r).abs() < 1e-9);
+        assert!((snap.dd_mult - 1.0).abs() < 1e-9);
+        assert!(!snap.halted);
+        assert!(!snap.tracks["gate_alert"].halted);
+        assert!(!snap.tracks["news"].halted);
+
+        // 3. `ai`'s own TrackRiskStatus is clearly tagged `shadow_ai_probation` and still tracks unweighted
+        //    daily_net_r, track DD, and rolling 30-trade calibration telemetry accurately!
+        let ai_tr = &snap.tracks["ai"];
+        assert!(!ai_tr.live_eligible);
+        assert_eq!(ai_tr.priority, 0);
+        assert_eq!(ai_tr.shadow_label.as_deref(), Some(SHADOW_AI_PROBATION));
+        assert_eq!(ai_tr.dd_tier, "shadow");
+        assert_eq!(ai_tr.dd_mult, 0.0);
+        assert_eq!(ai_tr.effective_mult, 0.0);
+        assert!(!ai_tr.halted);
+        assert!((ai_tr.daily_net_r + 2.38).abs() < 1e-9, "unweighted ai daily_net_r, got {}", ai_tr.daily_net_r);
+        assert_eq!(ai_tr.daily_losses, 2);
+        // Peak after 3 wins = +5.40R; 7 prior losses (-7.70R) + 2 today (-2.38R) = -10.08R DD from peak!
+        assert!((ai_tr.current_drawdown_r - 10.08).abs() < 1e-9, "got {}", ai_tr.current_drawdown_r);
+        assert!((ai_tr.max_drawdown_r - 10.08).abs() < 1e-9, "got {}", ai_tr.max_drawdown_r);
+        let cal = ai_tr.calibration.as_ref().expect("ai calibration telemetry must remain active in probation");
+        assert_eq!(cal.sample_count, 12);
+        assert!((cal.avg_action_p.unwrap() - 0.80).abs() < 1e-9);
+        assert!((cal.realized_win_rate.unwrap() - 0.25).abs() < 1e-9);
+        assert!((cal.overconfidence_gap.unwrap() - 0.55).abs() < 1e-9);
+        assert!(cal.killed);
+
+        // 4. `gate_alert` BTC/ETH/SOL correlation slots are 100% protected: 1.0x / 0.50x / 0.25x despite open `ai` rows!
+        let g1 = evaluate_entry_risk(&snap, &open, "gate_alert", "BTC", "short", 1.0, None, false);
+        assert_eq!(g1, EntryRiskDecision::Allow { risk_mult: 1.0, risk_note: "ok".into(), supersede_news_only_story: false });
+        open.push(OpenRiskPosition { id: 90, coin: "BTC".into(), side: "short".into(), source: "gate_alert".into(), risk_mult: 1.0, story_id: None });
+
+        let snap = compute_portfolio_risk_snapshot(&open, &closed, now);
+        assert_eq!(snap.open_live_count, 1);
+        let g2 = evaluate_entry_risk(&snap, &open, "gate_alert", "ETH", "short", 1.0, None, false);
+        assert_eq!(g2, EntryRiskDecision::Allow { risk_mult: 0.50, risk_note: "corr(0.50x,slot=2)".into(), supersede_news_only_story: false });
+        open.push(OpenRiskPosition { id: 91, coin: "ETH".into(), side: "short".into(), source: "gate_alert".into(), risk_mult: 0.50, story_id: None });
+
+        let snap = compute_portfolio_risk_snapshot(&open, &closed, now);
+        assert_eq!(snap.open_live_count, 2);
+        let g3 = evaluate_entry_risk(&snap, &open, "gate_alert", "SOL", "short", 1.0, None, false);
+        assert_eq!(g3, EntryRiskDecision::Allow { risk_mult: 0.25, risk_note: "corr(0.25x,slot=3)".into(), supersede_news_only_story: false });
+        open.push(OpenRiskPosition { id: 92, coin: "SOL".into(), side: "short".into(), source: "gate_alert".into(), risk_mult: 0.25, story_id: None });
+
+        // 5. New `ai` trade on SOL opens at `risk_mult = 0.0` / `shadow_ai_probation` even with 1.75R full & gate_alert on SOL,
+        //    while still honoring per-source mutex on BTC (already open) and stop floors/caps.
+        let snap = compute_portfolio_risk_snapshot(&open, &closed, now);
+        assert_eq!(snap.open_live_count, 3);
+        assert!((snap.net_directional_r + 1.75).abs() < 1e-9);
+        let ai_sol = evaluate_entry_risk(&snap, &open, "ai", "SOL", "short", 1.10, None, false);
+        assert_eq!(
+            ai_sol,
+            EntryRiskDecision::Allow {
+                risk_mult: 0.0,
+                risk_note: SHADOW_AI_PROBATION.into(),
+                supersede_news_only_story: false,
+            }
+        );
+        match evaluate_entry_risk(&snap, &open, "ai", "BTC", "short", 1.0, None, false) {
+            EntryRiskDecision::Skip { reason } => assert!(reason.contains("already_open_same_source(ai)"), "{reason}"),
+            other => panic!("expected ai per-coin mutex skip, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ai_live_budget_true_preserves_live_caps_dedup_and_portfolio_accounting() {
+        let day = 70 * DAY_MS;
+        let now = day + 60_000;
+        let mut open = vec![
+            OpenRiskPosition { id: 1, coin: "BTC".into(), side: "short".into(), source: "ai".into(), risk_mult: 1.0, story_id: None },
+        ];
+        let snap = compute_portfolio_risk_snapshot_with_config(&open, &[], now, 0, true);
+        assert!(snap.ai_live_budget);
+        assert_eq!(serde_json::to_value(&snap).unwrap()["aiLiveBudget"], json!(true));
+        assert!(snap.tracks["ai"].live_eligible);
+        assert_eq!(snap.tracks["ai"].shadow_label, None);
+        assert_eq!(snap.open_live_count, 1);
+        assert!((snap.net_directional_r + 1.0).abs() < 1e-9);
+
+        // With ai_live_budget=true, open `ai` BTC short consumes Slot 1 -> gate_alert ETH short gets Slot 2 (0.50x).
+        let g_eth = evaluate_entry_risk(&snap, &open, "gate_alert", "ETH", "short", 1.0, None, false);
+        assert_eq!(
+            g_eth,
+            EntryRiskDecision::Allow {
+                risk_mult: 0.50,
+                risk_note: "corr(0.50x,slot=2)".into(),
+                supersede_news_only_story: false,
+            }
+        );
+        open.push(OpenRiskPosition { id: 2, coin: "ETH".into(), side: "short".into(), source: "gate_alert".into(), risk_mult: 0.50, story_id: None });
+
+        // `gate_alert` open on ETH short deduplicates `ai` ETH short (0R additive).
+        let snap2 = compute_portfolio_risk_snapshot_with_config(&open, &[], now, 0, true);
+        match evaluate_entry_risk(&snap2, &open, "ai", "ETH", "short", 1.0, None, false) {
+            EntryRiskDecision::Skip { reason } => assert!(reason.contains("ai_decoupled_gate_alert_open"), "{reason}"),
+            other => panic!("expected ai_decoupled_gate_alert_open skip, got {other:?}"),
+        }
+
+        // Closed `ai` losses with risk_mult > 0 burn portfolio daily stop when ai_live_budget=true.
+        let closed = vec![
+            ClosedRiskTrade { id: 10, source: "ai".into(), opened_at: day + 1_000, exit_at: day + 2_000, net_r: -2.10, risk_mult: 1.0, alert_p: Some(0.55) },
+        ];
+        let snap3 = compute_portfolio_risk_snapshot_with_config(&[], &closed, now, 0, true);
+        assert!(snap3.daily_halted);
+        assert!(snap3.tracks["gate_alert"].halted);
+        assert!(snap3.tracks["ai"].halted);
+    }
+
+    #[test]
+    fn min_stop_floor_enforces_075_major_and_100_alt_while_preserving_150_cap() {
+        assert!((min_stop_pct_for_coin("BTC") - 0.0075).abs() < 1e-12);
+        assert!((min_stop_pct_for_coin("eth") - 0.0075).abs() < 1e-12);
+        assert!((min_stop_pct_for_coin("SOL") - 0.0100).abs() < 1e-12);
+        assert!((min_stop_pct_for_coin("DOGE") - 0.0100).abs() < 1e-12);
+
+        // 1. BTC/ETH major: 0.55% wall (buffered ~0.65% < 0.75% floor) is ignored -> falls back to Default 1.25% stop.
+        let btc_too_tight = json!({
+            "confluence": { "keyLevels": [{ "kind": "l2_wall", "side": "buy", "price": 49_725.0 }] }
+        });
+        let (stop, risk, reason) = select_structural_stop("long", "BTC", 50_000.0, &btc_too_tight);
+        assert_eq!(reason, "Default 1.25% stop");
+        assert!((risk - 1.25).abs() < 1e-6);
+        assert!((stop - 49_375.0).abs() < 1e-6);
+
+        // BTC major: 0.70% wall (buffered ~0.80%, inside 0.75%..=1.50%) IS picked.
+        let btc_valid = json!({
+            "confluence": { "keyLevels": [{ "kind": "l2_wall", "side": "buy", "price": 49_650.0 }] }
+        });
+        let (_, risk_ok, reason_ok) = select_structural_stop("long", "BTC", 50_000.0, &btc_valid);
+        assert_eq!(reason_ok, "Bid Wall");
+        assert!((0.75..=1.50).contains(&risk_ok), "got {risk_ok}");
+
+        // 2. SOL alt (reproducing trade #87 0.49% sub-noise stop):
+        //    0.39% wall (buffered 0.49%) AND 0.80% wall (buffered 0.90% < 1.00% alt floor) are BOTH ignored!
+        let sol_sub_noise = json!({
+            "confluence": {
+                "keyLevels": [
+                    { "kind": "whale_sell_vwap", "side": "sell", "price": 100.39 },
+                    { "kind": "l2_wall", "side": "sell", "price": 100.80 }
+                ]
+            }
+        });
+        let (sol_stop, sol_risk, sol_reason) = select_structural_stop("short", "SOL", 100.0, &sol_sub_noise);
+        assert_eq!(sol_reason, "Default 1.25% stop");
+        assert!((sol_risk - 1.25).abs() < 1e-6);
+        assert!((sol_stop - 101.25).abs() < 1e-6);
+
+        // SOL alt: when a sub-noise 0.39% wall AND a valid 1.10% wall (buffered ~1.20%) coexist, picks the 1.20% wall.
+        let sol_mixed = json!({
+            "confluence": {
+                "keyLevels": [
+                    { "kind": "whale_sell_vwap", "side": "sell", "price": 100.39 },
+                    { "kind": "l2_wall", "side": "sell", "price": 101.10 }
+                ]
+            }
+        });
+        let (_, sol_mix_risk, sol_mix_reason) = select_structural_stop("short", "SOL", 100.0, &sol_mixed);
+        assert_eq!(sol_mix_reason, "Ask Wall");
+        assert!((1.00..=1.50).contains(&sol_mix_risk), "got {sol_mix_risk}");
+
+        // SOL alt: when only a sub-noise 0.39% wall AND an over-cap 1.80% wall exist, ignores 0.39% and surfaces >1.50% for skip!
+        let sol_over = json!({
+            "confluence": {
+                "keyLevels": [
+                    { "kind": "l2_wall", "side": "sell", "price": 100.39 },
+                    { "kind": "whale_sell_vwap", "side": "sell", "price": 101.80 }
+                ]
+            }
+        });
+        let (_, sol_over_risk, sol_over_reason) = select_structural_stop("short", "SOL", 100.0, &sol_over);
+        assert_eq!(sol_over_reason, "Whale Sell VWAP");
+        assert!(sol_over_risk > 1.50);
+
+        // 3. Direct entry risk guard enforces BOTH floor and <= 1.50% cap for `gate_alert` and `ai`
+        //    (in both shadow probation and live-budget modes).
+        let snap_shadow = compute_portfolio_risk_snapshot(&[], &[], 1_000_000);
+        let snap_live = compute_portfolio_risk_snapshot_with_config(&[], &[], 1_000_000, 0, true);
+        for snap in [&snap_shadow, &snap_live] {
+            for src in ["gate_alert", "ai"] {
+                // BTC/ETH: < 0.75% skipped, 0.75%..=1.50% allowed, > 1.50% skipped.
+                match evaluate_entry_risk(snap, &[], src, "BTC", "long", 0.74, None, false) {
+                    EntryRiskDecision::Skip { reason } => assert!(reason.contains("stop_below_min_0.75pct"), "{reason}"),
+                    other => panic!("expected BTC <0.75% skip for {src}, got {other:?}"),
+                }
+                match evaluate_entry_risk(snap, &[], src, "ETH", "short", 0.75, None, false) {
+                    EntryRiskDecision::Allow { .. } => {}
+                    other => panic!("expected ETH 0.75% allow for {src}, got {other:?}"),
+                }
+                match evaluate_entry_risk(snap, &[], src, "BTC", "long", 1.50, None, false) {
+                    EntryRiskDecision::Allow { .. } => {}
+                    other => panic!("expected BTC 1.50% allow for {src}, got {other:?}"),
+                }
+                match evaluate_entry_risk(snap, &[], src, "BTC", "long", 1.51, None, false) {
+                    EntryRiskDecision::Skip { reason } => assert!(reason.contains("stop_exceeds_1.50pct"), "{reason}"),
+                    other => panic!("expected BTC >1.50% skip for {src}, got {other:?}"),
+                }
+
+                // SOL alt: 0.49% and 0.99% skipped, 1.00%..=1.50% allowed, 1.51% skipped.
+                match evaluate_entry_risk(snap, &[], src, "SOL", "short", 0.49, None, false) {
+                    EntryRiskDecision::Skip { reason } => assert!(reason.contains("stop_below_min_1.00pct"), "{reason}"),
+                    other => panic!("expected SOL 0.49% skip for {src}, got {other:?}"),
+                }
+                match evaluate_entry_risk(snap, &[], src, "SOL", "short", 0.99, None, false) {
+                    EntryRiskDecision::Skip { reason } => assert!(reason.contains("stop_below_min_1.00pct"), "{reason}"),
+                    other => panic!("expected SOL 0.99% skip for {src}, got {other:?}"),
+                }
+                match evaluate_entry_risk(snap, &[], src, "SOL", "short", 1.00, None, false) {
+                    EntryRiskDecision::Allow { .. } => {}
+                    other => panic!("expected SOL 1.00% allow for {src}, got {other:?}"),
+                }
+                match evaluate_entry_risk(snap, &[], src, "SOL", "short", 1.51, None, false) {
+                    EntryRiskDecision::Skip { reason } => assert!(reason.contains("stop_exceeds_1.50pct"), "{reason}"),
+                    other => panic!("expected SOL >1.50% skip for {src}, got {other:?}"),
+                }
+            }
         }
     }
 }
