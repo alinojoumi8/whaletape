@@ -1882,6 +1882,7 @@ textarea.jr-in { resize: vertical; line-height: 1.5; }
 .tr-mm-card:hover { border-color: color-mix(in oklab, var(--primary) 45%, transparent); }
 .tr-mm-card.on { border-color: var(--primary); }
 .tr-mm-card.stopped { border-color: color-mix(in oklab, var(--bear) 50%, transparent); }
+.tr-mm-card.warn { border-color: color-mix(in oklab, var(--warn) 50%, transparent); }
 .tr-mm-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
 .tr-mm-card-top b { display: block; font-size: .75rem; }
 .tr-mm-sub { display: block; font-size: .59375rem; }
