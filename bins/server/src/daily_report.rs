@@ -85,20 +85,38 @@ fn bp_opt(v: &Value) -> String {
     v.as_f64().map_or_else(|| "–".to_string(), |x| format!("{x:+.1}"))
 }
 
+fn mm_state_tag(s: &Value) -> &'static str {
+    match s["riskState"].as_str() {
+        Some("normal") => "",
+        Some("soft_throttle") => " · SOFT",
+        Some("unwind_passive") => " · UNWIND-PASSIVE",
+        Some("unwind_twap") => " · UNWIND-TWAP",
+        Some("emergency_ioc") => " · EMERGENCY-IOC",
+        Some("halted") => " · HALTED",
+        Some("hwm_killed") => " · HWM-KILLED",
+        _ => {
+            if s["stopped"].as_bool().unwrap_or(false) { " · STOPPED" } else { "" }
+        }
+    }
+}
+
 fn mm_line(s: &Value) -> String {
     let name = s["strategy"].as_str().unwrap_or("?");
     let pnl = s["pnl"].as_f64().unwrap_or(0.0);
+    let fees = s["fees"].as_f64().unwrap_or(0.0);
+    let zero_fee = s["zeroFeePnl"].as_f64().unwrap_or(pnl + fees);
     let day = s["dayPnl"].as_f64().unwrap_or(0.0);
     let edge = s["edge"].as_f64().unwrap_or(0.0);
     let inv = s["inventoryPnl"].as_f64().unwrap_or(0.0);
-    let fees = s["fees"].as_f64().unwrap_or(0.0);
-    let stopped = if s["stopped"].as_bool().unwrap_or(false) { " · STOPPED" } else { "" };
+    let state_tag = mm_state_tag(s);
+    let beta_note = s["betaDeltaUsd"].as_f64().map_or_else(String::new, |bd| format!(" · βΔ {}", signed_usd(bd)));
     let w = &s["window"];
     let fills_24h = w["fills"].as_u64().unwrap_or(0);
     let mo = &w["markoutBps"];
     format!(
-        "  {name}: {} (day {}{stopped}) · edge {} · inv {} · fees -${fees:.2} · {fills_24h} fills (24h) · mo 1/10/60s {}/{}/{} bp",
+        "  {name}: {} [0-fee {}] (day {}{state_tag}){beta_note} · edge {} · inv {} · fees -${fees:.2} · {fills_24h} fills (24h) · mo 1/10/60s {}/{}/{} bp",
         signed_usd(pnl),
+        signed_usd(zero_fee),
         signed_usd(day),
         signed_usd(edge),
         signed_usd(inv),
@@ -108,7 +126,7 @@ fn mm_line(s: &Value) -> String {
     )
 }
 
-/// Paper market-making bots: per-strategy PnL split, 24h fill count, markouts, and daily stop state.
+/// Paper market-making bots: per-strategy VIP-0 & zero-fee PnL split, risk/unwind state, beta-delta, 24h fills, and markouts.
 async fn market_maker_section(state: &AppState) -> Vec<String> {
     let q = crate::market_maker::MmQuery { hours: Some(24) };
     let Ok(Json(v)) = crate::market_maker::get_market_maker(State(state.clone()), Query(q)).await else {
@@ -119,9 +137,15 @@ async fn market_maker_section(state: &AppState) -> Vec<String> {
     if !on && strats.iter().all(|s| s["fills"].as_u64().unwrap_or(0) == 0) {
         return vec!["⚖️ Market maker: off".into()];
     }
+    let eq = v["equityUsd"].as_f64().unwrap_or(0.0);
     let limit = v["dailyLossLimitUsd"].as_f64().unwrap_or(0.0);
-    let cap_note = if limit > 0.0 { format!(" · daily stop ${limit:.0}") } else { String::new() };
-    let mut out = vec![format!("⚖️ Market maker ({}{cap_note}):", if on { "paper" } else { "off" })];
+    let meta = match (eq > 0.0, limit > 0.0) {
+        (true, true) => format!(" · eq ${eq:.0} · daily hard ${limit:.0}"),
+        (true, false) => format!(" · eq ${eq:.0}"),
+        (false, true) => format!(" · daily stop ${limit:.0}"),
+        (false, false) => String::new(),
+    };
+    let mut out = vec![format!("⚖️ Market maker ({}{meta}):", if on { "paper" } else { "off" })];
     for s in strats {
         out.push(mm_line(s));
     }
@@ -283,11 +307,13 @@ mod tests {
         let m = json!({ "all": { "count": 3, "hitRate1h": 0.5, "hitRate4h": null, "graded4h": 0, "avgRet4hPct": null }, "strong": { "count": 1, "hitRate4h": null } });
         assert!(lean_line("Jev", &m).contains("3 leans · 1h hit 50%"));
         let mm = json!({
-            "strategy": "flow", "pnl": -12.5, "dayPnl": -12.5, "edge": 1.25, "inventoryPnl": -3.75, "fees": 10.0, "stopped": true,
+            "strategy": "flow", "pnl": -12.5, "zeroFeePnl": -2.5, "dayPnl": -12.5,
+            "edge": 1.25, "inventoryPnl": -3.75, "fees": 10.0,
+            "betaDeltaUsd": 1200.0, "riskState": "unwind_twap", "stopped": true,
             "window": { "fills": 42, "markoutBps": { "1s": -0.5, "10s": 0.4, "60s": 2.3 } }
         });
         let line = mm_line(&mm);
-        assert!(line.contains("flow: -$12.50 (day -$12.50 · STOPPED)"), "{line}");
+        assert!(line.contains("flow: -$12.50 [0-fee -$2.50] (day -$12.50 · UNWIND-TWAP) · βΔ +$1200.00"), "{line}");
         assert!(line.contains("42 fills (24h) · mo 1/10/60s -0.5/+0.4/+2.3 bp"), "{line}");
     }
 }

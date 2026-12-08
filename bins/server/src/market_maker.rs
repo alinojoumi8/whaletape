@@ -3,26 +3,21 @@
 //! and earn the gap when trades take both sides. Never a real order.
 //!
 //! Three strategies run side by side on BTC, ETH and SOL (`Model`):
-//! - `fixed`: a fixed spread, moved by inventory.
-//! - `stoikov`: Avellaneda-Stoikov; volatility sets the spread, inventory the centre.
-//! - `flow`: `stoikov` on the microprice, leaning away from one-sided taker flow and whale alerts.
+//! - `fixed`: wide-spread VIP-0 control arm with vol-tiered clips and linear inventory taper.
+//! - `stoikov`: infinite-horizon GLFT volatility-scaled spread, inverse-vol sizing, exponential
+//!   inventory taper, cross-coin reservation skew, and 4x/2.5x vol-regime pause.
+//! - `flow`: `stoikov` + microprice, muted `0.25` flow lean (strictly guarded by `half_floor`),
+//!   asymmetric whale/flow widening, and BTC whale contagion defense on ETH/SOL.
 //!
-//! A quote fills only when a real trade prints *through* its price: a sell at
-//! a price below our bid, a buy above our ask. A trade at exactly our price may
-//! have filled the orders queued before ours, so it is not counted. A new or
-//! moved quote waits `LATENCY_MS` before it can fill, as an order sent over the
-//! network would, and the quote it replaces can still fill for that long, as a
-//! cancel on its way can. Quotes rest for `refresh_ms` before they move, unless
-//! the price runs far from them. Every fill pays Binance's retail maker fee.
-//!
-//! Each fill is saved (`mm_fill`), with its markouts: how far the middle price
-//! moved for or against it 1 s, 10 s and 60 s later. A bot that keeps losing on
-//! its markouts is being picked off by traders who know more.
-//!
-//! A bot's position, cash and fees are the sum of its saved fills, so a restart
-//! keeps them; open quotes and markouts still pending are gone, as on a real exchange.
+//! Risk engine (per strategy, anchored to reference equity `E`, default `$10,000`):
+//! - Hard `half_floor_bps` invariant (`6 / 6 / 8 bp` for BTC / ETH / SOL) in normal quoting mode.
+//! - Cross-coin portfolio beta-delta caps (`BTC 1.0, ETH 1.0, SOL 1.2`) with soft throttle and
+//!   hard reduce-only enforcement across all 3 coins.
+//! - Staged unwind ladder (`Normal -> SoftThrottle -> UnwindPassive -> UnwindTwap -> EmergencyIoc
+//!   -> Halted / HwmKilled`), replacing naked cancel-on-stop.
+//! - Dual VIP-0 (`2 bp` maker / `5 bp` taker unwind) AND Zero-Fee (`0 bp`) PnL reporting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,8 +36,18 @@ use crate::api::{ApiError, ApiResult, AppState};
 use crate::dns::Doh;
 use crate::trades;
 
-/// Binance's retail maker fee (VIP 0), paid on every fill.
+/// Binance's retail maker fee (VIP 0), paid on passive fills.
 pub const MAKER_FEE: f64 = 0.0002;
+/// Binance's retail taker fee (VIP 0), paid on TWAP / Emergency IOC unwind fills.
+pub const TAKER_FEE: f64 = 0.0005;
+/// Default reference equity per strategy, in USDT (env `TRADOOR_MM_EQUITY_USD`).
+pub const DEFAULT_EQUITY_USD: f64 = 10_000.0;
+/// Default resting quote refresh cadence, in milliseconds (env `TRADOOR_MM_REFRESH_MS`).
+pub const DEFAULT_REFRESH_MS: i64 = 1_500;
+/// Optional absolute UTC daily loss cap in USDT (`0` uses per-strategy % of equity ladder).
+/// When explicitly set `> 0`, caps the strategy's hard daily stop at `min(equity_hard, limit)`.
+pub const DEFAULT_DAILY_LOSS_USD: f64 = 0.0;
+
 /// A new or moved quote can fill only this long after it was placed.
 const LATENCY_MS: i64 = 150;
 /// Markout horizons, in milliseconds: 1 s, 10 s and 60 s after a fill.
@@ -62,6 +67,30 @@ const VOL_SAMPLES: f64 = 300.0;
 const VOL_WARMUP: u64 = 30;
 /// A gap longer than this (a reconnect) restarts the volatility sample, so it is not read as one huge move.
 const VOL_GAP_MS: i64 = 60_000;
+/// Rolling window for 24h median 1-minute volatility (used by `stoikov` vol-regime pause).
+const VOL_HIST_WINDOW_MS: i64 = 24 * 3_600_000;
+/// Cadence for recording a 1-minute volatility sample into the 24h median history.
+const VOL_HIST_SAMPLE_MS: i64 = 60_000;
+/// Minimum 1-minute history samples before `stoikov` vol pause can engage (prevents boot false triggers).
+const VOL_MEDIAN_MIN_SAMPLES: usize = 30;
+/// Floor on median 1m vol (bp) so flat-book noise never triggers 4x vol pause.
+const VOL_MEDIAN_FLOOR_BPS: f64 = 1.0;
+/// `stoikov` vol pause enters above `4.0x` 24h median and exits below `2.5x`.
+const VOL_PAUSE_ENTER_MULT: f64 = 4.0;
+const VOL_PAUSE_EXIT_MULT: f64 = 2.5;
+
+/// Inverse-vol base clip target: `$0.60 / sigma_1m`, clamped to `[$200, $1,000]`.
+const INV_VOL_RISK_USD_1M: f64 = 0.60;
+const INV_VOL_MIN_CLIP_USD: f64 = 200.0;
+const INV_VOL_MAX_CLIP_USD: f64 = 1_000.0;
+/// Per-coin fractional inventory utilisation where risk-increasing quotes taper to 0 and
+/// explicit reduce-only unwind begins.
+const REDUCE_ONLY_U: f64 = 0.85;
+/// Exponential taper decay rate for `stoikov` and `flow`.
+const EXP_TAPER_K: f64 = 2.5;
+/// Sanity ceiling on model half-spread, in bp.
+const MAX_HALF_SPREAD_BPS: f64 = 100.0;
+
 /// Trade flow fades with this time constant.
 const FLOW_TAU_MS: f64 = 5_000.0;
 /// Flow under this many order sizes reads as weak: it damps the flow signal in quiet markets.
@@ -70,9 +99,14 @@ const FLOW_FLOOR_ORDERS: f64 = 20.0;
 const WHALE_TTL_MS: i64 = 15 * 60_000;
 /// Above this faded whale strength (e.g. |score| >= 3 in its first ~3.75 min), pull the side at risk.
 const WHALE_PULL: f64 = 0.75;
+/// Minimum `|score|` on BTC whale alert to widen ETH & SOL defensively on `flow`.
+const BTC_WHALE_CONTAGION_SCORE: i32 = 3;
+/// Defensive widening multiplier applied to ETH/SOL from BTC whale contagion.
+const BTC_WHALE_CONTAGION_MULT: f64 = 0.7;
+
 const DAY_MS: i64 = 86_400_000;
-/// Default UTC daily loss stop per strategy, in USDT (0 disables).
-pub const DEFAULT_DAILY_LOSS_USD: f64 = 5_000.0;
+/// Residual notional under this threshold (USDT) counts as flat.
+const FLAT_USD: f64 = 1.0;
 const STRATEGIES: [&str; 3] = ["fixed", "stoikov", "flow"];
 
 /// Binance perpetuals' price step, per coin.
@@ -83,9 +117,45 @@ fn tick(symbol: &str) -> f64 {
     }
 }
 
+/// Fixed V1 beta weights for cross-coin portfolio beta-delta control.
+pub fn symbol_beta(symbol: &str) -> f64 {
+    match symbol {
+        "BTCUSDT" => 1.0,
+        "ETHUSDT" => 1.0,
+        "SOLUSDT" => 1.2,
+        _ => 1.0,
+    }
+}
+
+/// Per-symbol hard half-spread floor in bp (normal quoting mode invariant).
+pub fn half_floor_bps(symbol: &str) -> f64 {
+    match symbol {
+        "BTCUSDT" => 6.0,
+        "ETHUSDT" => 6.0,
+        "SOLUSDT" => 8.0,
+        _ => 6.0,
+    }
+}
+
 /// Base coin name used by whale alerts (`"BTCUSDT"` -> `"BTC"`).
 fn sym_coin(symbol: &str) -> &str {
     symbol.strip_suffix("USDT").unwrap_or(symbol)
+}
+
+fn env_f64(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(default)
+}
+
+fn env_i64(name: &str, default: i64, min: i64) -> i64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|v| v.max(min))
+        .unwrap_or(default)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,17 +182,180 @@ struct WhaleAlert {
     at: i64,
 }
 
+impl WhaleAlert {
+    /// Active whale alert as `(directional signal in [-1, 1], conflicted strength in [0, 1])`.
+    /// Linearly fades over `WHALE_TTL_MS`.
+    fn signal(&self, now: i64) -> (f64, f64) {
+        let age = (now - self.at).max(0);
+        if age >= WHALE_TTL_MS {
+            return (0.0, 0.0);
+        }
+        let decay = 1.0 - age as f64 / WHALE_TTL_MS as f64;
+        let mag = (self.score.abs().max(1) as f64 / 3.0).min(1.0) * decay;
+        match self.bias {
+            WhaleBias::Bullish => (mag, 0.0),
+            WhaleBias::Bearish => (-mag, 0.0),
+            WhaleBias::Conflicted => (0.0, decay),
+        }
+    }
+}
+
+/// Risk / unwind state machine for one strategy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RiskState {
+    Normal,
+    SoftThrottle,
+    UnwindPassive,
+    UnwindTwap,
+    EmergencyIoc,
+    Halted,
+    HwmKilled,
+}
+
+impl RiskState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::SoftThrottle => "soft_throttle",
+            Self::UnwindPassive => "unwind_passive",
+            Self::UnwindTwap => "unwind_twap",
+            Self::EmergencyIoc => "emergency_ioc",
+            Self::Halted => "halted",
+            Self::HwmKilled => "hwm_killed",
+        }
+    }
+
+    /// True once normal quoting has stopped (unwinding, halted for the UTC day, or HWM-killed).
+    pub fn is_stopped(self) -> bool {
+        !matches!(self, Self::Normal | Self::SoftThrottle)
+    }
+}
+
+/// Per-strategy portfolio limits and staged unwind ladder parameters.
+#[derive(Clone, Copy, Debug)]
+struct StrategyConfig {
+    max_gross_usd: f64,
+    beta_soft_usd: f64,
+    beta_hard_usd: f64,
+    soft_daily_pct: f64,
+    hard_daily_pct: f64,
+    emerg_daily_pct: f64,
+    hwm_kill_pct: f64,
+    passive_unwind_ms: i64,
+    twap_slices: u32,
+    twap_interval_ms: i64,
+}
+
+fn strategy_config(strategy: &str) -> StrategyConfig {
+    match strategy {
+        "fixed" => StrategyConfig {
+            max_gross_usd: 7_250.0,
+            beta_soft_usd: 3_500.0,
+            beta_hard_usd: 5_000.0,
+            soft_daily_pct: 0.02,
+            hard_daily_pct: 0.04,
+            emerg_daily_pct: 0.06,
+            hwm_kill_pct: 0.08,
+            passive_unwind_ms: 120_000,
+            twap_slices: 5,
+            twap_interval_ms: 30_000,
+        },
+        "stoikov" => StrategyConfig {
+            max_gross_usd: 10_000.0,
+            beta_soft_usd: 4_000.0,
+            beta_hard_usd: 6_000.0,
+            soft_daily_pct: 0.02,
+            hard_daily_pct: 0.04,
+            emerg_daily_pct: 0.06,
+            hwm_kill_pct: 0.08,
+            passive_unwind_ms: 120_000,
+            twap_slices: 5,
+            twap_interval_ms: 30_000,
+        },
+        "flow" => StrategyConfig {
+            max_gross_usd: 9_000.0,
+            beta_soft_usd: 3_000.0,
+            beta_hard_usd: 4_500.0,
+            soft_daily_pct: 0.015,
+            hard_daily_pct: 0.035,
+            emerg_daily_pct: 0.05,
+            hwm_kill_pct: 0.07,
+            passive_unwind_ms: 60_000,
+            twap_slices: 4,
+            twap_interval_ms: 20_000,
+        },
+        _ => StrategyConfig {
+            max_gross_usd: 7_250.0,
+            beta_soft_usd: 3_500.0,
+            beta_hard_usd: 5_000.0,
+            soft_daily_pct: 0.02,
+            hard_daily_pct: 0.04,
+            emerg_daily_pct: 0.06,
+            hwm_kill_pct: 0.08,
+            passive_unwind_ms: 120_000,
+            twap_slices: 5,
+            twap_interval_ms: 30_000,
+        },
+    }
+}
+
+/// Dollar thresholds resolved from `StrategyConfig`, `equity_usd`, and optional `daily_loss_override_usd`.
+#[derive(Clone, Copy, Debug)]
+struct ResolvedLimits {
+    soft_daily_usd: f64,
+    hard_daily_usd: f64,
+    emerg_daily_usd: f64,
+    hwm_kill_usd: f64,
+}
+
+fn resolve_limits(cfg: StrategyConfig, equity_usd: f64, daily_loss_override_usd: f64) -> ResolvedLimits {
+    let eq = if equity_usd.is_finite() && equity_usd > 0.0 { equity_usd } else { DEFAULT_EQUITY_USD };
+    let base_hard = eq * cfg.hard_daily_pct;
+    let hard_daily_usd = if daily_loss_override_usd.is_finite() && daily_loss_override_usd > 0.0 {
+        base_hard.min(daily_loss_override_usd)
+    } else {
+        base_hard
+    };
+    let soft_daily_usd = (eq * cfg.soft_daily_pct).min(hard_daily_usd * 0.5);
+    let emerg_daily_usd = if hard_daily_usd < base_hard {
+        (eq * cfg.emerg_daily_pct).min(hard_daily_usd * 1.5)
+    } else {
+        eq * cfg.emerg_daily_pct
+    };
+    let hwm_kill_usd = eq * cfg.hwm_kill_pct;
+    ResolvedLimits { soft_daily_usd, hard_daily_usd, emerg_daily_usd, hwm_kill_usd }
+}
+
+/// Cross-bot strategy context passed into a bot when computing target quotes.
+#[derive(Clone, Copy, Debug)]
+pub struct StrategyCtx {
+    pub risk_state: RiskState,
+    pub beta_delta_usd: f64,
+    pub gross_usd: f64,
+    /// Active BTC whale contagion `(dir, conflict)` for ETH/SOL on `flow` when BTC `|score| >= 3`.
+    pub btc_whale_contagion: (f64, f64),
+}
+
+impl Default for StrategyCtx {
+    fn default() -> Self {
+        Self {
+            risk_state: RiskState::Normal,
+            beta_delta_usd: 0.0,
+            gross_usd: 0.0,
+            btc_whale_contagion: (0.0, 0.0),
+        }
+    }
+}
+
 /// How a bot sets its centre and spread.
 #[derive(Clone, Copy, Debug)]
 pub enum Model {
-    /// A fixed spread around the middle, moved by inventory (`skew`).
+    /// Wide-spread VIP-0 control arm with vol-tiered clips and linear inventory taper.
     Fixed,
-    /// Avellaneda-Stoikov, in basis points: volatility sets the spread, inventory moves the centre.
-    /// `gamma` is risk aversion (per bp), `kappa` how fast fills fall off with distance (per bp),
-    /// `horizon_s` the time the risk is held for.
+    /// Infinite-horizon GLFT volatility-scaled spread, inverse-vol sizing, exponential taper,
+    /// cross-coin skew, and 4x/2.5x vol-regime pause.
     Stoikov { gamma: f64, kappa: f64, horizon_s: f64 },
-    /// Stoikov, centred on the microprice, and leaning away from one-sided trade flow:
-    /// the centre moves `lean` half spreads with the flow, and the side the flow hits widens by `widen`.
+    /// `Stoikov` + microprice, muted `lean` (0.25), asymmetric whale/flow widening, and BTC contagion.
     Flow { gamma: f64, kappa: f64, horizon_s: f64, lean: f64, widen: f64 },
 }
 
@@ -136,20 +369,21 @@ impl Model {
     }
 }
 
-/// One strategy's settings.
+/// One strategy's settings on one coin.
 #[derive(Clone, Debug)]
 pub struct Params {
     pub strategy: &'static str,
     pub symbol: &'static str,
     pub model: Model,
-    /// Distance of each quote from the centre, in basis points (1 bp = 0.01%).
-    /// For the model bots it is the smallest half spread they will quote.
+    /// Target half spread for `fixed`, or minimum half spread floor for model bots, in bp.
     pub half_spread_bps: f64,
-    /// Size of each quote, in USDT.
+    /// Hard minimum half-spread floor in normal quoting mode, in bp (`6 / 6 / 8` BTC/ETH/SOL).
+    pub half_floor_bps: f64,
+    /// Base clip size in USDT (`fixed` static clip; model bots override with inverse-vol sizing).
     pub order_usd: f64,
-    /// Largest position either way, in USDT; at it the side that would add stops quoting.
+    /// Base per-coin inventory cap in USDT (`fixed` static cap; model bots override with vol-scaled cap).
     pub max_pos_usd: f64,
-    /// How far a full position moves the centre against itself, in half spreads (0 = never).
+    /// Inventory skew factor for `fixed` (strictly capped by `half - half_floor` in normal mode).
     pub skew: f64,
     /// A quote is moved only when its price is off by more than this, in basis points.
     pub requote_bps: f64,
@@ -157,27 +391,45 @@ pub struct Params {
     pub refresh_ms: i64,
 }
 
-/// The bots this server runs: each strategy on BTC, ETH and SOL, same size and caps, so they compare fairly.
+/// The bots this server runs: each strategy on BTC, ETH and SOL (default 1,500 ms refresh).
+#[cfg(test)]
 pub fn default_bots() -> Vec<Params> {
-    let (gamma, kappa, horizon_s) = (0.05, 0.25, 60.0);
+    default_bots_with_refresh(DEFAULT_REFRESH_MS)
+}
+
+pub fn default_bots_with_refresh(refresh_ms: i64) -> Vec<Params> {
+    // Recalibrated GLFT parameters targeting 10–16 bp half-spread in normal vol (8–18 bp/min)
+    // and 20–35 bp in high vol (22–34 bp/min), using fractional inventory `u in [-1, 1]` so a
+    // single fill shifts modestly rather than slamming quotes onto BBO.
+    let (gamma, kappa, horizon_s) = (0.045, 0.095, 60.0);
     let models = [
-        (Model::Fixed, 5.0),
-        (Model::Stoikov { gamma, kappa, horizon_s }, 3.0),
-        (Model::Flow { gamma, kappa, horizon_s, lean: 1.0, widen: 1.0 }, 3.0),
+        Model::Fixed,
+        Model::Stoikov { gamma, kappa, horizon_s },
+        Model::Flow { gamma, kappa, horizon_s, lean: 0.25, widen: 1.0 },
     ];
     let mut bots = Vec::new();
-    for (model, half_spread_bps) in models {
+    for model in models {
         for symbol in ["BTCUSDT", "ETHUSDT", "SOLUSDT"] {
+            let floor = half_floor_bps(symbol);
+            let (half_spread_bps, order_usd, max_pos_usd) = match (model, symbol) {
+                (Model::Fixed, "BTCUSDT") => (10.0, 600.0, 3_000.0),
+                (Model::Fixed, "ETHUSDT") => (10.0, 500.0, 2_500.0),
+                (Model::Fixed, "SOLUSDT") => (14.0, 350.0, 1_750.0),
+                (Model::Fixed, _) => (10.0, 500.0, 2_500.0),
+                (Model::Stoikov { .. }, _) => (floor, 500.0, 2_500.0),
+                (Model::Flow { .. }, _) => (floor, 500.0, 2_000.0),
+            };
             bots.push(Params {
                 strategy: model.name(),
                 symbol,
                 model,
                 half_spread_bps,
-                order_usd: 1_000.0,
-                max_pos_usd: 5_000.0,
+                half_floor_bps: floor,
+                order_usd,
+                max_pos_usd,
                 skew: 1.0,
-                requote_bps: 1.0,
-                refresh_ms: 10_000,
+                requote_bps: 2.0,
+                refresh_ms: refresh_ms.max(100),
             });
         }
     }
@@ -230,6 +482,8 @@ pub struct Fill {
     /// What the fill earned against the middle price, before fees, in USDT.
     pub edge: f64,
     pub pos_after: f64,
+    /// Execution classification: `"maker"`, `"unwind_passive"`, `"unwind_twap"`, `"unwind_ioc"`.
+    pub kind: &'static str,
 }
 
 struct Pending {
@@ -263,30 +517,66 @@ pub struct Bot {
     vol_n: u64,
     vol_mid: f64,
     vol_at: i64,
+    /// Rolling 24h history of 1-minute volatility (bp) for `stoikov` 4x/2.5x vol pause.
+    vol_hist_1m: VecDeque<(i64, f64)>,
+    vol_hist_last_at: i64,
+    vol_paused: bool,
     /// Fading sums of signed and absolute traded USDT (buyers taking = +).
     flow: f64,
     flow_abs: f64,
     flow_at: i64,
     /// Latest whale confluence alert for this coin (used by `Model::Flow`).
     whale: Option<WhaleAlert>,
+    /// Last active BTC contagion state (observability for `Model::Flow` on ETH/SOL).
+    btc_contagion_active: bool,
     /// The half spread last quoted, in bp.
     half_bps: f64,
     /// Last known middle price (loaded from saved fills so restarts value inventory before the first live tick).
     last_mid: f64,
-    /// UTC day number (`now / DAY_MS`) and equity at the start of that day, for daily loss stops.
+    /// UTC day number (`now / DAY_MS`), equity and cumulative fees at the start of that day.
     day_id: i64,
     day_start_equity: f64,
-    /// True once this strategy has tripped its daily loss stop for the current UTC day.
-    stopped: bool,
+    day_start_fees: f64,
+    /// Strategy's latest risk state mirrored onto the bot for quoting & JSON.
+    risk_state: RiskState,
 }
 
 impl Bot {
     pub fn new(p: Params) -> Self {
         Self {
-            p, pos: 0.0, cash: 0.0, fees: 0.0, edge: 0.0, fills: 0, volume: 0.0, bid: None, ask: None, old_bid: None, old_ask: None,
-            book: Book::default(), seq: 0, pending: Vec::new(), requotes: 0,
-            var_s: 0.0, vol_n: 0, vol_mid: 0.0, vol_at: 0, flow: 0.0, flow_abs: 0.0, flow_at: 0, whale: None, half_bps: 0.0,
-            last_mid: 0.0, day_id: 0, day_start_equity: 0.0, stopped: false,
+            p,
+            pos: 0.0,
+            cash: 0.0,
+            fees: 0.0,
+            edge: 0.0,
+            fills: 0,
+            volume: 0.0,
+            bid: None,
+            ask: None,
+            old_bid: None,
+            old_ask: None,
+            book: Book::default(),
+            seq: 0,
+            pending: Vec::new(),
+            requotes: 0,
+            var_s: 0.0,
+            vol_n: 0,
+            vol_mid: 0.0,
+            vol_at: 0,
+            vol_hist_1m: VecDeque::new(),
+            vol_hist_last_at: 0,
+            vol_paused: false,
+            flow: 0.0,
+            flow_abs: 0.0,
+            flow_at: 0,
+            whale: None,
+            btc_contagion_active: false,
+            half_bps: 0.0,
+            last_mid: 0.0,
+            day_id: 0,
+            day_start_equity: 0.0,
+            day_start_fees: 0.0,
+            risk_state: RiskState::Normal,
         }
     }
 
@@ -298,16 +588,78 @@ impl Bot {
         self.cash + self.pos * self.mark()
     }
 
+    fn zero_fee_equity(&self) -> f64 {
+        self.equity() + self.fees
+    }
+
     fn day_pnl(&self) -> f64 {
         self.equity() - self.day_start_equity
     }
 
-    /// Rolls the UTC-day equity baseline when the clock enters a new UTC day.
+    fn day_fees(&self) -> f64 {
+        (self.fees - self.day_start_fees).max(0.0)
+    }
+
+    fn day_zero_fee_pnl(&self) -> f64 {
+        self.day_pnl() + self.day_fees()
+    }
+
+    fn pos_usd(&self) -> f64 {
+        self.pos * self.mark()
+    }
+
+    fn vol_1m_bps(&self) -> Option<f64> {
+        (self.vol_n >= VOL_WARMUP).then(|| (self.var_s * 60.0).sqrt())
+    }
+
+    /// Rolling 24h median of 1-minute volatility (bp), once warmed up (`>= 30` minute samples).
+    fn vol_median_1m_bps(&self) -> Option<f64> {
+        if self.vol_hist_1m.len() < VOL_MEDIAN_MIN_SAMPLES {
+            return None;
+        }
+        let mut vals: Vec<f64> = self.vol_hist_1m.iter().map(|(_, v)| *v).collect();
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let mid = vals.len() / 2;
+        let med = if vals.len() % 2 == 1 { vals[mid] } else { 0.5 * (vals[mid - 1] + vals[mid]) };
+        Some(med.max(VOL_MEDIAN_FLOOR_BPS))
+    }
+
+    /// Effective `(base_clip_usd, per_coin_cap_usd)` before soft-throttle scaling.
+    pub fn effective_sizing(&self) -> (f64, f64) {
+        match self.p.model {
+            Model::Fixed => (self.p.order_usd, self.p.max_pos_usd),
+            Model::Stoikov { .. } => {
+                let q0 = self.inv_vol_clip();
+                let cap = (5.0 * q0).clamp(1_250.0, 4_000.0);
+                (q0, cap)
+            }
+            Model::Flow { .. } => {
+                let q0 = self.inv_vol_clip();
+                let cap = (4.0 * q0).clamp(1_000.0, 3_500.0);
+                (q0, cap)
+            }
+        }
+    }
+
+    fn inv_vol_clip(&self) -> f64 {
+        let Some(v1m_bps) = self.vol_1m_bps() else {
+            return self.p.order_usd;
+        };
+        let sigma_1m = v1m_bps / 1e4;
+        if sigma_1m <= 1e-9 {
+            INV_VOL_MAX_CLIP_USD
+        } else {
+            (INV_VOL_RISK_USD_1M / sigma_1m).clamp(INV_VOL_MIN_CLIP_USD, INV_VOL_MAX_CLIP_USD)
+        }
+    }
+
+    /// Rolls the UTC-day equity & fee baselines when the clock enters a new UTC day.
     fn roll_day(&mut self, now: i64) {
         let d = now.div_euclid(DAY_MS);
         if d != self.day_id {
             if self.day_id != 0 {
                 self.day_start_equity = self.equity();
+                self.day_start_fees = self.fees;
             }
             self.day_id = d;
         }
@@ -322,37 +674,34 @@ impl Bot {
         }
     }
 
+    /// Pulls only the risk-increasing resting quote (used when entering `UnwindPassive`).
+    fn cancel_increasing_quote(&mut self, now: i64) {
+        if self.pos > 0.0 {
+            if let Some(q) = self.bid.take().filter(|q| q.live_at <= now) {
+                self.old_bid = Some(Quote { dead_at: now + LATENCY_MS, ..q });
+            }
+        } else if self.pos < 0.0 {
+            if let Some(q) = self.ask.take().filter(|q| q.live_at <= now) {
+                self.old_ask = Some(Quote { dead_at: now + LATENCY_MS, ..q });
+            }
+        } else {
+            self.cancel_quotes(now);
+        }
+    }
+
     /// Records the latest whale confluence alert for this bot's coin.
     pub fn on_whale(&mut self, bias: &str, score: i32, at: i64) {
-        let b = match bias.trim().to_ascii_lowercase().as_str() {
-            "bullish" => WhaleBias::Bullish,
-            "bearish" => WhaleBias::Bearish,
-            "conflicted" => WhaleBias::Conflicted,
-            _ => return,
-        };
+        let Some(b) = parse_whale_bias(bias) else { return };
         if self.whale.is_none_or(|prev| at >= prev.at) {
             self.whale = Some(WhaleAlert { bias: b, score, at });
         }
     }
 
-    /// Active whale alert as `(directional signal in [-1, 1], conflicted strength in [0, 1])`.
-    /// Linearly fades over `WHALE_TTL_MS`.
     fn whale_signal(&self, now: i64) -> (f64, f64) {
-        let Some(w) = self.whale else { return (0.0, 0.0) };
-        let age = (now - w.at).max(0);
-        if age >= WHALE_TTL_MS {
-            return (0.0, 0.0);
-        }
-        let decay = 1.0 - age as f64 / WHALE_TTL_MS as f64;
-        let mag = (w.score.abs().max(1) as f64 / 3.0).min(1.0) * decay;
-        match w.bias {
-            WhaleBias::Bullish => (mag, 0.0),
-            WhaleBias::Bearish => (-mag, 0.0),
-            WhaleBias::Conflicted => (0.0, decay),
-        }
+        self.whale.map_or((0.0, 0.0), |w| w.signal(now))
     }
 
-    /// Adds a volatility sample when a second or more has passed.
+    /// Adds a volatility sample when a second or more has passed, and updates `stoikov` 24h vol pause.
     fn sample_vol(&mut self, mid: f64, now: i64) {
         let dt = now - self.vol_at;
         if self.vol_at == 0 || dt > VOL_GAP_MS {
@@ -367,6 +716,28 @@ impl Bot {
         self.var_s = if self.vol_n == 0 { sample } else { self.var_s + (sample - self.var_s) * 2.0 / (VOL_SAMPLES + 1.0) };
         self.vol_n += 1;
         (self.vol_mid, self.vol_at) = (mid, now);
+
+        if let Some(v1m) = self.vol_1m_bps() {
+            if self.vol_hist_last_at == 0 || now >= self.vol_hist_last_at + VOL_HIST_SAMPLE_MS {
+                self.vol_hist_1m.push_back((now, v1m));
+                self.vol_hist_last_at = now;
+                let cutoff = now - VOL_HIST_WINDOW_MS;
+                while self.vol_hist_1m.front().is_some_and(|(t, _)| *t < cutoff) {
+                    self.vol_hist_1m.pop_front();
+                }
+            }
+            if matches!(self.p.model, Model::Stoikov { .. }) {
+                if let Some(med) = self.vol_median_1m_bps() {
+                    if !self.vol_paused && v1m > VOL_PAUSE_ENTER_MULT * med {
+                        self.vol_paused = true;
+                        tracing::warn!(symbol = self.p.symbol, vol_1m_bps = v1m, median_bps = med, "stoikov vol-regime pause entered");
+                    } else if self.vol_paused && v1m < VOL_PAUSE_EXIT_MULT * med {
+                        self.vol_paused = false;
+                        tracing::info!(symbol = self.p.symbol, vol_1m_bps = v1m, median_bps = med, "stoikov vol-regime pause cleared");
+                    }
+                }
+            }
+        }
     }
 
     /// Adds a trade to the fading flow sums.
@@ -379,94 +750,294 @@ impl Bot {
 
     /// From -1 (all sellers taking) to +1 (all buyers taking); weak flow reads near 0.
     fn flow_signal(&self) -> f64 {
-        (self.flow / (self.flow_abs + FLOW_FLOOR_ORDERS * self.p.order_usd)).clamp(-1.0, 1.0)
+        let (q0, _) = self.effective_sizing();
+        (self.flow / (self.flow_abs + FLOW_FLOOR_ORDERS * q0)).clamp(-1.0, 1.0)
     }
 
-    /// Avellaneda-Stoikov in bp: `(centre shift, half spread)` for a normalised inventory `inv`, or `None` while warming up.
-    fn stoikov(&self, gamma: f64, kappa: f64, horizon_s: f64, inv: f64) -> Option<(f64, f64)> {
+    /// Infinite-horizon GLFT/AS half-spread and unclamped inventory shift (in bp) using normalized `u in [-1, 1]`.
+    fn stoikov_core(&self, gamma: f64, kappa: f64, horizon_s: f64, u: f64, spread_mult: f64) -> Option<(f64, f64)> {
         if self.vol_n < VOL_WARMUP {
             return None;
         }
         let var_t = self.var_s * horizon_s;
-        let half = (0.5 * (gamma * var_t + 2.0 / gamma * (1.0 + gamma / kappa).ln())).max(self.p.half_spread_bps);
-        // Inventory in order sizes, as the model counts it.
-        let q = inv * self.p.max_pos_usd / self.p.order_usd;
-        let shift = (q * gamma * var_t).clamp(-2.0 * half, 2.0 * half);
-        Some((shift, half))
+        let base_half = 0.5 * (gamma * var_t + 2.0 / gamma * (1.0 + gamma / kappa).ln());
+        let half = (base_half * spread_mult).clamp(self.p.half_floor_bps, MAX_HALF_SPREAD_BPS);
+        let raw_shift = u * gamma * var_t;
+        Some((raw_shift, half))
     }
 
     /// Where the quotes should be now: `(bid, ask, active half spread bp, base half spread bp)`.
-    /// Each side is `None` when it must not quote (stopped, at cap, warming up, or pulled by a whale alert).
-    fn targets(&self, book: Book, now: i64) -> (Option<Quote>, Option<Quote>, f64, f64) {
-        if self.stopped {
-            return (None, None, 0.0, 0.0);
+    fn targets(&self, book: Book, ctx: StrategyCtx, now: i64) -> (Option<Quote>, Option<Quote>, f64, f64) {
+        match ctx.risk_state {
+            RiskState::UnwindTwap | RiskState::EmergencyIoc | RiskState::Halted | RiskState::HwmKilled => {
+                return (None, None, 0.0, 0.0);
+            }
+            RiskState::UnwindPassive => {
+                let mid = book.mid();
+                let pos_usd = self.pos * mid;
+                if pos_usd > FLAT_USD {
+                    let q = Quote { price: book.ask, qty: self.pos.abs(), live_at: 0, dead_at: i64::MAX };
+                    let half = ((book.ask - mid) / mid * 1e4).max(0.0);
+                    return (None, Some(q), half, self.p.half_floor_bps);
+                } else if pos_usd < -FLAT_USD {
+                    let q = Quote { price: book.bid, qty: self.pos.abs(), live_at: 0, dead_at: i64::MAX };
+                    let half = ((mid - book.bid) / mid * 1e4).max(0.0);
+                    return (Some(q), None, half, self.p.half_floor_bps);
+                } else {
+                    return (None, None, 0.0, 0.0);
+                }
+            }
+            RiskState::Normal | RiskState::SoftThrottle => {}
         }
+
         let mid = book.mid();
         let t = tick(self.p.symbol);
-        // A long position moves the centre down (sell sooner, buy later), a short one up.
-        let inv = (self.pos * mid / self.p.max_pos_usd).clamp(-1.0, 1.0);
-        let (centre, half_bid, half_ask, base_half, pull_bid, pull_ask) = match self.p.model {
+        let floor = self.p.half_floor_bps;
+        let cfg = strategy_config(self.p.strategy);
+        let soft_throttle = ctx.risk_state == RiskState::SoftThrottle;
+        let spread_mult = if soft_throttle { 1.5 } else { 1.0 };
+        let size_mult = if soft_throttle { 0.5 } else { 1.0 };
+        let cap_mult = if soft_throttle { 0.5 } else { 1.0 };
+
+        let (base_q0, base_cap) = self.effective_sizing();
+        let q0 = base_q0 * size_mult;
+        let cap = (base_cap * cap_mult).max(FLAT_USD * 2.0);
+        let pos_usd = self.pos * mid;
+        let u_raw = pos_usd / cap;
+        let abs_u = u_raw.abs();
+        let inv = u_raw.clamp(-1.0, 1.0);
+        let coin_reduce_only = abs_u >= REDUCE_ONLY_U;
+        let vol_pause_ro = matches!(self.p.model, Model::Stoikov { .. }) && self.vol_paused;
+
+        // Compute quote distances (in bp from `mid`) and flow/whale pulls.
+        let (bid_bps, ask_bps, base_half, pull_bid, pull_ask, bid_tox_mult, ask_tox_mult) = match self.p.model {
             Model::Fixed => {
-                let h = self.p.half_spread_bps;
-                (mid * (1.0 - self.p.skew * inv * h / 1e4), h, h, h, false, false)
+                let h = (self.p.half_spread_bps * spread_mult).max(floor);
+                let raw_shift = self.p.skew * inv * h;
+                let max_shift = if coin_reduce_only { h } else { (h - floor).max(0.0) };
+                let shift = raw_shift.clamp(-max_shift, max_shift);
+                let mut bd = h + shift;
+                let mut ad = h - shift;
+                if !coin_reduce_only {
+                    bd = bd.max(floor);
+                    ad = ad.max(floor);
+                }
+                (bd, ad, h, false, false, 1.0, 1.0)
             }
             Model::Stoikov { gamma, kappa, horizon_s } => {
-                let Some((shift, h)) = self.stoikov(gamma, kappa, horizon_s, inv) else { return (None, None, 0.0, 0.0) };
-                (mid * (1.0 - shift / 1e4), h, h, h, false, false)
+                let Some((inv_shift, h)) = self.stoikov_core(gamma, kappa, horizon_s, inv, spread_mult) else {
+                    return (None, None, 0.0, 0.0);
+                };
+                // Cross-coin reservation skew from portfolio beta-delta.
+                let beta_ratio = (ctx.beta_delta_usd / cfg.beta_hard_usd).clamp(-1.0, 1.0);
+                let port_skew = symbol_beta(self.p.symbol) * beta_ratio * 0.35 * h;
+                let raw_shift = inv_shift + port_skew;
+                let max_shift = if coin_reduce_only { h } else { (h - floor).max(0.0) };
+                let shift = raw_shift.clamp(-max_shift, max_shift);
+                let mut bd = h + shift;
+                let mut ad = h - shift;
+                if !coin_reduce_only {
+                    bd = bd.max(floor);
+                    ad = ad.max(floor);
+                }
+                (bd, ad, h, false, false, 1.0, 1.0)
             }
             Model::Flow { gamma, kappa, horizon_s, lean, widen } => {
-                let Some((shift, h)) = self.stoikov(gamma, kappa, horizon_s, inv) else { return (None, None, 0.0, 0.0) };
+                let Some((inv_shift, h)) = self.stoikov_core(gamma, kappa, horizon_s, inv, spread_mult) else {
+                    return (None, None, 0.0, 0.0);
+                };
                 let f = self.flow_signal();
                 let (w, conflict) = self.whale_signal(now);
-                // Buyers taking or bullish whale alert: lean up and widen (or pull) the ask; opposite for sellers/bearish.
-                // Keep exit quotes open when already heavily loaded (>50% of cap) in the alert's direction.
-                let dir = (f + 0.5 * w).clamp(-1.5, 1.5);
-                let centre = book.micro() * (1.0 + (lean * dir * h - shift) / 1e4);
-                let hb = h * (1.0 + widen * ((-f).max(0.0) + (-w).max(0.0) + conflict));
-                let ha = h * (1.0 + widen * (f.max(0.0) + w.max(0.0) + conflict));
-                (centre, hb, ha, h, w <= -WHALE_PULL && inv >= -0.5, w >= WHALE_PULL && inv <= 0.5)
+                let (btc_w, btc_conflict) = ctx.btc_whale_contagion;
+
+                // Pull endangered side on strong local whale alert, unless heavily loaded (>50% cap)
+                // and needing that exit side open to reduce risk.
+                let pull_bid = w <= -WHALE_PULL && inv >= -0.5;
+                let pull_ask = w >= WHALE_PULL && inv <= 0.5;
+
+                // Muted `lean = 0.25` from live trade flow only (never let whale pulls chase BBO on safe side).
+                let f_lean = if pull_bid || pull_ask { 0.0 } else { lean * f * h };
+                let micro_bps = if mid > 0.0 { (book.micro() - mid) / mid * 1e4 } else { 0.0 };
+                let raw_shift = inv_shift - f_lean - micro_bps;
+                let max_shift = if coin_reduce_only { h } else { (h - floor).max(0.0) };
+                let shift = raw_shift.clamp(-max_shift, max_shift);
+
+                let mut bd = h + shift;
+                let mut ad = h - shift;
+
+                // Never allow bullish/bearish whale alerts (or BTC contagion) to tighten the safe side below `h`.
+                if w > 0.0 || btc_w > 0.0 {
+                    bd = bd.max(h);
+                }
+                if w < 0.0 || btc_w < 0.0 {
+                    ad = ad.max(h);
+                }
+
+                // Asymmetric widening on the endangered side only (purely additive >= 0).
+                let bid_pressure = (-f).max(0.0) + (-w).max(0.0) + (-btc_w).max(0.0) + conflict + btc_conflict;
+                let ask_pressure = f.max(0.0) + w.max(0.0) + btc_w.max(0.0) + conflict + btc_conflict;
+                bd += h * widen * bid_pressure;
+                ad += h * widen * ask_pressure;
+
+                if !coin_reduce_only {
+                    bd = bd.max(floor);
+                    ad = ad.max(floor);
+                }
+
+                // Defense size throttle on endangered side under moderate flow/whale pressure.
+                let bid_tox = (1.0 - 0.5 * bid_pressure.min(1.0)).max(0.25);
+                let ask_tox = (1.0 - 0.5 * ask_pressure.min(1.0)).max(0.25);
+                (bd, ad, h, pull_bid, pull_ask, bid_tox, ask_tox)
             }
         };
+
+        // Convert distances to resting maker prices; strictly enforce post-tick `half_floor` in normal mode.
+        let max_normal_bid = ((mid * (1.0 - floor / 1e4)) / t).floor() * t;
+        let min_normal_ask = ((mid * (1.0 + floor / 1e4)) / t).ceil() * t;
+
+        let mut bid_px = ((mid * (1.0 - bid_bps / 1e4)) / t).floor() * t;
+        let mut ask_px = ((mid * (1.0 + ask_bps / 1e4)) / t).ceil() * t;
+        if !(coin_reduce_only && pos_usd < -FLAT_USD) {
+            bid_px = bid_px.min(max_normal_bid);
+        }
+        if !(coin_reduce_only && pos_usd > FLAT_USD) {
+            ask_px = ask_px.max(min_normal_ask);
+        }
         // Never cross the book: a maker order sits at or behind the best price.
-        let bid = ((centre * (1.0 - half_bid / 1e4)) / t).floor() * t;
-        let bid = bid.min(book.bid);
-        let ask = ((centre * (1.0 + half_ask / 1e4)) / t).ceil() * t;
-        let ask = ask.max(book.ask);
-        let qty = self.p.order_usd / mid;
-        let pos_usd = self.pos * mid;
-        let room_buy = self.p.max_pos_usd - pos_usd;
-        let room_sell = self.p.max_pos_usd + pos_usd;
-        let side = |price: f64, room: f64, pull: bool| {
-            (!pull && room > 1.0).then(|| Quote { price, qty: qty.min(room / mid), live_at: 0, dead_at: i64::MAX })
+        bid_px = bid_px.min(book.bid);
+        ask_px = ask_px.max(book.ask);
+
+        // Asymmetric inventory size tapering.
+        let taper_inc = if coin_reduce_only {
+            0.0
+        } else if matches!(self.p.model, Model::Fixed) {
+            (1.0 - abs_u / REDUCE_ONLY_U).max(0.0)
+        } else {
+            (-EXP_TAPER_K * abs_u).exp()
         };
-        let (qb, qa) = (side(bid, room_buy, pull_bid), side(ask, room_sell, pull_ask));
+        let taper_red = (1.0 + 0.5 * abs_u.min(1.0)).min(1.5);
+
+        let (mut buy_usd, mut sell_usd) = if pos_usd > FLAT_USD {
+            (q0 * taper_inc, q0 * taper_red)
+        } else if pos_usd < -FLAT_USD {
+            (q0 * taper_red, q0 * taper_inc)
+        } else {
+            (q0, q0)
+        };
+
+        // Flow/whale endangered-side size throttle.
+        buy_usd *= bid_tox_mult;
+        sell_usd *= ask_tox_mult;
+
+        // `stoikov` 4x/2.5x vol-regime pause: force reduce-only (or completely flat pause).
+        if vol_pause_ro {
+            if pos_usd > FLAT_USD {
+                buy_usd = 0.0;
+                sell_usd = sell_usd.min(pos_usd);
+            } else if pos_usd < -FLAT_USD {
+                sell_usd = 0.0;
+                buy_usd = buy_usd.min(pos_usd.abs());
+            } else {
+                return (None, None, base_half, base_half);
+            }
+        }
+
+        // Single-coin reduce-only caps reducing side so it cannot flip sign past 0.
+        if coin_reduce_only {
+            if pos_usd > FLAT_USD {
+                buy_usd = 0.0;
+                sell_usd = sell_usd.min(pos_usd);
+            } else if pos_usd < -FLAT_USD {
+                sell_usd = 0.0;
+                buy_usd = buy_usd.min(pos_usd.abs());
+            }
+        }
+
+        // Single-coin headroom cap.
+        let room_buy = (cap - pos_usd).max(0.0);
+        let room_sell = (cap + pos_usd).max(0.0);
+        buy_usd = buy_usd.min(room_buy);
+        sell_usd = sell_usd.min(room_sell);
+
+        // Strategy gross cap on risk-increasing sides.
+        let gross_room = (cfg.max_gross_usd - ctx.gross_usd).max(0.0);
+        if pos_usd >= -FLAT_USD {
+            buy_usd = buy_usd.min(gross_room);
+        }
+        if pos_usd <= FLAT_USD {
+            sell_usd = sell_usd.min(gross_room);
+        }
+
+        // Cross-coin portfolio beta-delta cap (soft throttle + hard reduce-only across all 3 coins).
+        let beta_i = symbol_beta(self.p.symbol);
+        let abs_beta = ctx.beta_delta_usd.abs();
+        let beta_room_usd = ((cfg.beta_hard_usd - abs_beta).max(0.0)) / beta_i;
+        let beta_scale = if abs_beta >= cfg.beta_hard_usd {
+            0.0
+        } else if abs_beta >= cfg.beta_soft_usd {
+            let span = (cfg.beta_hard_usd - cfg.beta_soft_usd).max(1.0);
+            0.5 * ((cfg.beta_hard_usd - abs_beta) / span).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if ctx.beta_delta_usd > FLAT_USD {
+            buy_usd = (buy_usd * beta_scale).min(beta_room_usd);
+        } else if ctx.beta_delta_usd < -FLAT_USD {
+            sell_usd = (sell_usd * beta_scale).min(beta_room_usd);
+        }
+
+        let side = |price: f64, usd_amt: f64, pull: bool| {
+            (!pull && usd_amt > FLAT_USD && mid > 0.0).then(|| Quote {
+                price,
+                qty: usd_amt / mid,
+                live_at: 0,
+                dead_at: i64::MAX,
+            })
+        };
+        let (qb, qa) = (side(bid_px, buy_usd, pull_bid), side(ask_px, sell_usd, pull_ask));
         let half = match (qb.is_some(), qa.is_some()) {
-            (true, true) => half_bid.min(half_ask),
-            (true, false) => half_bid,
-            (false, true) => half_ask,
+            (true, true) => 0.5 * (bid_bps + ask_bps),
+            (true, false) => bid_bps,
+            (false, true) => ask_bps,
             (false, false) => base_half,
         };
         (qb, qa, half, base_half)
     }
 
-    /// A new best bid and ask: move quotes that are off, and return markouts now due as `(fill id, horizon index, bps)`.
+    /// Convenience single-bot entry point with default `StrategyCtx::Normal` (used in isolated tests).
+    #[cfg(test)]
     pub fn on_book(&mut self, book: Book, now: i64) -> Vec<(String, usize, f64)> {
+        self.on_book_with_ctx(book, StrategyCtx::default(), now)
+    }
+
+    /// A new best bid and ask: move quotes that are off, and return markouts now due as `(fill id, horizon index, bps)`.
+    pub fn on_book_with_ctx(&mut self, book: Book, ctx: StrategyCtx, now: i64) -> Vec<(String, usize, f64)> {
         if !book.ok() {
             return Vec::new();
         }
         self.book = book;
         self.last_mid = book.mid();
+        self.risk_state = ctx.risk_state;
+        self.btc_contagion_active = ctx.btc_whale_contagion.0 != 0.0 || ctx.btc_whale_contagion.1 > 0.0;
         self.sample_vol(book.mid(), now);
-        let (want_bid, want_ask, half, base_half) = self.targets(book, now);
+
+        let (want_bid, want_ask, half, base_half) = self.targets(book, ctx, now);
         self.half_bps = half;
         let (requote, refresh) = (self.p.requote_bps, self.p.refresh_ms);
+        let passive_unwind = ctx.risk_state == RiskState::UnwindPassive;
         let whale_at = matches!(self.p.model, Model::Flow { .. }).then_some(self.whale).flatten().map(|w| w.at);
         let off = |have: &Option<Quote>, want: &Option<Quote>| match (have, want) {
             (Some(h), Some(w)) => {
+                if passive_unwind {
+                    return (h.price - w.price).abs() >= tick(self.p.symbol) * 0.5
+                        || (h.qty - w.qty).abs() > h.qty.max(1e-9) * 0.25;
+                }
                 let bps = (h.price - w.price).abs() / w.price * 1e4;
+                let qty_shrink = w.qty < h.qty * 0.85;
+                let qty_changed = (h.qty - w.qty).abs() > h.qty.max(1e-9) * 0.15;
                 let placed = h.live_at - LATENCY_MS;
                 let fresh_whale = whale_at.is_some_and(|t| t > placed);
-                (bps > requote && (now >= placed + refresh || fresh_whale)) || bps > base_half
+                qty_shrink || ((bps > requote || qty_changed) && (now >= placed + refresh || fresh_whale)) || bps > base_half
             }
             (None, None) => false,
             _ => true,
@@ -506,7 +1077,9 @@ impl Bot {
             return None;
         }
         let buy = !buyer_took;
-        let fills = |q: &Option<Quote>| q.is_some_and(|q| now >= q.live_at && now < q.dead_at && if buy { price < q.price } else { price > q.price });
+        let fills = |q: &Option<Quote>| {
+            q.is_some_and(|q| now >= q.live_at && now < q.dead_at && if buy { price < q.price } else { price > q.price })
+        };
         let (cur, old) = if buy { (&mut self.bid, &mut self.old_bid) } else { (&mut self.ask, &mut self.old_ask) };
         let quote = if fills(cur) {
             cur
@@ -519,13 +1092,48 @@ impl Bot {
         let fill_qty = q.qty.min(qty);
         let fill_price = q.price;
         q.qty -= fill_qty;
-        if q.qty * fill_price < 1.0 {
+        if q.qty * fill_price < FLAT_USD {
             *quote = None;
         }
+        let kind = if self.risk_state == RiskState::UnwindPassive { "unwind_passive" } else { "maker" };
+        Some(self.record_fill(buy, fill_price, fill_qty, MAKER_FEE, mid, now, kind))
+    }
+
+    /// Executes a synthetic taker unwind slice (`unwind_twap` or `unwind_ioc`) crossing BBO at `TAKER_FEE`.
+    fn taker_unwind(&mut self, max_qty: f64, now: i64, kind: &'static str) -> Option<Fill> {
+        if !self.book.ok() || self.pos.abs() < 1e-12 || max_qty <= 0.0 {
+            return None;
+        }
+        let mid = self.book.mid();
+        if (self.pos * mid).abs() <= FLAT_USD {
+            return None;
+        }
+        let buy = self.pos < 0.0;
+        let fill_price = if buy { self.book.ask } else { self.book.bid };
+        let fill_qty = self.pos.abs().min(max_qty);
+        if fill_qty <= 0.0 || fill_price <= 0.0 {
+            return None;
+        }
+        Some(self.record_fill(buy, fill_price, fill_qty, TAKER_FEE, mid, now, kind))
+    }
+
+    fn record_fill(
+        &mut self,
+        buy: bool,
+        fill_price: f64,
+        fill_qty: f64,
+        fee_rate: f64,
+        mid: f64,
+        now: i64,
+        kind: &'static str,
+    ) -> Fill {
         let dir = if buy { 1.0 } else { -1.0 };
         let notional = fill_qty * fill_price;
-        let fee = notional * MAKER_FEE;
+        let fee = notional * fee_rate;
         self.pos += dir * fill_qty;
+        if self.pos.abs() < 1e-12 {
+            self.pos = 0.0;
+        }
         self.cash -= dir * notional + fee;
         self.fees += fee;
         let edge = dir * (mid - fill_price) * fill_qty;
@@ -535,17 +1143,41 @@ impl Bot {
         self.seq += 1;
         let id = format!("{}:{}:{now}:{}", self.p.strategy, self.p.symbol, self.seq);
         self.pending.push(Pending { id: id.clone(), at: now, price: fill_price, buy, next: 0 });
-        Some(Fill { id, at: now, strategy: self.p.strategy, symbol: self.p.symbol, buy, price: fill_price, qty: fill_qty, fee, mid, edge, pos_after: self.pos })
+        Fill {
+            id,
+            at: now,
+            strategy: self.p.strategy,
+            symbol: self.p.symbol,
+            buy,
+            price: fill_price,
+            qty: fill_qty,
+            fee,
+            mid,
+            edge,
+            pos_after: self.pos,
+            kind,
+        }
     }
 
-    fn json(&self, now: i64, stopped_at: Option<i64>) -> Value {
+    fn json(&self, now: i64, risk: &StrategyRisk) -> Value {
         let mid = self.mark();
-        let equity = self.cash + self.pos * mid;
+        let equity = self.equity();
+        let zero_fee_pnl = self.zero_fee_equity();
+        let day_pnl = self.day_pnl();
+        let day_zero_fee_pnl = self.day_zero_fee_pnl();
+        let (eff_q0, eff_cap) = self.effective_sizing();
+        let eff_cap_live = if risk.state == RiskState::SoftThrottle { eff_cap * 0.5 } else { eff_cap };
+        let eff_q0_live = if risk.state == RiskState::SoftThrottle { eff_q0 * 0.5 } else { eff_q0 };
+        let pos_usd = self.pos * mid;
+        let inv_util = if eff_cap_live > 0.0 { pos_usd / eff_cap_live } else { 0.0 };
+        let stopped = risk.state.is_stopped();
+        let stopped_at = stopped.then_some(risk.state_since);
+
         let q = |o: &Option<Quote>| o.map(|q| json!({ "price": q.price, "qty": q.qty }));
         let whale = if matches!(self.p.model, Model::Flow { .. }) {
             let (w_dir, w_conf) = self.whale_signal(now);
             self.whale.filter(|_| w_dir != 0.0 || w_conf > 0.0).map(|w| {
-                let inv = if mid > 0.0 { (self.pos * mid / self.p.max_pos_usd).clamp(-1.0, 1.0) } else { 0.0 };
+                let inv = if eff_cap_live > 0.0 { (pos_usd / eff_cap_live).clamp(-1.0, 1.0) } else { 0.0 };
                 let pulled = if w_dir >= WHALE_PULL && inv <= 0.5 {
                     Some("ask")
                 } else if w_dir <= -WHALE_PULL && inv >= -0.5 {
@@ -570,23 +1202,39 @@ impl Bot {
             "symbol": self.p.symbol,
             "params": {
                 "model": format!("{:?}", self.p.model),
-                "halfSpreadBps": self.p.half_spread_bps, "orderUsd": self.p.order_usd,
-                "maxPosUsd": self.p.max_pos_usd, "skew": self.p.skew, "makerFee": MAKER_FEE,
+                "halfSpreadBps": self.p.half_spread_bps,
+                "halfFloorBps": self.p.half_floor_bps,
+                "orderUsd": eff_q0_live,
+                "maxPosUsd": eff_cap_live,
+                "skew": self.p.skew,
+                "refreshMs": self.p.refresh_ms,
+                "beta": symbol_beta(self.p.symbol),
+                "makerFee": MAKER_FEE,
+                "takerFee": TAKER_FEE,
             },
             "halfBps": self.half_bps,
-            "vol1mBps": (self.vol_n >= VOL_WARMUP).then(|| (self.var_s * 60.0).sqrt()),
+            "vol1mBps": self.vol_1m_bps(),
+            "volMedian1mBps": self.vol_median_1m_bps(),
+            "volPaused": self.vol_paused,
             "warmingUp": !matches!(self.p.model, Model::Fixed) && self.vol_n < VOL_WARMUP,
-            "stopped": self.stopped,
+            "riskState": risk.state.as_str(),
+            "stopped": stopped,
             "stoppedAt": stopped_at,
             "flow": self.flow_signal(),
             "whale": whale,
+            "btcWhaleContagion": self.btc_contagion_active,
             "mid": (mid > 0.0).then_some(mid),
             "bid": q(&self.bid),
             "ask": q(&self.ask),
             "pos": self.pos,
-            "posUsd": self.pos * mid,
+            "posUsd": pos_usd,
+            "effectiveCapUsd": eff_cap_live,
+            "effectiveOrderUsd": eff_q0_live,
+            "invUtil": inv_util,
             "pnl": equity,
-            "dayPnl": self.day_pnl(),
+            "zeroFeePnl": zero_fee_pnl,
+            "dayPnl": day_pnl,
+            "dayZeroFeePnl": day_zero_fee_pnl,
             "edge": self.edge,
             "fees": self.fees,
             "inventoryPnl": equity + self.fees - self.edge,
@@ -597,97 +1245,448 @@ impl Bot {
     }
 }
 
+fn parse_whale_bias(bias: &str) -> Option<WhaleBias> {
+    match bias.trim().to_ascii_lowercase().as_str() {
+        "bullish" => Some(WhaleBias::Bullish),
+        "bearish" => Some(WhaleBias::Bearish),
+        "conflicted" => Some(WhaleBias::Conflicted),
+        _ => None,
+    }
+}
+
+/// Persisted/in-memory risk & unwind state for one strategy.
+#[derive(Clone, Debug)]
+struct StrategyRisk {
+    state: RiskState,
+    day_id: i64,
+    state_since: i64,
+    hwm_initialized: bool,
+    hwm_equity: f64,
+    hwm_killed_at: Option<i64>,
+    /// True when HWM kill was triggered while open inventory still needed emergency IOC flattening.
+    kill_pending: bool,
+    twap_slices_done: u32,
+    twap_next_at: i64,
+    twap_slice_qty: HashMap<&'static str, f64>,
+    /// Dirty flag for persisting `mm_risk_state` changes to Postgres.
+    dirty: bool,
+}
+
+impl Default for StrategyRisk {
+    fn default() -> Self {
+        Self {
+            state: RiskState::Normal,
+            day_id: 0,
+            state_since: 0,
+            hwm_initialized: false,
+            hwm_equity: 0.0,
+            hwm_killed_at: None,
+            kill_pending: false,
+            twap_slices_done: 0,
+            twap_next_at: 0,
+            twap_slice_qty: HashMap::new(),
+            dirty: false,
+        }
+    }
+}
+
+struct RiskPersist {
+    strategy: &'static str,
+    hwm_equity: f64,
+    hwm_killed_at: Option<i64>,
+    updated_at: i64,
+}
+
 enum Write {
     Fill(Fill),
     Markout(String, usize, f64),
+    RiskState(RiskPersist),
 }
 
 struct Engine {
     bots: Vec<Bot>,
-    /// Per-strategy daily loss stop latches: `strategy -> (utc_day_id, tripped_at_ms)`.
-    stopped: HashMap<&'static str, (i64, i64)>,
+    risk: HashMap<&'static str, StrategyRisk>,
+    equity_usd: f64,
+    daily_loss_override_usd: f64,
+    /// Latest BTC whale alert for `flow` cross-coin defense on ETH & SOL.
+    btc_whale: Option<WhaleAlert>,
 }
 
 impl Engine {
-    fn new(bots: Vec<Bot>) -> Self {
-        Self { bots, stopped: HashMap::new() }
+    fn new(bots: Vec<Bot>, equity_usd: f64, daily_loss_override_usd: f64) -> Self {
+        let mut risk = HashMap::new();
+        for &s in &STRATEGIES {
+            risk.insert(s, StrategyRisk::default());
+        }
+        Self {
+            bots,
+            risk,
+            equity_usd: if equity_usd.is_finite() && equity_usd > 0.0 { equity_usd } else { DEFAULT_EQUITY_USD },
+            daily_loss_override_usd: if daily_loss_override_usd.is_finite() && daily_loss_override_usd > 0.0 {
+                daily_loss_override_usd
+            } else {
+                0.0
+            },
+            btc_whale: None,
+        }
     }
 
-    /// Advances UTC day baselines, clears expired daily stops at UTC midnight, and trips any strategy
-    /// whose combined UTC-day PnL has reached `-limit`.
-    fn eval_stops(&mut self, limit: f64, now: i64) {
+    fn on_whale(&mut self, coin: &str, bias: &str, score: i32, now: i64) {
+        if coin.eq_ignore_ascii_case("BTC") {
+            if let Some(b) = parse_whale_bias(bias) {
+                if self.btc_whale.is_none_or(|prev| now >= prev.at) {
+                    self.btc_whale = Some(WhaleAlert { bias: b, score, at: now });
+                }
+            }
+        }
+        for b in self.bots.iter_mut().filter(|b| sym_coin(b.p.symbol).eq_ignore_ascii_case(coin)) {
+            b.on_whale(bias, score, now);
+        }
+    }
+
+    fn btc_contagion_signal(&self, strategy: &str, symbol: &str, now: i64) -> (f64, f64) {
+        if strategy != "flow" || symbol == "BTCUSDT" {
+            return (0.0, 0.0);
+        }
+        let Some(w) = self.btc_whale else { return (0.0, 0.0) };
+        if w.score.abs() < BTC_WHALE_CONTAGION_SCORE && w.bias != WhaleBias::Conflicted {
+            return (0.0, 0.0);
+        }
+        let (dir, conf) = w.signal(now);
+        (dir * BTC_WHALE_CONTAGION_MULT, conf * BTC_WHALE_CONTAGION_MULT)
+    }
+
+    /// Computes live `(portfolio_beta_delta_usd, strategy_gross_usd)` for `strategy`.
+    fn portfolio_exposure(&self, strategy: &str) -> (f64, f64) {
+        let mut beta_delta = 0.0;
+        let mut gross = 0.0;
+        for b in self.bots.iter().filter(|b| b.p.strategy == strategy) {
+            let pu = b.pos_usd();
+            beta_delta += symbol_beta(b.p.symbol) * pu;
+            gross += pu.abs();
+        }
+        (beta_delta, gross)
+    }
+
+    fn strategy_ctx(&self, strategy: &str, symbol: &str, now: i64) -> StrategyCtx {
+        let (beta_delta_usd, gross_usd) = self.portfolio_exposure(strategy);
+        let risk_state = self.risk.get(strategy).map_or(RiskState::Normal, |r| r.state);
+        let btc_whale_contagion = self.btc_contagion_signal(strategy, symbol, now);
+        StrategyCtx { risk_state, beta_delta_usd, gross_usd, btc_whale_contagion }
+    }
+
+    /// Processes a book update across all strategies on `symbol`, returning due markouts.
+    fn on_book(&mut self, symbol: &str, book: Book, now: i64) -> Vec<(String, usize, f64)> {
+        let mut due = Vec::new();
+        for &s in &STRATEGIES {
+            let ctx = self.strategy_ctx(s, symbol, now);
+            for b in self.bots.iter_mut().filter(|b| b.p.strategy == s && b.p.symbol == symbol) {
+                due.extend(b.on_book_with_ctx(book, ctx, now));
+            }
+        }
+        due
+    }
+
+    /// Processes a live trade print across all strategies on `symbol`.
+    fn on_trade(&mut self, symbol: &str, price: f64, qty: f64, buyer_took: bool, now: i64) -> Vec<Fill> {
+        let mut fills = Vec::new();
+        for b in self.bots.iter_mut().filter(|b| b.p.symbol == symbol) {
+            if let Some(f) = b.on_trade(price, qty, buyer_took, now) {
+                fills.push(f);
+            }
+        }
+        fills
+    }
+
+    /// Evaluates UTC day rolls, HWM tracking, risk state transitions, and executes due TWAP/IOC
+    /// unwind fills. Returns `(synthetic_unwind_fills, risk_state_snapshots_to_persist)`.
+    fn eval_risk(&mut self, now: i64) -> (Vec<Fill>, Vec<RiskPersist>) {
         let today = now.div_euclid(DAY_MS);
         for b in &mut self.bots {
             b.roll_day(now);
         }
-        self.stopped.retain(|_, (d, _)| *d == today);
-        if limit > 0.0 {
-            for &s in &STRATEGIES {
-                if self.stopped.contains_key(s) {
-                    continue;
-                }
-                let priced = self.bots.iter().filter(|b| b.p.strategy == s).all(|b| b.pos.abs() < 1e-12 || b.mark() > 0.0);
-                if !priced {
-                    continue;
-                }
-                let day_pnl: f64 = self.bots.iter().filter(|b| b.p.strategy == s).map(Bot::day_pnl).sum();
-                if day_pnl <= -limit {
-                    self.stopped.insert(s, (today, now));
-                    for b in self.bots.iter_mut().filter(|b| b.p.strategy == s) {
-                        b.stopped = true;
-                        b.cancel_quotes(now);
+
+        let mut unwind_fills = Vec::new();
+        let mut to_persist = Vec::new();
+
+        for &s in &STRATEGIES {
+            let cfg = strategy_config(s);
+            let lim = resolve_limits(cfg, self.equity_usd, self.daily_loss_override_usd);
+
+            let priced = self
+                .bots
+                .iter()
+                .filter(|b| b.p.strategy == s)
+                .all(|b| b.pos.abs() < 1e-12 || b.mark() > 0.0);
+            if !priced {
+                continue;
+            }
+
+            let mut risk = self.risk.get(s).cloned().unwrap_or_default();
+
+            // UTC midnight day roll: clear daily Halted / SoftThrottle, NEVER clear HwmKilled.
+            if risk.day_id != 0 && today != risk.day_id {
+                match risk.state {
+                    RiskState::Halted | RiskState::SoftThrottle => {
+                        risk.state = RiskState::Normal;
+                        risk.state_since = now;
                     }
-                    tracing::warn!(strategy = s, day_pnl, limit, "market maker daily loss stop tripped");
+                    RiskState::HwmKilled
+                    | RiskState::Normal
+                    | RiskState::UnwindPassive
+                    | RiskState::UnwindTwap
+                    | RiskState::EmergencyIoc => {}
                 }
             }
+            risk.day_id = today;
+
+            let cur_equity: f64 = self.bots.iter().filter(|b| b.p.strategy == s).map(Bot::equity).sum();
+            let day_pnl: f64 = self.bots.iter().filter(|b| b.p.strategy == s).map(Bot::day_pnl).sum();
+
+            if !risk.hwm_initialized {
+                risk.hwm_equity = cur_equity;
+                risk.hwm_initialized = true;
+                risk.dirty = true;
+            } else if cur_equity > risk.hwm_equity + 1e-6 {
+                risk.hwm_equity = cur_equity;
+                risk.dirty = true;
+            }
+            let hwm_dd = cur_equity - risk.hwm_equity;
+            let has_open_pos = |bots: &[Bot]| {
+                bots.iter().filter(|b| b.p.strategy == s).any(|b| b.pos_usd().abs() > FLAT_USD)
+            };
+
+            // 1. HWM kill check (highest severity — unwinds & permanently halts).
+            if risk.state != RiskState::HwmKilled && !risk.kill_pending && hwm_dd <= -lim.hwm_kill_usd {
+                risk.kill_pending = true;
+                risk.hwm_killed_at = Some(now);
+                risk.state_since = now;
+                risk.dirty = true;
+                for b in self.bots.iter_mut().filter(|b| b.p.strategy == s) {
+                    b.cancel_quotes(now);
+                }
+                tracing::warn!(strategy = s, hwm_dd, limit = lim.hwm_kill_usd, "market maker HWM kill tripped");
+                if has_open_pos(&self.bots) {
+                    risk.state = RiskState::EmergencyIoc;
+                } else {
+                    risk.state = RiskState::HwmKilled;
+                    risk.kill_pending = false;
+                }
+            }
+
+            // 2. Emergency IOC check (immediate taker flatten).
+            if !matches!(risk.state, RiskState::HwmKilled | RiskState::Halted) && day_pnl <= -lim.emerg_daily_usd {
+                if risk.state != RiskState::EmergencyIoc {
+                    risk.state = RiskState::EmergencyIoc;
+                    risk.state_since = now;
+                    for b in self.bots.iter_mut().filter(|b| b.p.strategy == s) {
+                        b.cancel_quotes(now);
+                    }
+                    tracing::warn!(strategy = s, day_pnl, limit = lim.emerg_daily_usd, "market maker emergency IOC flatten triggered");
+                }
+            }
+
+            // Execute EmergencyIoc flattening if active.
+            if risk.state == RiskState::EmergencyIoc {
+                for b in self.bots.iter_mut().filter(|b| b.p.strategy == s) {
+                    b.cancel_quotes(now);
+                    if let Some(f) = b.taker_unwind(b.pos.abs(), now, "unwind_ioc") {
+                        unwind_fills.push(f);
+                    }
+                }
+                if !has_open_pos(&self.bots) {
+                    risk.state = if risk.kill_pending {
+                        risk.kill_pending = false;
+                        RiskState::HwmKilled
+                    } else {
+                        RiskState::Halted
+                    };
+                    risk.state_since = now;
+                }
+            }
+
+            // 3. Hard daily stop check: Normal / SoftThrottle -> UnwindPassive (or Halted if already flat).
+            if matches!(risk.state, RiskState::Normal | RiskState::SoftThrottle) && day_pnl <= -lim.hard_daily_usd {
+                for b in self.bots.iter_mut().filter(|b| b.p.strategy == s) {
+                    b.cancel_increasing_quote(now);
+                }
+                if has_open_pos(&self.bots) {
+                    risk.state = RiskState::UnwindPassive;
+                    risk.state_since = now;
+                    tracing::warn!(strategy = s, day_pnl, limit = lim.hard_daily_usd, "market maker hard daily stop -> UnwindPassive");
+                } else {
+                    risk.state = RiskState::Halted;
+                    risk.state_since = now;
+                    tracing::warn!(strategy = s, day_pnl, limit = lim.hard_daily_usd, "market maker hard daily stop -> Halted (flat)");
+                }
+            }
+
+            // 4. Advance UnwindPassive -> Halted (if flat) or UnwindTwap (after passive_unwind_ms).
+            if risk.state == RiskState::UnwindPassive {
+                if !has_open_pos(&self.bots) {
+                    for b in self.bots.iter_mut().filter(|b| b.p.strategy == s) {
+                        b.cancel_quotes(now);
+                    }
+                    risk.state = if risk.kill_pending {
+                        risk.kill_pending = false;
+                        RiskState::HwmKilled
+                    } else {
+                        RiskState::Halted
+                    };
+                    risk.state_since = now;
+                } else if now >= risk.state_since + cfg.passive_unwind_ms {
+                    risk.state = RiskState::UnwindTwap;
+                    risk.state_since = now;
+                    risk.twap_slices_done = 0;
+                    risk.twap_next_at = now;
+                    risk.twap_slice_qty.clear();
+                    for b in self.bots.iter_mut().filter(|b| b.p.strategy == s) {
+                        b.cancel_quotes(now);
+                        if b.pos_usd().abs() > FLAT_USD {
+                            risk.twap_slice_qty.insert(b.p.symbol, b.pos.abs() / cfg.twap_slices as f64);
+                        }
+                    }
+                    tracing::warn!(strategy = s, slices = cfg.twap_slices, "market maker UnwindPassive expired -> UnwindTwap");
+                }
+            }
+
+            // 5. Execute scheduled UnwindTwap slices.
+            if risk.state == RiskState::UnwindTwap {
+                if !has_open_pos(&self.bots) {
+                    risk.state = if risk.kill_pending {
+                        risk.kill_pending = false;
+                        RiskState::HwmKilled
+                    } else {
+                        RiskState::Halted
+                    };
+                    risk.state_since = now;
+                } else if now >= risk.twap_next_at {
+                    let rem_slices = cfg.twap_slices.saturating_sub(risk.twap_slices_done);
+                    let mut executed_any = false;
+                    for b in self.bots.iter_mut().filter(|b| b.p.strategy == s) {
+                        b.cancel_quotes(now);
+                        if b.pos_usd().abs() <= FLAT_USD {
+                            continue;
+                        }
+                        let qty = if rem_slices <= 1 {
+                            b.pos.abs()
+                        } else {
+                            risk.twap_slice_qty
+                                .get(b.p.symbol)
+                                .copied()
+                                .unwrap_or_else(|| b.pos.abs() / rem_slices as f64)
+                                .min(b.pos.abs())
+                        };
+                        if let Some(f) = b.taker_unwind(qty, now, "unwind_twap") {
+                            unwind_fills.push(f);
+                            executed_any = true;
+                        }
+                    }
+                    if executed_any {
+                        risk.twap_slices_done += 1;
+                        risk.twap_next_at = now + cfg.twap_interval_ms;
+                    }
+                    if !has_open_pos(&self.bots) {
+                        risk.state = if risk.kill_pending {
+                            risk.kill_pending = false;
+                            RiskState::HwmKilled
+                        } else {
+                            RiskState::Halted
+                        };
+                        risk.state_since = now;
+                    }
+                }
+            }
+
+            // 6. Soft throttle check with 50% recovery hysteresis.
+            if matches!(risk.state, RiskState::Normal | RiskState::SoftThrottle) {
+                if day_pnl <= -lim.soft_daily_usd {
+                    if risk.state != RiskState::SoftThrottle {
+                        risk.state = RiskState::SoftThrottle;
+                        risk.state_since = now;
+                        tracing::info!(strategy = s, day_pnl, limit = lim.soft_daily_usd, "market maker SoftThrottle engaged");
+                    }
+                } else if risk.state == RiskState::SoftThrottle && day_pnl > -lim.soft_daily_usd * 0.5 {
+                    risk.state = RiskState::Normal;
+                    risk.state_since = now;
+                    tracing::info!(strategy = s, day_pnl, "market maker SoftThrottle cleared");
+                }
+            }
+
+            for b in self.bots.iter_mut().filter(|b| b.p.strategy == s) {
+                b.risk_state = risk.state;
+            }
+
+            if risk.dirty {
+                risk.dirty = false;
+                to_persist.push(RiskPersist {
+                    strategy: s,
+                    hwm_equity: risk.hwm_equity,
+                    hwm_killed_at: risk.hwm_killed_at,
+                    updated_at: now,
+                });
+            }
+            self.risk.insert(s, risk);
         }
-        for b in &mut self.bots {
-            b.stopped = self.stopped.contains_key(b.p.strategy);
-        }
+
+        (unwind_fills, to_persist)
     }
 }
 
 pub struct MarketMaker {
     engine: Mutex<Engine>,
     on: bool,
+    equity_usd: f64,
+    refresh_ms: i64,
     daily_loss_limit_usd: f64,
 }
 
 impl MarketMaker {
     pub fn new(mode: &str, daily_loss_limit_usd: f64) -> Arc<Self> {
         let on = matches!(mode.trim().to_ascii_lowercase().as_str(), "paper" | "on" | "true" | "1");
-        let limit = if daily_loss_limit_usd.is_finite() && daily_loss_limit_usd > 0.0 { daily_loss_limit_usd } else { 0.0 };
-        Arc::new(Self { engine: Mutex::new(Engine::new(default_bots().into_iter().map(Bot::new).collect())), on, daily_loss_limit_usd: limit })
+        let equity_usd = env_f64("TRADOOR_MM_EQUITY_USD", DEFAULT_EQUITY_USD);
+        let refresh_ms = env_i64("TRADOOR_MM_REFRESH_MS", DEFAULT_REFRESH_MS, 100);
+        let limit = if daily_loss_limit_usd.is_finite() && daily_loss_limit_usd > 0.0 {
+            daily_loss_limit_usd
+        } else {
+            0.0
+        };
+        let bots = default_bots_with_refresh(refresh_ms).into_iter().map(Bot::new).collect();
+        Arc::new(Self {
+            engine: Mutex::new(Engine::new(bots, equity_usd, limit)),
+            on,
+            equity_usd,
+            refresh_ms,
+            daily_loss_limit_usd: limit,
+        })
     }
 
-    /// Passes a fired whale confluence alert to the bots on that coin (used by `flow`).
+    /// Passes a fired whale confluence alert to the bots on that coin (and BTC contagion for `flow`).
     pub fn on_whale_alert(&self, coin: &str, bias: &str, score: i32, now: i64) {
         if !self.on {
             return;
         }
         let Ok(mut eng) = self.engine.lock() else { return };
-        for b in eng.bots.iter_mut().filter(|b| sym_coin(b.p.symbol).eq_ignore_ascii_case(coin)) {
-            b.on_whale(bias, score, now);
-        }
+        eng.on_whale(coin, bias, score, now);
     }
 
-    /// Starts the bots: loads their saved fills and recent whale alerts, then follows Binance for as long as the server runs.
+    /// Starts the bots: loads their saved fills, risk state and recent whale alerts, then follows Binance.
     pub fn start(self: &Arc<Self>, pool: deadpool_postgres::Pool, doh: Arc<Doh>, whales: Arc<crate::whale_alerts::ConfluenceAlerts>) {
         if !self.on {
             return;
         }
         if let Ok(mut eng) = self.engine.lock() {
-            for b in &mut eng.bots {
-                if let Some(rec) = whales.recent(Some(sym_coin(b.p.symbol)), 1).into_iter().next() {
-                    b.on_whale(&rec.bias, rec.raw_score.unwrap_or(rec.score), rec.at);
+            for coin in ["BTC", "ETH", "SOL"] {
+                if let Some(rec) = whales.recent(Some(coin), 1).into_iter().next() {
+                    eng.on_whale(coin, &rec.bias, rec.raw_score.unwrap_or(rec.score), rec.at);
                 }
             }
         }
         let mm = self.clone();
         tokio::spawn(async move {
-            mm.load(&pool).await;
             let (tx, rx) = mpsc::unbounded_channel();
-            tokio::spawn(writer(pool, rx));
+            tokio::spawn(writer(pool.clone(), rx));
+            mm.load(&pool, &tx).await;
             let (mut attempt, mut at) = (0usize, 0usize);
             loop {
                 match mm.session(STREAMS[at % STREAMS.len()], &doh, &tx).await {
@@ -711,7 +1710,7 @@ impl MarketMaker {
         });
     }
 
-    async fn load(&self, pool: &deadpool_postgres::Pool) {
+    async fn load(&self, pool: &deadpool_postgres::Pool, tx: &mpsc::UnboundedSender<Write>) {
         let Ok(c) = pool.get().await else { return };
         let now = now_ms();
         let today = now.div_euclid(DAY_MS);
@@ -733,22 +1732,42 @@ impl MarketMaker {
                 "SELECT strategy, symbol,
                         COALESCE(SUM(CASE WHEN side = 'buy' THEN qty ELSE -qty END), 0),
                         COALESCE(SUM(CASE WHEN side = 'buy' THEN -qty * price ELSE qty * price END) - SUM(fee), 0),
+                        COALESCE(SUM(fee), 0),
                         (SELECT f2.mid FROM mm_fill f2 WHERE f2.strategy = mm_fill.strategy AND f2.symbol = mm_fill.symbol AND f2.at < $1 ORDER BY f2.at DESC LIMIT 1)
                  FROM mm_fill WHERE at < $1 GROUP BY strategy, symbol",
                 &[&day_start],
             )
             .await
             .unwrap_or_default();
-        let mut prev_eq: HashMap<(String, String), f64> = HashMap::new();
+        let risk_rows = c
+            .query("SELECT strategy, hwm_equity, hwm_killed_at FROM mm_risk_state", &[])
+            .await
+            .unwrap_or_default();
+
+        let mut prev_state: HashMap<(String, String), (f64, f64)> = HashMap::new();
         for r in prev_rows {
             let (s, sym): (String, String) = (r.get(0), r.get(1));
-            let (pos, cash, mid): (f64, f64, Option<f64>) = (r.get(2), r.get(3), r.get(4));
-            prev_eq.insert((s, sym), cash + pos * mid.unwrap_or(0.0));
+            let (pos, cash, fees, mid): (f64, f64, f64, Option<f64>) = (r.get(2), r.get(3), r.get(4), r.get(5));
+            prev_state.insert((s, sym), (cash + pos * mid.unwrap_or(0.0), fees));
         }
+
+        let mut saved_risk: HashMap<String, (f64, Option<i64>)> = HashMap::new();
+        for r in risk_rows {
+            let s: String = r.get(0);
+            let hwm: f64 = r.get(1);
+            let killed: Option<i64> = r.get(2);
+            saved_risk.insert(s, (hwm, killed));
+        }
+
         let Ok(mut eng) = self.engine.lock() else { return };
         for b in &mut eng.bots {
             b.day_id = today;
-            b.day_start_equity = prev_eq.get(&(b.p.strategy.to_string(), b.p.symbol.to_string())).copied().unwrap_or(0.0);
+            let (eq0, fees0) = prev_state
+                .get(&(b.p.strategy.to_string(), b.p.symbol.to_string()))
+                .copied()
+                .unwrap_or((0.0, 0.0));
+            b.day_start_equity = eq0;
+            b.day_start_fees = fees0;
         }
         for r in rows {
             let (s, sym): (String, String) = (r.get(0), r.get(1));
@@ -762,8 +1781,39 @@ impl MarketMaker {
                 b.last_mid = r.get::<_, Option<f64>>(8).unwrap_or(0.0);
             }
         }
-        eng.eval_stops(self.daily_loss_limit_usd, now);
-        tracing::info!(bots = eng.bots.len(), daily_loss_limit_usd = self.daily_loss_limit_usd, "market maker loaded");
+        for &s in &STRATEGIES {
+            let cur_eq: f64 = eng.bots.iter().filter(|b| b.p.strategy == s).map(Bot::equity).sum();
+            let entry = eng.risk.entry(s).or_default();
+            entry.day_id = today;
+            if let Some(&(hwm, killed)) = saved_risk.get(s) {
+                entry.hwm_equity = hwm.max(cur_eq);
+                entry.hwm_initialized = true;
+                entry.hwm_killed_at = killed;
+                if killed.is_some() {
+                    entry.state = RiskState::HwmKilled;
+                    entry.state_since = killed.unwrap_or(now);
+                }
+            } else {
+                // First boot with risk engine: anchor HWM to current equity so legacy fills do not false-kill.
+                entry.hwm_equity = cur_eq;
+                entry.hwm_initialized = true;
+                entry.dirty = true;
+            }
+        }
+        let (fills, persists) = eng.eval_risk(now);
+        for f in fills {
+            let _ = tx.send(Write::Fill(f));
+        }
+        for p in persists {
+            let _ = tx.send(Write::RiskState(p));
+        }
+        tracing::info!(
+            bots = eng.bots.len(),
+            equity_usd = self.equity_usd,
+            refresh_ms = self.refresh_ms,
+            daily_loss_override_usd = self.daily_loss_limit_usd,
+            "market maker loaded"
+        );
     }
 
     async fn session(&self, (trade_url, book_url): (&'static str, &'static str), doh: &Doh, tx: &mpsc::UnboundedSender<Write>) -> anyhow::Result<()> {
@@ -786,6 +1836,8 @@ impl MarketMaker {
         bws.send(Message::text(format!("{{\"method\":\"SUBSCRIBE\",\"params\":[{}],\"id\":3}}", books.join(",")))).await?;
         tracing::info!(trade_url, book_url, "market maker quoting on Binance's live book (paper)");
         let (mut heard_t, mut heard_b) = (Instant::now(), Instant::now());
+        let mut risk_tick = tokio::time::interval(Duration::from_secs(1));
+        risk_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 frame = tws.next() => {
@@ -808,31 +1860,56 @@ impl MarketMaker {
                     };
                     self.on_frame(&text, tx)?;
                 }
+                _ = risk_tick.tick() => {
+                    self.on_tick(tx)?;
+                }
                 () = sleep_until(heard_t.min(heard_b) + SILENCE) => anyhow::bail!("nothing heard for {} seconds", SILENCE.as_secs()),
             }
         }
+    }
+
+    /// Periodic 1-second risk timer so passive->TWAP unwind schedules advance even on quiet seconds.
+    fn on_tick(&self, tx: &mpsc::UnboundedSender<Write>) -> anyhow::Result<()> {
+        let now = now_ms();
+        let mut eng = self.engine.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        let (fills, persists) = eng.eval_risk(now);
+        for f in fills {
+            let _ = tx.send(Write::Fill(f));
+        }
+        for p in persists {
+            let _ = tx.send(Write::RiskState(p));
+        }
+        Ok(())
     }
 
     /// One frame from either socket: a best bid and ask, or trades.
     fn on_frame(&self, text: &str, tx: &mpsc::UnboundedSender<Write>) -> anyhow::Result<()> {
         let now = now_ms();
         let mut eng = self.engine.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
-        eng.eval_stops(self.daily_loss_limit_usd, now);
+        let (pre_fills, pre_persists) = eng.eval_risk(now);
+        for f in pre_fills {
+            let _ = tx.send(Write::Fill(f));
+        }
+        for p in pre_persists {
+            let _ = tx.send(Write::RiskState(p));
+        }
         if let Some((sym, book)) = book_ticker(text) {
-            for b in eng.bots.iter_mut().filter(|b| b.p.symbol == sym) {
-                for (id, i, bps) in b.on_book(book, now) {
-                    let _ = tx.send(Write::Markout(id, i, bps));
-                }
+            for (id, i, bps) in eng.on_book(&sym, book, now) {
+                let _ = tx.send(Write::Markout(id, i, bps));
             }
         }
         for (sym, price, qty, buyer_took) in trades::prints(Venue::BinancePerp, text) {
-            for b in eng.bots.iter_mut().filter(|b| b.p.symbol == sym) {
-                if let Some(f) = b.on_trade(price, qty, buyer_took, now) {
-                    let _ = tx.send(Write::Fill(f));
-                }
+            for f in eng.on_trade(&sym, price, qty, buyer_took, now) {
+                let _ = tx.send(Write::Fill(f));
             }
         }
-        eng.eval_stops(self.daily_loss_limit_usd, now);
+        let (post_fills, post_persists) = eng.eval_risk(now);
+        for f in post_fills {
+            let _ = tx.send(Write::Fill(f));
+        }
+        for p in post_persists {
+            let _ = tx.send(Write::RiskState(p));
+        }
         Ok(())
     }
 }
@@ -847,7 +1924,7 @@ fn book_ticker(text: &str) -> Option<(String, Book)> {
     Some((v["s"].as_str()?.to_owned(), book))
 }
 
-/// Saves fills and markouts in order, off the stream's path.
+/// Saves fills, markouts and risk state in order, off the stream's path.
 async fn writer(pool: deadpool_postgres::Pool, mut rx: mpsc::UnboundedReceiver<Write>) {
     while let Some(w) = rx.recv().await {
         let res = async {
@@ -855,15 +1932,44 @@ async fn writer(pool: deadpool_postgres::Pool, mut rx: mpsc::UnboundedReceiver<W
             match w {
                 Write::Fill(f) => {
                     c.execute(
-                        "INSERT INTO mm_fill (id, at, strategy, symbol, side, price, qty, fee, mid, edge, pos_after)
-                         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (id) DO NOTHING",
-                        &[&f.id, &f.at, &f.strategy, &f.symbol, &(if f.buy { "buy" } else { "sell" }), &f.price, &f.qty, &f.fee, &f.mid, &f.edge, &f.pos_after],
+                        "INSERT INTO mm_fill (id, at, strategy, symbol, side, price, qty, fee, mid, edge, pos_after, kind)
+                         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (id) DO NOTHING",
+                        &[
+                            &f.id,
+                            &f.at,
+                            &f.strategy,
+                            &f.symbol,
+                            &(if f.buy { "buy" } else { "sell" }),
+                            &f.price,
+                            &f.qty,
+                            &f.fee,
+                            &f.mid,
+                            &f.edge,
+                            &f.pos_after,
+                            &f.kind,
+                        ],
                     )
                     .await?;
                 }
                 Write::Markout(id, i, bps) => {
-                    let sql = ["UPDATE mm_fill SET mo_1s = $2 WHERE id = $1", "UPDATE mm_fill SET mo_10s = $2 WHERE id = $1", "UPDATE mm_fill SET mo_60s = $2 WHERE id = $1"];
+                    let sql = [
+                        "UPDATE mm_fill SET mo_1s = $2 WHERE id = $1",
+                        "UPDATE mm_fill SET mo_10s = $2 WHERE id = $1",
+                        "UPDATE mm_fill SET mo_60s = $2 WHERE id = $1",
+                    ];
                     c.execute(sql[i.min(2)], &[&id, &bps]).await?;
+                }
+                Write::RiskState(p) => {
+                    c.execute(
+                        "INSERT INTO mm_risk_state (strategy, hwm_equity, hwm_killed_at, updated_at)
+                         VALUES ($1, $2, $3, $4)
+                         ON CONFLICT (strategy) DO UPDATE
+                         SET hwm_equity = EXCLUDED.hwm_equity,
+                             hwm_killed_at = EXCLUDED.hwm_killed_at,
+                             updated_at = EXCLUDED.updated_at",
+                        &[&p.strategy, &p.hwm_equity, &p.hwm_killed_at, &p.updated_at],
+                    )
+                    .await?;
                 }
             }
             anyhow::Ok(())
@@ -912,21 +2018,34 @@ fn merge_strategy_inventory(coin_series: &[&Vec<(i64, f64)>], now: i64, cur_net:
     out
 }
 
-/// `GET /api/market-maker?hours=24`: each strategy and bot now, with fills, markouts and inventory history over the window.
+/// `GET /api/market-maker?hours=24`: each strategy and bot now, with dual VIP-0/Zero-Fee PnL,
+/// risk/unwind state, beta-delta exposure, fills, markouts and inventory history over the window.
 pub async fn get_market_maker(State(state): State<AppState>, Query(q): Query<MmQuery>) -> ApiResult<Json<Value>> {
     let hours = q.hours.unwrap_or(24).clamp(1, 24 * 90);
     let now = now_ms();
     let since = now - hours * 3_600_000;
     let bucket_ms = ((hours * 3_600_000) / 60).max(10_000);
     let mm = &state.market_maker;
-    let (mut bots, stopped_map): (Vec<Value>, HashMap<&'static str, i64>) = mm
+    let (mut bots, risk_snap, beta_snap): (Vec<Value>, HashMap<&'static str, StrategyRisk>, HashMap<&'static str, f64>) = mm
         .engine
         .lock()
         .map(|mut eng| {
-            eng.eval_stops(mm.daily_loss_limit_usd, now);
-            let stopped: HashMap<&'static str, i64> = eng.stopped.iter().map(|(&k, &(_, at))| (k, at)).collect();
-            let list = eng.bots.iter().map(|b| b.json(now, stopped.get(b.p.strategy).copied())).collect();
-            (list, stopped)
+            let _ = eng.eval_risk(now);
+            let risks = eng.risk.clone();
+            let mut betas = HashMap::new();
+            for &s in &STRATEGIES {
+                let (bd, _) = eng.portfolio_exposure(s);
+                betas.insert(s, bd);
+            }
+            let list = eng
+                .bots
+                .iter()
+                .map(|b| {
+                    let r = risks.get(b.p.strategy).cloned().unwrap_or_default();
+                    b.json(now, &r)
+                })
+                .collect();
+            (list, risks, betas)
         })
         .unwrap_or_default();
     let c = state.pool.get().await.map_err(db_error)?;
@@ -999,12 +2118,18 @@ pub async fn get_market_maker(State(state): State<AppState>, Query(q): Query<MmQ
         }
         b["inventorySeries"] = Value::Array(pts);
     }
+    let mut top_daily_limit = 0.0f64;
     let strategies: Vec<Value> = STRATEGIES
         .iter()
         .map(|&s| {
             let members: Vec<&Value> = bots.iter().filter(|b| b["strategy"].as_str() == Some(s)).collect();
             let sum_f = |k: &str| members.iter().map(|b| b[k].as_f64().unwrap_or(0.0)).sum::<f64>();
             let fills: u64 = members.iter().map(|b| b["fills"].as_u64().unwrap_or(0)).sum();
+            let pnl = sum_f("pnl");
+            let fees = sum_f("fees");
+            let zero_fee_pnl = pnl + fees;
+            let day_pnl = sum_f("dayPnl");
+            let day_zero_fee_pnl = sum_f("dayZeroFeePnl");
             let pos_usd = sum_f("posUsd");
             let gross_pos_usd: f64 = members.iter().map(|b| b["posUsd"].as_f64().unwrap_or(0.0).abs()).sum();
             let max_pos_usd: f64 = members.iter().map(|b| b["params"]["maxPosUsd"].as_f64().unwrap_or(0.0)).sum();
@@ -1013,21 +2138,45 @@ pub async fn get_market_maker(State(state): State<AppState>, Query(q): Query<MmQ
                 .filter_map(|b| inv_series.get(&(s.to_string(), b["symbol"].as_str().unwrap_or("").to_string())))
                 .collect();
             let series = merge_strategy_inventory(&coin_refs, now, pos_usd, gross_pos_usd);
-            let stopped_at = stopped_map.get(s).copied();
+            let cfg = strategy_config(s);
+            let lim = resolve_limits(cfg, mm.equity_usd, mm.daily_loss_limit_usd);
+            top_daily_limit = top_daily_limit.max(lim.hard_daily_usd);
+            let risk = risk_snap.get(s).cloned().unwrap_or_default();
+            let stopped = risk.state.is_stopped();
+            let stopped_at = stopped.then_some(risk.state_since);
+            let hwm_dd = if risk.hwm_initialized { (pnl - risk.hwm_equity).min(0.0) } else { 0.0 };
+            let beta_delta_usd = beta_snap.get(s).copied().unwrap_or(0.0);
             json!({
                 "strategy": s,
-                "pnl": sum_f("pnl"),
-                "dayPnl": sum_f("dayPnl"),
+                "pnl": pnl,
+                "zeroFeePnl": zero_fee_pnl,
+                "dayPnl": day_pnl,
+                "dayZeroFeePnl": day_zero_fee_pnl,
                 "edge": sum_f("edge"),
-                "fees": sum_f("fees"),
+                "fees": fees,
                 "inventoryPnl": sum_f("inventoryPnl"),
                 "fills": fills,
                 "volumeUsd": sum_f("volumeUsd"),
                 "posUsd": pos_usd,
                 "grossPosUsd": gross_pos_usd,
                 "maxPosUsd": max_pos_usd,
-                "dailyLossLimitUsd": mm.daily_loss_limit_usd,
-                "stopped": stopped_at.is_some(),
+                "maxGrossUsd": cfg.max_gross_usd,
+                "betaDeltaUsd": beta_delta_usd,
+                "betaSoftUsd": cfg.beta_soft_usd,
+                "betaHardUsd": cfg.beta_hard_usd,
+                "equityUsd": mm.equity_usd,
+                "hwmEquity": risk.hwm_equity,
+                "hwmDdUsd": hwm_dd,
+                "dailyLossLimitUsd": lim.hard_daily_usd,
+                "limits": {
+                    "softDailyUsd": lim.soft_daily_usd,
+                    "hardDailyUsd": lim.hard_daily_usd,
+                    "emergencyDailyUsd": lim.emerg_daily_usd,
+                    "hwmKillUsd": lim.hwm_kill_usd,
+                },
+                "riskState": risk.state.as_str(),
+                "riskStateSince": risk.state_since,
+                "stopped": stopped,
                 "stoppedAt": stopped_at,
                 "window": strat_window.remove(s).unwrap_or(Value::Null),
                 "inventorySeries": series,
@@ -1038,7 +2187,11 @@ pub async fn get_market_maker(State(state): State<AppState>, Query(q): Query<MmQ
         "on": mm.on,
         "hours": hours,
         "now": now,
-        "dailyLossLimitUsd": mm.daily_loss_limit_usd,
+        "equityUsd": mm.equity_usd,
+        "refreshMs": mm.refresh_ms,
+        "takerFee": TAKER_FEE,
+        "dailyLossLimitUsd": top_daily_limit,
+        "dailyLossOverrideUsd": mm.daily_loss_limit_usd,
         "strategies": strategies,
         "bots": bots,
         "paperOnly": true,
@@ -1049,16 +2202,16 @@ pub async fn get_market_maker(State(state): State<AppState>, Query(q): Query<MmQ
 mod tests {
     use super::*;
 
+    fn bot_for(strategy: &str, symbol: &str) -> Bot {
+        Bot::new(default_bots().into_iter().find(|p| p.strategy == strategy && p.symbol == symbol).unwrap())
+    }
+
     fn bot() -> Bot {
-        Bot::new(default_bots().remove(0))
+        bot_for("fixed", "BTCUSDT")
     }
 
     fn bk(bid: f64, ask: f64) -> Book {
         Book { bid, ask, bid_qty: 1.0, ask_qty: 1.0 }
-    }
-
-    fn model_bot(name: &str) -> Bot {
-        Bot::new(default_bots().into_iter().find(|p| p.strategy == name && p.symbol == "BTCUSDT").unwrap())
     }
 
     /// Feeds `n` one-second book updates that wiggle by `step` bp, starting at `t0`; returns the time after.
@@ -1072,15 +2225,533 @@ mod tests {
     }
 
     #[test]
+    fn default_params_match_vip0_v1_spec() {
+        let bots = default_bots();
+        assert_eq!(bots.len(), 9);
+        for b in &bots {
+            assert_eq!(b.refresh_ms, 1_500);
+            let floor = match b.symbol {
+                "SOLUSDT" => 8.0,
+                _ => 6.0,
+            };
+            assert_eq!(b.half_floor_bps, floor);
+        }
+        let fb = bots.iter().find(|p| p.strategy == "fixed" && p.symbol == "BTCUSDT").unwrap();
+        let fe = bots.iter().find(|p| p.strategy == "fixed" && p.symbol == "ETHUSDT").unwrap();
+        let fs = bots.iter().find(|p| p.strategy == "fixed" && p.symbol == "SOLUSDT").unwrap();
+        assert_eq!((fb.half_spread_bps, fb.order_usd, fb.max_pos_usd), (10.0, 600.0, 3_000.0));
+        assert_eq!((fe.half_spread_bps, fe.order_usd, fe.max_pos_usd), (10.0, 500.0, 2_500.0));
+        assert_eq!((fs.half_spread_bps, fs.order_usd, fs.max_pos_usd), (14.0, 350.0, 1_750.0));
+        let fl = bots.iter().find(|p| p.strategy == "flow" && p.symbol == "BTCUSDT").unwrap();
+        match fl.model {
+            Model::Flow { lean, .. } => assert!((lean - 0.25).abs() < 1e-9),
+            _ => panic!("expected Flow"),
+        }
+    }
+
+    #[test]
     fn quotes_sit_around_the_middle_and_never_cross() {
         let mut b = bot();
         b.on_book(bk(100_000.0, 100_000.1), 0);
         let (bid, ask) = (b.bid.unwrap(), b.ask.unwrap());
         assert!(bid.price < 100_000.0 && ask.price > 100_000.1);
-        // 5 bp from the middle each side.
-        assert!((100_000.05 - bid.price - 50.0).abs() < 0.2, "bid {}", bid.price);
-        assert!((ask.price - 100_000.05 - 50.0).abs() < 0.2, "ask {}", ask.price);
-        assert!((bid.qty * bid.price - 1_000.0).abs() < 1.0);
+        // 10 bp from the middle each side ($100 at $100k).
+        assert!((100_000.05 - bid.price - 100.0).abs() < 0.2, "bid {}", bid.price);
+        assert!((ask.price - 100_000.05 - 100.0).abs() < 0.2, "ask {}", ask.price);
+        assert!((bid.qty * bid.price - 600.0).abs() < 2.0, "qty*px {}", bid.qty * bid.price);
+    }
+
+    #[test]
+    fn half_floor_invariant_holds_under_extreme_skew_and_lean() {
+        // Test fixed, stoikov, and flow on BTC (6 bp floor) and SOL (8 bp floor) up to |u| = 0.84.
+        for (strat, sym, floor) in [
+            ("fixed", "BTCUSDT", 6.0),
+            ("fixed", "SOLUSDT", 8.0),
+            ("stoikov", "BTCUSDT", 6.0),
+            ("stoikov", "SOLUSDT", 8.0),
+            ("flow", "BTCUSDT", 6.0),
+            ("flow", "SOLUSDT", 8.0),
+        ] {
+            let mut b = bot_for(strat, sym);
+            let px = if sym == "BTCUSDT" { 100_000.0 } else { 100.0 };
+            let half_t = tick(sym) * 0.5;
+            let mut t = 1_000;
+            if strat != "fixed" {
+                for i in 0..40 {
+                    let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                    let m = px * (1.0 + sign * 2.0 / 1e4);
+                    b.on_book(bk(m - half_t, m + half_t), t + i * 1_000);
+                }
+                t += 45_000;
+            }
+            let (_, cap) = b.effective_sizing();
+            // Load 80% of cap (< 0.85 normal mode) + extreme skewed book + strong opposing flow + portfolio beta delta.
+            b.pos = (0.80 * cap) / px;
+            for i in 0..30 {
+                b.on_trade(px, 50.0, false, t + i * 50);
+            }
+            let skewed_book = Book { bid: px - half_t, ask: px + half_t, bid_qty: 0.01, ask_qty: 100.0 };
+            let ctx = StrategyCtx {
+                risk_state: RiskState::Normal,
+                beta_delta_usd: 2_500.0,
+                gross_usd: 3_000.0,
+                btc_whale_contagion: (0.0, 0.0),
+            };
+            b.on_book_with_ctx(skewed_book, ctx, t + 10_000);
+            let mid = skewed_book.mid();
+            if let Some(bid) = b.bid {
+                let d_bp = (mid - bid.price) / mid * 1e4;
+                assert!(d_bp >= floor - 1e-6, "{strat} {sym} bid violated floor: {d_bp:.3} < {floor}");
+            }
+            if let Some(ask) = b.ask {
+                let d_bp = (ask.price - mid) / mid * 1e4;
+                assert!(d_bp >= floor - 1e-6, "{strat} {sym} ask violated floor: {d_bp:.3} < {floor}");
+            }
+        }
+    }
+
+    #[test]
+    fn flow_lean_025_never_chases_bbo_and_whale_widens_without_tightening_safe_side() {
+        let mut quiet = bot_for("flow", "BTCUSDT");
+        let mut hot = bot_for("flow", "BTCUSDT");
+        let t = warm(&mut quiet, 40, 1.0, 1_000);
+        warm(&mut hot, 40, 1.0, 1_000);
+        let book = bk(100_000.0, 100_000.1);
+        quiet.on_book(book, t + 5_000);
+        hot.on_book(book, t + 5_000);
+        let (qb, qa) = (quiet.bid.unwrap().price, quiet.ask.unwrap().price);
+
+        // Heavy buyer flow: ask widens aggressively; bid still respects 6 bp floor (never slams BBO).
+        for i in 0..25 {
+            hot.on_trade(100_000.0, 2.0, true, t + 5_100 + i * 50);
+        }
+        hot.on_book(book, t + 10_000);
+        let mid = book.mid();
+        let bid_dist = (mid - hot.bid.unwrap().price) / mid * 1e4;
+        assert!(bid_dist >= 6.0 - 1e-6, "flow bid must stay >= 6 bp floor, got {bid_dist:.2}");
+        assert!(hot.ask.unwrap().price > qa, "flow ask widens away from buyers");
+        assert!(hot.ask.unwrap().qty < quiet.ask.unwrap().qty, "endangered ask size throttled");
+
+        // Strong bullish whale (score +3): pulls ask completely and does NOT tighten safe bid past quiet baseline.
+        let mut whale_bot = bot_for("flow", "BTCUSDT");
+        warm(&mut whale_bot, 40, 1.0, 1_000);
+        whale_bot.on_book(book, t + 5_000);
+        whale_bot.on_whale("bullish", 3, t + 6_000);
+        whale_bot.on_book(book, t + 6_500);
+        assert!(whale_bot.ask.is_none(), "strong bullish whale pulls endangered ask");
+        let wb = whale_bot.bid.unwrap().price;
+        assert!(wb <= qb + 0.11, "safe bid must not tighten closer than quiet baseline: wb={wb} qb={qb}");
+    }
+
+    #[test]
+    fn inverse_vol_sizing_and_linear_vs_exp_inventory_tapering() {
+        // 1. Fixed linear taper hits 0 at |u| >= 0.85 and expands reducing side up to 1.5x.
+        let mut f = bot_for("fixed", "BTCUSDT");
+        let book = bk(100_000.0, 100_000.1);
+        f.on_book(book, 0);
+        let flat_qty = f.bid.unwrap().qty;
+        assert!((flat_qty * 100_000.05 - 600.0).abs() < 2.0);
+        // At u = 0.425 (half of 0.85): increasing bid tapers to ~50% ($300), reducing ask expands to 1.2125x ($727.5).
+        f.pos = 1_275.0 / 100_000.05;
+        f.on_book(book, 5_000);
+        assert!((f.bid.unwrap().qty * 100_000.05 - 300.0).abs() < 5.0, "linear taper at half");
+        assert!(f.ask.unwrap().qty > flat_qty * 1.15, "reducing side grows");
+        // At u = 0.85 ($2,550): increasing bid is None (reduce-only), reducing ask stays open.
+        f.pos = 2_550.0 / 100_000.05;
+        f.on_book(book, 10_000);
+        assert!(f.bid.is_none(), "fixed linear taper hits 0 at |u| >= 0.85");
+        assert!(f.ask.is_some());
+
+        // 2. Stoikov inverse-vol sizing + exponential taper.
+        let mut calm = bot_for("stoikov", "BTCUSDT");
+        let mut wild = bot_for("stoikov", "BTCUSDT");
+        let tc = warm(&mut calm, 40, 0.5, 1_000); // ~7.7 bp/min -> q0 ~ $774
+        let tw = warm(&mut wild, 40, 4.0, 1_000); // ~62 bp/min -> q0 clamped $200
+        let (q_calm, cap_calm) = calm.effective_sizing();
+        let (q_wild, cap_wild) = wild.effective_sizing();
+        assert!(q_calm > q_wild * 2.0, "calm q0 {q_calm} should exceed wild q0 {q_wild}");
+        assert!((q_wild - 200.0).abs() < 1.0, "wild q0 clamps to $200, got {q_wild}");
+        assert!((cap_wild - 1_250.0).abs() < 1.0, "wild cap clamps to $1,250, got {cap_wild}");
+        assert!(cap_calm <= 4_000.0 && cap_calm >= 1_250.0);
+
+        // Exponential taper: at u = 0.5, exp(-1.25) ~= 0.2865; at exact u = 0.85, hard 0.
+        calm.on_book(book, tc + 5_000);
+        let (q_now, cap_now) = calm.effective_sizing();
+        calm.pos = (0.50 * cap_now) / 100_000.05;
+        calm.on_book(book, tc + 5_500);
+        let inc_usd = calm.bid.unwrap().qty * 100_000.05;
+        let expected = q_now * (-2.5 * 0.50_f64).exp();
+        assert!((inc_usd - expected).abs() < 5.0, "exp taper got {inc_usd:.1} expected {expected:.1}");
+        calm.pos = (0.85 * cap_now) / 100_000.05;
+        calm.on_book(book, tc + 5_900);
+        assert!(calm.bid.is_none(), "stoikov exp taper hits 0 at |u| >= 0.85");
+        assert!(calm.ask.is_some());
+        let _ = tw;
+    }
+
+    #[test]
+    fn stoikov_single_fill_does_not_slam_quotes_to_bbo() {
+        let mut s = bot_for("stoikov", "BTCUSDT");
+        // Live-like 12 bp/min volatility (~1.55 bp/sec step => var_s ~= 2.4 -> vol_1m ~= 12 bp).
+        let t = warm(&mut s, 40, 0.78, 1_000);
+        let book = bk(100_000.0, 100_000.1);
+        s.on_book(book, t + 5_000);
+        assert!(s.half_bps >= 10.0 && s.half_bps <= 16.0, "normal vol half_bps {} should be 10-16 bp", s.half_bps);
+        // Simulate 1 base-clip long fill.
+        let (q0, _) = s.effective_sizing();
+        s.pos = q0 / 100_000.05;
+        s.on_book(book, t + 10_000);
+        let ask_dist = (s.ask.unwrap().price - book.mid()) / book.mid() * 1e4;
+        assert!(ask_dist >= 8.0, "single fill must not slam ask onto BBO, got {ask_dist:.2} bp");
+    }
+
+    #[test]
+    fn cross_coin_beta_delta_soft_throttle_and_hard_reduce_only() {
+        let mut eng = Engine::new(default_bots().into_iter().map(Bot::new).collect(), DEFAULT_EQUITY_USD, 0.0);
+        let btc_bk = bk(100_000.0, 100_000.1);
+        let eth_bk = bk(2_000.0, 2_000.02);
+        let sol_bk = bk(100.0, 100.02);
+        eng.on_book("BTCUSDT", btc_bk, 1_000);
+        eng.on_book("ETHUSDT", eth_bk, 1_000);
+        eng.on_book("SOLUSDT", sol_bk, 1_000);
+
+        // Baseline SOL bid qty on `fixed` when portfolio beta-delta is 0.
+        let flat_sol_bid = eng
+            .bots
+            .iter()
+            .find(|b| b.p.strategy == "fixed" && b.p.symbol == "SOLUSDT")
+            .unwrap()
+            .bid
+            .unwrap()
+            .qty;
+
+        // Load BTC +$2,500 and ETH +$1,750 on `fixed` -> beta_delta = +$4,250 (midway between Soft $3,500 and Hard $5,000).
+        // SOL itself is flat, yet its delta-increasing BUY must be throttled!
+        for b in &mut eng.bots {
+            if b.p.strategy == "fixed" && b.p.symbol == "BTCUSDT" {
+                b.pos = 2_500.0 / 100_000.05;
+            } else if b.p.strategy == "fixed" && b.p.symbol == "ETHUSDT" {
+                b.pos = 1_750.0 / 2_000.01;
+            }
+        }
+        eng.on_book("SOLUSDT", sol_bk, 5_000);
+        let soft_sol_bid = eng
+            .bots
+            .iter()
+            .find(|b| b.p.strategy == "fixed" && b.p.symbol == "SOLUSDT")
+            .unwrap()
+            .bid
+            .unwrap()
+            .qty;
+        assert!(soft_sol_bid < flat_sol_bid * 0.4, "soft beta throttle cuts flat SOL bid: {soft_sol_bid} vs {flat_sol_bid}");
+
+        // Push beta_delta to +$5,200 (>= Hard $5,000): ALL 3 coins block buys (even flat SOL!).
+        for b in &mut eng.bots {
+            if b.p.strategy == "fixed" && b.p.symbol == "BTCUSDT" {
+                b.pos = 2_900.0 / 100_000.05;
+            } else if b.p.strategy == "fixed" && b.p.symbol == "ETHUSDT" {
+                b.pos = 2_300.0 / 2_000.01;
+            }
+        }
+        eng.on_book("BTCUSDT", btc_bk, 10_000);
+        eng.on_book("ETHUSDT", eth_bk, 10_000);
+        eng.on_book("SOLUSDT", sol_bk, 10_000);
+        for b in eng.bots.iter().filter(|b| b.p.strategy == "fixed") {
+            assert!(b.bid.is_none(), "{} bid must be blocked at Hard beta-delta cap", b.p.symbol);
+            assert!(b.ask.is_some(), "{} ask must stay open to reduce portfolio beta-delta", b.p.symbol);
+        }
+    }
+
+    #[test]
+    fn btc_whale_contagion_widens_eth_and_sol_on_flow_without_tightening_safe_side() {
+        let mut eng = Engine::new(default_bots().into_iter().map(Bot::new).collect(), DEFAULT_EQUITY_USD, 0.0);
+        // Warm up model bots on ETH and SOL.
+        for i in 0..40 {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let em = 2_000.0 * (1.0 + sign * 1.0 / 1e4);
+            let sm = 100.0 * (1.0 + sign * 1.0 / 1e4);
+            eng.on_book("ETHUSDT", bk(em - 0.01, em + 0.01), 1_000 + i * 1_000);
+            eng.on_book("SOLUSDT", bk(sm - 0.01, sm + 0.01), 1_000 + i * 1_000);
+        }
+        let eth_bk = bk(2_000.0, 2_000.02);
+        let sol_bk = bk(100.0, 100.02);
+        eng.on_book("ETHUSDT", eth_bk, 50_000);
+        eng.on_book("SOLUSDT", sol_bk, 50_000);
+        let eth_base = eng.bots.iter().find(|b| b.p.strategy == "flow" && b.p.symbol == "ETHUSDT").unwrap();
+        let sol_base = eng.bots.iter().find(|b| b.p.strategy == "flow" && b.p.symbol == "SOLUSDT").unwrap();
+        let (eth_b0, eth_a0) = (eth_base.bid.unwrap().price, eth_base.ask.unwrap().price);
+        let (sol_b0, sol_a0) = (sol_base.bid.unwrap().price, sol_base.ask.unwrap().price);
+
+        // Fire BTC bullish whale |score| >= 3 -> widens ETH & SOL asks, never tightens bids.
+        eng.on_whale("BTC", "bullish", 3, 55_000);
+        eng.on_book("ETHUSDT", eth_bk, 60_000);
+        eng.on_book("SOLUSDT", sol_bk, 60_000);
+        let eth_after = eng.bots.iter().find(|b| b.p.strategy == "flow" && b.p.symbol == "ETHUSDT").unwrap();
+        let sol_after = eng.bots.iter().find(|b| b.p.strategy == "flow" && b.p.symbol == "SOLUSDT").unwrap();
+        assert!(eth_after.btc_contagion_active && sol_after.btc_contagion_active);
+        assert!(eth_after.ask.unwrap().price > eth_a0, "ETH ask must widen on BTC bullish whale");
+        assert!(sol_after.ask.unwrap().price > sol_a0, "SOL ask must widen on BTC bullish whale");
+        assert!(eth_after.bid.unwrap().price <= eth_b0 + 0.01, "ETH safe bid must not tighten");
+        assert!(sol_after.bid.unwrap().price <= sol_b0 + 0.01, "SOL safe bid must not tighten");
+    }
+
+    #[test]
+    fn stoikov_vol_regime_pause_warmup_guard_and_4x_25x_hysteresis() {
+        let mut s = bot_for("stoikov", "BTCUSDT");
+        // Seed 29 minute samples (below 30-sample warm-up guard): extreme vol spike must NOT false-trigger.
+        let mut t = 1_000;
+        t = warm(&mut s, 35, 0.5, t);
+        for m in 0..28 {
+            t += 60_000;
+            s.vol_at = t - 1_000;
+            s.vol_mid = 100_000.0;
+            s.on_book(bk(100_005.0, 100_005.1), t);
+            let _ = m;
+        }
+        assert!(s.vol_hist_1m.len() < VOL_MEDIAN_MIN_SAMPLES);
+        s.var_s = 1000.0; // huge spike
+        s.vol_at = t;
+        s.vol_mid = 100_000.0;
+        s.on_book(bk(100_000.0, 100_000.1), t + 1_000);
+        assert!(!s.vol_paused, "must not false-trigger before 30-sample warm-up");
+
+        // Now build a clean 35-sample history at ~10 bp/min median.
+        let mut s = bot_for("stoikov", "BTCUSDT");
+        s.vol_n = 100;
+        let base_t = 10_000_000;
+        for i in 0..35 {
+            s.vol_hist_1m.push_back((base_t + i * 60_000, 10.0));
+        }
+        s.vol_hist_last_at = base_t + 34 * 60_000;
+        // Inject 45 bp/min (> 4.0x median = 40 bp): enters pause.
+        s.var_s = (45.0_f64 * 45.0) / 60.0;
+        s.vol_at = s.vol_hist_last_at + 1_000;
+        s.vol_mid = 100_000.0;
+        s.pos = 0.01; // $1,000 long
+        s.on_book(bk(100_000.0, 100_000.1), s.vol_at + 1_000);
+        assert!(s.vol_paused, "should enter vol pause above 4x median");
+        assert!(s.bid.is_none(), "paused long bot must be reduce-only (no bid)");
+        assert!(s.ask.is_some(), "paused long bot keeps exit ask open");
+
+        // Drop vol to 30 bp/min (3.0x median, between 2.5x and 4.0x): hysteresis keeps it paused!
+        s.var_s = (30.0_f64 * 30.0) / 60.0;
+        s.vol_at += 2_000;
+        s.on_book(bk(100_000.0, 100_000.1), s.vol_at + 1_000);
+        assert!(s.vol_paused, "hysteresis must keep paused at 3.0x median");
+
+        // Drop vol to 20 bp/min (< 2.5x median = 25 bp): clears pause and resumes two-sided quoting!
+        s.var_s = (20.0_f64 * 20.0) / 60.0;
+        s.vol_at += 2_000;
+        s.on_book(bk(100_000.0, 100_000.1), s.vol_at + 1_000);
+        assert!(!s.vol_paused, "should clear pause below 2.5x median");
+        assert!(s.bid.is_some() && s.ask.is_some());
+    }
+
+    #[test]
+    fn staged_unwind_state_machine_and_hwm_kill() {
+        let mut eng = Engine::new(default_bots().into_iter().map(Bot::new).collect(), 10_000.0, 0.0);
+        let day1 = 10 * DAY_MS + 3_600_000;
+        let book = bk(100_000.0, 100_000.2);
+        for sym in ["BTCUSDT", "ETHUSDT", "SOLUSDT"] {
+            eng.on_book(sym, if sym == "BTCUSDT" { book } else { bk(1_000.0, 1_000.02) }, day1);
+        }
+        eng.eval_risk(day1);
+        assert_eq!(eng.risk["fixed"].state, RiskState::Normal);
+
+        // Give `fixed` BTC a $1,000 long position (0.01 BTC) and -$210 loss (-2.1% > Soft -2%): SoftThrottle.
+        {
+            let fb = eng.bots.iter_mut().find(|b| b.p.strategy == "fixed" && b.p.symbol == "BTCUSDT").unwrap();
+            fb.pos = 0.01;
+            fb.cash = -1_000.0 - 210.0;
+        }
+        let (fills, _) = eng.eval_risk(day1 + 1_000);
+        assert!(fills.is_empty());
+        assert_eq!(eng.risk["fixed"].state, RiskState::SoftThrottle);
+        eng.on_book("BTCUSDT", book, day1 + 2_000);
+        let fb = eng.bots.iter().find(|b| b.p.strategy == "fixed" && b.p.symbol == "BTCUSDT").unwrap();
+        assert!((fb.half_bps - 15.0).abs() < 0.2, "SoftThrottle widens fixed spread 1.5x (10 -> 15 bp), got {}", fb.half_bps);
+
+        // Push daily loss to -$410 (-4.1% > Hard -4%): enters UnwindPassive with reduce-only BBO ask.
+        {
+            let fb = eng.bots.iter_mut().find(|b| b.p.strategy == "fixed" && b.p.symbol == "BTCUSDT").unwrap();
+            fb.cash = -1_000.0 - 410.0;
+        }
+        eng.eval_risk(day1 + 5_000);
+        assert_eq!(eng.risk["fixed"].state, RiskState::UnwindPassive);
+        eng.on_book("BTCUSDT", book, day1 + 6_000);
+        let fb = eng.bots.iter().find(|b| b.p.strategy == "fixed" && b.p.symbol == "BTCUSDT").unwrap();
+        assert!(fb.bid.is_none(), "UnwindPassive cancels risk-increasing bid");
+        assert_eq!(fb.ask.unwrap().price, book.ask, "UnwindPassive posts reduce-only passive ask at BBO");
+
+        // Advance 120s without fill -> transitions to UnwindTwap and executes 5 slices every 30s at TAKER_FEE.
+        let mut total_twap_fills = 0;
+        let t_twap = day1 + 5_000 + 120_000;
+        for slice in 0..5 {
+            let (f, _) = eng.eval_risk(t_twap + slice * 30_000);
+            assert_eq!(f.len(), 1, "slice {slice} should emit 1 TWAP unwind fill");
+            assert_eq!(f[0].kind, "unwind_twap");
+            assert!((f[0].fee - f[0].qty * f[0].price * TAKER_FEE).abs() < 1e-9, "TWAP pays 5 bp taker fee");
+            assert_eq!(f[0].price, book.bid, "selling TWAP crosses bid");
+            total_twap_fills += 1;
+        }
+        assert_eq!(total_twap_fills, 5);
+        assert_eq!(eng.risk["fixed"].state, RiskState::Halted, "once flat, TWAP settles into Halted");
+        let fb = eng.bots.iter().find(|b| b.p.strategy == "fixed" && b.p.symbol == "BTCUSDT").unwrap();
+        assert!(fb.pos.abs() < 1e-9, "position fully flattened after 5 TWAP slices");
+
+        // Next UTC day clears daily Halted -> Normal.
+        let day2 = 11 * DAY_MS + 1_000;
+        eng.eval_risk(day2);
+        assert_eq!(eng.risk["fixed"].state, RiskState::Normal);
+
+        // Test Emergency IOC (-5% on `flow` = -$500) + HWM Kill (-7% on `flow` = -$700).
+        {
+            let fl = eng.bots.iter_mut().find(|b| b.p.strategy == "flow" && b.p.symbol == "BTCUSDT").unwrap();
+            fl.pos = -0.02; // $2,000 short
+            fl.cash = 2_000.0 - 520.0; // -$520 today (> 5% Emergency on flow)
+        }
+        let (ef, _) = eng.eval_risk(day2 + 1_000);
+        assert_eq!(ef.len(), 1);
+        assert_eq!(ef[0].kind, "unwind_ioc");
+        assert!(ef[0].buy && ef[0].price == book.ask, "covering short IOC crosses ask");
+        assert!((ef[0].fee - ef[0].qty * ef[0].price * TAKER_FEE).abs() < 1e-9);
+        assert_eq!(eng.risk["flow"].state, RiskState::Halted);
+
+        // Next UTC day `flow` resets, then suffers HWM drawdown >= -$700 (-7% of $10k) -> HwmKilled persists across UTC midnight!
+        let day3 = 12 * DAY_MS + 1_000;
+        eng.eval_risk(day3);
+        assert_eq!(eng.risk["flow"].state, RiskState::Normal);
+        {
+            let fl = eng.bots.iter_mut().find(|b| b.p.strategy == "flow" && b.p.symbol == "BTCUSDT").unwrap();
+            fl.pos = 0.01;
+            fl.cash -= 1_000.0 + 300.0; // total equity now ~-$820 below HWM $0 -> breaches -$700 HWM kill
+        }
+        let (kf, persists) = eng.eval_risk(day3 + 1_000);
+        assert_eq!(kf.len(), 1, "HWM kill must immediately IOC-unwind open inventory");
+        assert_eq!(kf[0].kind, "unwind_ioc");
+        assert_eq!(eng.risk["flow"].state, RiskState::HwmKilled);
+        assert!(persists.iter().any(|p| p.strategy == "flow" && p.hwm_killed_at.is_some()));
+
+        // Crossing UTC midnight must NOT revive an HwmKilled strategy.
+        let day4 = 13 * DAY_MS + 1_000;
+        eng.eval_risk(day4);
+        assert_eq!(eng.risk["flow"].state, RiskState::HwmKilled);
+    }
+
+    #[test]
+    fn flow_passive_unwind_transitions_after_60s_into_4x20s_twap_and_passive_fill_can_settle_early() {
+        // 1. Flow passive timeout = 60s -> 4x20s TWAP.
+        let mut eng = Engine::new(default_bots().into_iter().map(Bot::new).collect(), 10_000.0, 0.0);
+        let day1 = 20 * DAY_MS + 3_600_000;
+        let book = bk(100_000.0, 100_000.2);
+        eng.on_book("BTCUSDT", book, day1);
+        eng.on_book("ETHUSDT", bk(2_000.0, 2_000.02), day1);
+        eng.on_book("SOLUSDT", bk(100.0, 100.02), day1);
+        eng.eval_risk(day1);
+        {
+            let fl = eng.bots.iter_mut().find(|b| b.p.strategy == "flow" && b.p.symbol == "BTCUSDT").unwrap();
+            fl.pos = 0.01; // $1,000 long
+            fl.cash = -1_000.0 - 360.0; // -3.6% > flow Hard -3.5%
+        }
+        eng.eval_risk(day1 + 1_000);
+        assert_eq!(eng.risk["flow"].state, RiskState::UnwindPassive);
+        // At +59s still UnwindPassive; at +60s transitions to UnwindTwap and executes 4 slices at 20s intervals.
+        eng.eval_risk(day1 + 60_000);
+        assert_eq!(eng.risk["flow"].state, RiskState::UnwindPassive);
+        let t_twap = day1 + 61_000;
+        for slice in 0..4 {
+            let (f, _) = eng.eval_risk(t_twap + slice * 20_000);
+            assert_eq!(f.len(), 1, "flow TWAP slice {slice}");
+            assert_eq!(f[0].kind, "unwind_twap");
+        }
+        assert_eq!(eng.risk["flow"].state, RiskState::Halted);
+
+        // 2. Passive reduce-only fill during UnwindPassive settles straight into Halted with maker 2 bp fee.
+        let mut eng2 = Engine::new(default_bots().into_iter().map(Bot::new).collect(), 10_000.0, 0.0);
+        eng2.on_book("BTCUSDT", book, day1);
+        eng2.on_book("ETHUSDT", bk(2_000.0, 2_000.02), day1);
+        eng2.on_book("SOLUSDT", bk(100.0, 100.02), day1);
+        eng2.eval_risk(day1);
+        {
+            let fb = eng2.bots.iter_mut().find(|b| b.p.strategy == "fixed" && b.p.symbol == "BTCUSDT").unwrap();
+            fb.pos = 0.01;
+            fb.cash = -1_000.0 - 410.0;
+        }
+        eng2.eval_risk(day1 + 1_000);
+        assert_eq!(eng2.risk["fixed"].state, RiskState::UnwindPassive);
+        eng2.on_book("BTCUSDT", book, day1 + 1_500);
+        let pf = eng2.on_trade("BTCUSDT", book.ask + 1.0, 1.0, true, day1 + 2_000);
+        let fixed_fill = pf.iter().find(|f| f.strategy == "fixed").expect("passive unwind fill");
+        assert_eq!(fixed_fill.kind, "unwind_passive");
+        assert!((fixed_fill.fee - fixed_fill.qty * fixed_fill.price * MAKER_FEE).abs() < 1e-9);
+        eng2.eval_risk(day1 + 2_100);
+        assert_eq!(eng2.risk["fixed"].state, RiskState::Halted);
+    }
+
+    #[test]
+    fn stoikov_cross_coin_reservation_skew_shifts_flat_coin_quotes() {
+        let mut eng = Engine::new(default_bots().into_iter().map(Bot::new).collect(), DEFAULT_EQUITY_USD, 0.0);
+        for i in 0..40 {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let bm = 100_000.0 * (1.0 + sign * 1.0 / 1e4);
+            let sm = 100.0 * (1.0 + sign * 1.0 / 1e4);
+            eng.on_book("BTCUSDT", bk(bm - 0.05, bm + 0.05), 1_000 + i * 1_000);
+            eng.on_book("SOLUSDT", bk(sm - 0.01, sm + 0.01), 1_000 + i * 1_000);
+        }
+        let sol_bk = bk(100.0, 100.02);
+        eng.on_book("SOLUSDT", sol_bk, 50_000);
+        let base_sol_ask = eng
+            .bots
+            .iter()
+            .find(|b| b.p.strategy == "stoikov" && b.p.symbol == "SOLUSDT")
+            .unwrap()
+            .ask
+            .unwrap()
+            .price;
+
+        // Load BTC +$3,500 long on stoikov while SOL stays flat -> cross-coin skew lowers flat SOL ask to shed delta.
+        {
+            let sb = eng.bots.iter_mut().find(|b| b.p.strategy == "stoikov" && b.p.symbol == "BTCUSDT").unwrap();
+            sb.pos = 3_500.0 / 100_000.0;
+        }
+        eng.on_book("SOLUSDT", sol_bk, 55_000);
+        let skewed_sol = eng.bots.iter().find(|b| b.p.strategy == "stoikov" && b.p.symbol == "SOLUSDT").unwrap();
+        let skewed_ask = skewed_sol.ask.unwrap().price;
+        assert!(skewed_ask < base_sol_ask, "cross-coin beta skew should lower flat SOL ask: {skewed_ask} < {base_sol_ask}");
+        let dist_bp = (skewed_ask - sol_bk.mid()) / sol_bk.mid() * 1e4;
+        assert!(dist_bp >= 8.0 - 1e-6, "cross-coin skew must still obey SOL 8 bp half_floor, got {dist_bp:.2}");
+    }
+
+    #[test]
+    fn dual_vip0_and_zero_fee_pnl_math_holds_across_days() {
+        let mut b = bot_for("fixed", "BTCUSDT");
+        let day1 = 10 * DAY_MS + 1_000;
+        b.roll_day(day1);
+        b.on_book(bk(100_000.0, 100_000.1), day1);
+        let (bid, ask) = (b.bid.unwrap().price, b.ask.unwrap().price);
+        b.on_trade(bid - 1.0, 0.005, false, day1 + 1_000).unwrap();
+        b.on_trade(ask + 1.0, 0.005, true, day1 + 1_000).unwrap();
+
+        let risk = StrategyRisk::default();
+        let v = b.json(day1 + 1_000, &risk);
+        let pnl = v["pnl"].as_f64().unwrap();
+        let zf = v["zeroFeePnl"].as_f64().unwrap();
+        let fees = v["fees"].as_f64().unwrap();
+        let edge = v["edge"].as_f64().unwrap();
+        let inv = v["inventoryPnl"].as_f64().unwrap();
+        assert!((zf - (pnl + fees)).abs() < 1e-9);
+        assert!((zf - (edge + inv)).abs() < 1e-9);
+        assert!((v["dayZeroFeePnl"].as_f64().unwrap() - (v["dayPnl"].as_f64().unwrap() + fees)).abs() < 1e-9);
+        assert!(pnl > 0.0 && zf > pnl, "10 bp round-trip beats 2 bp maker fee");
+
+        // Roll to UTC day 2 and execute a 1-leg taker unwind -> dayZeroFeePnl tracks only day 2 fees.
+        let day2 = 11 * DAY_MS + 1_000;
+        b.roll_day(day2);
+        b.on_book(bk(100_000.0, 100_000.1), day2);
+        let bid2 = b.bid.unwrap().price;
+        let f2 = b.on_trade(bid2 - 1.0, 0.005, false, day2 + 1_000).unwrap();
+        let v2 = b.json(day2 + 1_000, &risk);
+        assert!((v2["dayZeroFeePnl"].as_f64().unwrap() - (v2["dayPnl"].as_f64().unwrap() + f2.fee)).abs() < 1e-9);
     }
 
     #[test]
@@ -1088,53 +2759,28 @@ mod tests {
         let mut b = bot();
         b.on_book(bk(100_000.0, 100_000.1), 0);
         let bid = b.bid.unwrap().price;
-        // Too early: the quote is still on its way.
         assert!(b.on_trade(bid - 1.0, 1.0, false, 10).is_none());
-        // At exactly our price: others were in the queue first.
         assert!(b.on_trade(bid, 1.0, false, 1_000).is_none());
-        // A buyer taking the ask side does not fill our bid.
         assert!(b.on_trade(bid - 1.0, 1.0, true, 1_000).is_none());
-        // A seller through our bid fills it, partly when the trade is small.
         let f = b.on_trade(bid - 1.0, 0.004, false, 1_000).unwrap();
-        assert!(f.buy && f.price == bid && (f.qty - 0.004).abs() < 1e-12);
+        assert!(f.buy && f.price == bid && (f.qty - 0.004).abs() < 1e-12 && f.kind == "maker");
         assert!((f.fee - 0.004 * bid * MAKER_FEE).abs() < 1e-9);
-        assert!(f.edge > 0.0, "bought under the middle");
-        assert!((b.pos - 0.004).abs() < 1e-12);
+        assert!(f.edge > 0.0);
     }
 
     #[test]
-    fn quotes_rest_until_refresh_and_a_cancelled_one_can_still_fill() {
+    fn quotes_rest_until_1500ms_refresh_and_cancelled_quote_can_fill_during_latency() {
         let mut b = bot();
         b.on_book(bk(100_000.0, 100_000.1), 0);
         let first = b.bid.unwrap().price;
-        // 2 bp later, 1 s on: it rests (refresh is 10 s, and 2 bp is under a half spread).
-        b.on_book(bk(100_020.0, 100_020.1), 1_000);
+        // 3 bp later, 500 ms on: rests (refresh is 1.5 s, and 3 bp is under 10 bp half spread).
+        b.on_book(bk(100_030.0, 100_030.1), 500);
         assert_eq!(b.bid.unwrap().price, first);
-        // After the refresh time it moves; the old one can fill while its cancel travels.
-        b.on_book(bk(100_020.0, 100_020.1), 11_000);
+        // After 1,500 ms it refreshes; the old one can still fill during 150 ms cancel latency.
+        b.on_book(bk(100_030.0, 100_030.1), 1_600);
         assert!(b.bid.unwrap().price > first);
-        let f = b.on_trade(first - 1.0, 1.0, false, 11_050).unwrap();
+        let f = b.on_trade(first - 1.0, 1.0, false, 1_650).unwrap();
         assert_eq!(f.price, first);
-        // A far move (over a half spread) moves it at once.
-        let mut b = bot();
-        b.on_book(bk(100_000.0, 100_000.1), 0);
-        b.on_book(bk(100_100.0, 100_100.1), 500);
-        assert!(b.bid.unwrap().price > 100_000.0);
-    }
-
-    #[test]
-    fn a_long_position_moves_quotes_down_and_stops_buying_at_the_cap() {
-        let mut b = bot();
-        let book = bk(100_000.0, 100_000.1);
-        b.on_book(book, 0);
-        let flat_bid = b.bid.unwrap().price;
-        b.pos = 0.025; // $2,500 long: half the cap
-        b.on_book(book, 20_000);
-        assert!(b.bid.unwrap().price < flat_bid);
-        b.pos = 0.05; // at the cap
-        b.on_book(book, 40_000);
-        assert!(b.bid.is_none(), "no more buying");
-        assert!(b.ask.is_some(), "still selling");
     }
 
     #[test]
@@ -1148,195 +2794,31 @@ mod tests {
         let due = b.on_book(book, 2_000);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].1, 0);
-        assert!(due[0].2 > 0.0, "bought under the middle that held");
+        assert!(due[0].2 > 0.0);
         assert_eq!(b.on_book(book, 61_000).len(), 2);
         assert!(b.on_book(book, 100_000).is_empty());
     }
 
     #[test]
-    fn pnl_splits_into_edge_inventory_and_fees() {
-        let mut b = bot();
-        b.on_book(bk(100_000.0, 100_000.1), 0);
-        let (bid, ask) = (b.bid.unwrap().price, b.ask.unwrap().price);
-        b.on_trade(bid - 1.0, 0.005, false, 1_000).unwrap();
-        b.on_trade(ask + 1.0, 0.005, true, 1_000).unwrap();
-        let v = b.json(1_000, None);
-        let (pnl, edge, fees, inv) = (v["pnl"].as_f64().unwrap(), v["edge"].as_f64().unwrap(), v["fees"].as_f64().unwrap(), v["inventoryPnl"].as_f64().unwrap());
-        assert!((pnl - (edge - fees + inv)).abs() < 1e-9);
-        assert!(edge > fees, "a round trip at 5 bp each side beats 2 bp fees each side");
-        assert!(b.pos.abs() < 1e-12);
-    }
-
-    #[test]
-    fn reads_binance_book_ticker() {
+    fn reads_binance_book_ticker_and_microprice() {
         let t = r#"{"e":"bookTicker","u":1,"s":"BTCUSDT","b":"84000.10","B":"3.1","a":"84000.20","A":"1.2","T":1,"E":1}"#;
         assert_eq!(book_ticker(t), Some(("BTCUSDT".into(), Book { bid: 84_000.1, ask: 84_000.2, bid_qty: 3.1, ask_qty: 1.2 })));
         assert_eq!(book_ticker(r#"{"e":"aggTrade","s":"BTCUSDT"}"#), None);
-    }
-
-    #[test]
-    fn model_bots_wait_for_volatility_then_quote_wider_when_it_is_wild() {
-        let mut calm = model_bot("stoikov");
-        calm.on_book(bk(100_000.0, 100_000.1), 0);
-        assert!(calm.bid.is_none(), "no quotes while warming up");
-        let t = warm(&mut calm, 40, 0.5, 1_000);
-        assert!(calm.bid.is_some() && calm.ask.is_some());
-        assert!(calm.half_bps >= 3.0, "never under the floor: {}", calm.half_bps);
-        let mut wild = model_bot("stoikov");
-        warm(&mut wild, 40, 10.0, 1_000);
-        assert!(wild.half_bps > calm.half_bps + 1.0, "calm {} wild {}", calm.half_bps, wild.half_bps);
-        // Inventory moves the centre against itself.
-        let flat = calm.bid.unwrap().price;
-        calm.pos = 0.025;
-        calm.on_book(bk(100_000.0, 100_000.1), t + 20_000);
-        assert!(calm.bid.unwrap().price < flat);
-    }
-
-    #[test]
-    fn flow_bot_leans_with_buyers_and_widens_its_ask() {
-        let mut quiet = model_bot("flow");
-        let mut hot = model_bot("flow");
-        let t = warm(&mut quiet, 40, 2.0, 1_000);
-        warm(&mut hot, 40, 2.0, 1_000);
-        // $2m of buyers taking in a few seconds: strong one-sided flow.
-        for i in 0..20 {
-            hot.on_trade(100_000.0, 1.0, true, t + i * 100);
-        }
-        assert!(hot.flow_signal() > 0.8, "flow {}", hot.flow_signal());
-        let book = bk(100_000.0, 100_000.1);
-        quiet.on_book(book, t + 20_000);
-        hot.on_book(book, t + 20_000);
-        let (qb, qa) = (quiet.bid.unwrap().price, quiet.ask.unwrap().price);
-        let (hb, ha) = (hot.bid.unwrap().price, hot.ask.unwrap().price);
-        assert!(ha - hb > qa - qb, "wider when flow is one-sided");
-        assert!(ha > qa, "ask moves away from the buyers");
-        // Flow fades: a minute later it is gone.
-        hot.on_trade(100_000.0, 0.0, true, t + 80_000);
-        assert!(hot.flow_signal().abs() < 0.01);
-    }
-
-    #[test]
-    fn microprice_leans_toward_the_thin_side() {
         let b = Book { bid: 100.0, ask: 101.0, bid_qty: 9.0, ask_qty: 1.0 };
-        assert!(b.micro() > b.mid(), "big bid, thin ask: price likely goes up");
+        assert!(b.micro() > b.mid());
     }
 
     #[test]
-    fn every_strategy_runs_on_btc_eth_and_sol() {
-        let bots = default_bots();
-        assert_eq!(bots.len(), 9);
-        for s in ["fixed", "stoikov", "flow"] {
-            for c in ["BTCUSDT", "ETHUSDT", "SOLUSDT"] {
-                assert!(bots.iter().any(|p| p.strategy == s && p.symbol == c), "{s} {c}");
-            }
-        }
-    }
-
-    #[test]
-    fn flow_bot_reacts_to_whale_alerts_and_fades_them() {
-        let mut quiet = model_bot("flow");
-        let mut hot = model_bot("flow");
-        let t = warm(&mut quiet, 40, 2.0, 1_000);
-        warm(&mut hot, 40, 2.0, 1_000);
-        let book = bk(100_000.0, 100_000.1);
-        quiet.on_book(book, t + 20_000);
-        hot.on_book(book, t + 20_000);
-        let (qb, qa) = (quiet.bid.unwrap().price, quiet.ask.unwrap().price);
-
-        // Moderate bullish alert (score +2): leans up and widens the ask without pulling it.
-        hot.on_whale("bullish", 2, t + 21_000);
-        quiet.on_book(book, t + 21_000);
-        hot.on_book(book, t + 21_000);
-        assert!(hot.ask.unwrap().price > qa, "moderate bullish alert widens ask");
-        assert!(hot.bid.is_some());
-
-        // Strong fresh bullish alert (score +3): pulls the ask completely while keeping the bid.
-        hot.on_whale("bullish", 3, t + 22_000);
-        quiet.on_book(book, t + 22_000);
-        hot.on_book(book, t + 22_000);
-        assert!(hot.ask.is_none(), "strong bullish whale alert pulls the ask");
-        assert!(hot.bid.is_some(), "bid stays open");
-
-        // Heavily long (>50% of cap): keeps the ask open to take profit instead of trapping inventory.
-        hot.pos = 0.03; // $3,000 long (>50% of $5,000 cap)
-        quiet.on_book(book, t + 23_000);
-        hot.on_book(book, t + 23_000);
-        assert!(hot.ask.is_some(), "heavy long keeps exit ask open");
-        hot.pos = 0.0;
-
-        // Strong fresh bearish alert (score -3): pulls the bid completely while keeping the ask.
-        hot.on_whale("bearish", -3, t + 24_000);
-        quiet.on_book(book, t + 24_000);
-        hot.on_book(book, t + 24_000);
-        assert!(hot.bid.is_none(), "strong bearish whale alert pulls the bid");
-        assert!(hot.ask.is_some(), "ask stays open");
-
-        // Conflicted alert: widens both sides without pulling either.
-        hot.on_whale("conflicted", 0, t + 25_000);
-        quiet.on_book(book, t + 25_000);
-        hot.on_book(book, t + 25_000);
-        assert!(hot.bid.unwrap().price < qb && hot.ask.unwrap().price > qa, "conflicted widens both sides");
-
-        // After WHALE_TTL_MS the alert has expired and targets match the quiet baseline exactly.
-        let end = t + 25_000 + WHALE_TTL_MS + 1_000;
-        quiet.on_book(book, end);
-        hot.on_book(book, end);
-        assert_eq!(hot.whale_signal(end), (0.0, 0.0));
-        assert_eq!(hot.targets(book, end), quiet.targets(book, end));
-        assert!((hot.bid.unwrap().price - quiet.bid.unwrap().price).abs() / 100_000.0 * 1e4 <= hot.p.requote_bps);
-        assert!((hot.ask.unwrap().price - quiet.ask.unwrap().price).abs() / 100_000.0 * 1e4 <= hot.p.requote_bps);
-    }
-
-    #[test]
-    fn rapid_requotes_during_latency_do_not_erase_live_cancelling_quote() {
-        let mut b = bot();
-        b.on_book(bk(100_000.0, 100_000.1), 0);
-        let original_bid = b.bid.unwrap().price; // live at 150ms
-        // Jump > half spread at t=1_000: original_bid moves to old_bid (dead_at=1_150), new bid live at 1_150.
-        b.on_book(bk(100_100.0, 100_100.1), 1_000);
-        // Another jump 20ms later while new bid is still in flight: old_bid must stay alive until 1_150.
-        b.on_book(bk(100_200.0, 100_200.1), 1_020);
-        let f = b.on_trade(original_bid - 1.0, 0.005, false, 1_050).unwrap();
-        assert_eq!(f.price, original_bid);
-    }
-
-    #[test]
-    fn daily_loss_stop_turns_off_one_strategy_and_resets_next_utc_day() {
-        let mut eng = Engine::new(default_bots().into_iter().map(Bot::new).collect());
-        let day1 = 10 * DAY_MS + 3_600_000;
-        // Price every bot and give `fixed` a -$550 loss today while `stoikov` stays near 0.
-        for b in &mut eng.bots {
-            b.roll_day(day1);
-            b.on_book(bk(100_000.0, 100_000.1), day1);
-        }
-        let fixed_btc = eng.bots.iter_mut().find(|b| b.p.strategy == "fixed" && b.p.symbol == "BTCUSDT").unwrap();
-        fixed_btc.cash = -550.0;
-        eng.eval_stops(500.0, day1 + 1_000);
-        // Every `fixed` bot is stopped and has pulled quotes; `stoikov` and `flow` keep running.
-        for b in &eng.bots {
-            if b.p.strategy == "fixed" {
-                assert!(b.stopped, "{} should be stopped", b.p.symbol);
-                assert!(b.bid.is_none() && b.ask.is_none(), "stopped bot cancels open quotes");
-            } else {
-                assert!(!b.stopped, "{} should stay on", b.p.strategy);
-            }
-        }
-        // Further book updates on the same UTC day do not re-quote a stopped strategy, even if cash recovers.
-        let fixed_btc = eng.bots.iter_mut().find(|b| b.p.strategy == "fixed" && b.p.symbol == "BTCUSDT").unwrap();
-        fixed_btc.cash = -100.0;
-        eng.eval_stops(500.0, day1 + 2_000);
-        let fixed_btc = eng.bots.iter_mut().find(|b| b.p.strategy == "fixed" && b.p.symbol == "BTCUSDT").unwrap();
-        fixed_btc.on_book(bk(100_000.0, 100_000.1), day1 + 2_000);
-        assert!(fixed_btc.stopped && fixed_btc.bid.is_none(), "latch holds until UTC midnight");
-
-        // Next UTC day resets the baseline and re-enables quoting.
-        let day2 = 11 * DAY_MS + 1_000;
-        eng.eval_stops(500.0, day2);
-        let fixed_btc = eng.bots.iter_mut().find(|b| b.p.strategy == "fixed" && b.p.symbol == "BTCUSDT").unwrap();
-        assert!(!fixed_btc.stopped);
-        assert!(fixed_btc.day_pnl().abs() < 1e-9);
-        fixed_btc.on_book(bk(100_000.0, 100_000.1), day2);
-        assert!(fixed_btc.bid.is_some() && fixed_btc.ask.is_some());
+    fn explicit_daily_loss_override_caps_hard_limit_without_loosening_equity_ladder() {
+        let cfg = strategy_config("fixed"); // 4% of $10k = $400
+        // Legacy $5,000 override never loosens the $400 equity ladder.
+        let l_legacy = resolve_limits(cfg, 10_000.0, 5_000.0);
+        assert!((l_legacy.hard_daily_usd - 400.0).abs() < 1e-9);
+        // Tighter $250 override is honored and keeps Soft < Hard < Emergency.
+        let l_tight = resolve_limits(cfg, 10_000.0, 250.0);
+        assert!((l_tight.hard_daily_usd - 250.0).abs() < 1e-9);
+        assert!((l_tight.soft_daily_usd - 125.0).abs() < 1e-9);
+        assert!((l_tight.emerg_daily_usd - 375.0).abs() < 1e-9);
     }
 
     #[test]

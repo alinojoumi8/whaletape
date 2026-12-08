@@ -1,8 +1,8 @@
 /**
  * Paper market-making tab inside Training: compares the live strategies
- * (`fixed`, `stoikov`, `flow`) across BTC, ETH and SOL — PnL split into
- * spread edge, inventory and fees, fill counts, 1s/10s/60s markouts,
- * inventory over time, whale protection state, and per-strategy daily stops.
+ * (`fixed`, `stoikov`, `flow`) across BTC, ETH and SOL — VIP-0 & zero-fee PnL,
+ * spread edge, inventory & fees, portfolio beta-delta, risk/unwind state,
+ * 1s/10s/60s markouts, inventory over time, and whale/vol protection.
  */
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from 'solid-js';
 import { errorText, json } from '../lib/api';
@@ -12,6 +12,15 @@ import { coinOf, price as fmt, usd } from './model';
 
 const REFRESH_MS = 3_000;
 const HOURS_OPTIONS = [1, 6, 24, 168] as const;
+
+export type MmRiskState =
+  | 'normal'
+  | 'soft_throttle'
+  | 'unwind_passive'
+  | 'unwind_twap'
+  | 'emergency_ioc'
+  | 'halted'
+  | 'hwm_killed';
 
 export interface MmQuote {
   price: number;
@@ -42,25 +51,38 @@ export interface MmBot {
   params: {
     model: string;
     halfSpreadBps: number;
+    halfFloorBps?: number;
     orderUsd: number;
     maxPosUsd: number;
     skew: number;
+    refreshMs?: number;
+    beta?: number;
     makerFee: number;
+    takerFee?: number;
   };
   halfBps: number;
   vol1mBps: number | null;
+  volMedian1mBps?: number | null;
+  volPaused?: boolean;
   warmingUp: boolean;
+  riskState?: MmRiskState;
   stopped: boolean;
   stoppedAt: number | null;
   flow: number;
   whale: MmWhale | null;
+  btcWhaleContagion?: boolean;
   mid: number | null;
   bid: MmQuote | null;
   ask: MmQuote | null;
   pos: number;
   posUsd: number;
+  effectiveCapUsd?: number;
+  effectiveOrderUsd?: number;
+  invUtil?: number;
   pnl: number;
+  zeroFeePnl?: number;
   dayPnl: number;
+  dayZeroFeePnl?: number;
   edge: number;
   fees: number;
   inventoryPnl: number;
@@ -74,7 +96,9 @@ export interface MmBot {
 export interface MmStrategy {
   strategy: string;
   pnl: number;
+  zeroFeePnl?: number;
   dayPnl: number;
+  dayZeroFeePnl?: number;
   edge: number;
   fees: number;
   inventoryPnl: number;
@@ -83,7 +107,16 @@ export interface MmStrategy {
   posUsd: number;
   grossPosUsd: number;
   maxPosUsd: number;
+  maxGrossUsd?: number;
+  betaDeltaUsd?: number;
+  betaSoftUsd?: number;
+  betaHardUsd?: number;
+  equityUsd?: number;
+  hwmEquity?: number;
+  hwmDdUsd?: number;
   dailyLossLimitUsd: number;
+  riskState?: MmRiskState;
+  riskStateSince?: number;
   stopped: boolean;
   stoppedAt: number | null;
   window: MmWindow | null;
@@ -95,6 +128,9 @@ export interface MmResponse {
   on: boolean;
   hours: number;
   now: number;
+  equityUsd?: number;
+  refreshMs?: number;
+  takerFee?: number;
   dailyLossLimitUsd: number;
   strategies: MmStrategy[];
   bots: MmBot[];
@@ -108,15 +144,32 @@ const STRATEGY_LABEL: Record<string, string> = {
 };
 
 const STRATEGY_DESC: Record<string, string> = {
-  fixed: '5 bp fixed spread + inventory skew',
-  stoikov: 'Volatility-scaled spread + reservation shift',
-  flow: 'Microprice + aggressor flow + whale alerts',
+  fixed: '10/14 bp control + vol-tier clips + linear taper',
+  stoikov: 'GLFT vol-scaled spread + inv-vol sizing + vol pause',
+  flow: 'Microprice + lean 0.25 + whale/BTC defense',
+};
+
+const RISK_BADGE: Record<MmRiskState, { label: string; cls: 'bull' | 'warn' | 'bear' }> = {
+  normal: { label: 'Live', cls: 'bull' },
+  soft_throttle: { label: 'SOFT THROTTLE', cls: 'warn' },
+  unwind_passive: { label: 'UNWIND PASSIVE', cls: 'warn' },
+  unwind_twap: { label: 'UNWIND TWAP', cls: 'bear' },
+  emergency_ioc: { label: 'EMERG IOC', cls: 'bear' },
+  halted: { label: 'HALTED', cls: 'bear' },
+  hwm_killed: { label: 'HWM KILLED', cls: 'bear' },
 };
 
 const bp = (v: number | null | undefined): string => (v == null || !Number.isFinite(v) ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(1)}`);
 const bpTone = (v: number | null | undefined): string => (v == null ? 'dim' : v > 0.05 ? 'bull' : v < -0.05 ? 'bear' : '');
 const volFmt = (v: number): string => (v >= 1_000_000 ? `$${(v / 1_000_000).toFixed(2)}M` : v >= 1_000 ? `$${(v / 1_000).toFixed(1)}k` : `$${v.toFixed(0)}`);
 const windowLabel = (h: number): string => (h === 168 ? '7d' : `${h}h`);
+
+function riskBadge(state: MmRiskState | undefined, stopped: boolean, warming: boolean, on: boolean) {
+  if (state && state !== 'normal') return RISK_BADGE[state];
+  if (stopped) return { label: 'STOPPED', cls: 'bear' as const };
+  if (warming) return { label: 'Warming', cls: 'warn' as const };
+  return on ? RISK_BADGE.normal : { label: 'Off', cls: 'warn' as const };
+}
 
 /** Maps a series of `[at, value]` points into SVG coordinates over `[t0, t1]` and `[-bound, +bound]`. */
 function linePoints(pts: [number, number][], t0: number, t1: number, bound: number, width: number, height: number, pad = 4): string {
@@ -167,14 +220,19 @@ function InventoryChart(props: { bots: MmBot[]; strategy: MmStrategy | null; hou
     if (props.strategy) {
       return props.bots
         .filter((b) => b.strategy === props.strategy!.strategy)
-        .map((b) => ({ key: coinOf(b.symbol), pts: b.inventorySeries, maxPos: b.params.maxPosUsd, last: b.posUsd }));
+        .map((b) => ({
+          key: coinOf(b.symbol),
+          pts: b.inventorySeries,
+          maxPos: b.effectiveCapUsd ?? b.params.maxPosUsd,
+          last: b.posUsd,
+        }));
     }
     return [];
   });
   const bound = createMemo(() => {
     const fromBots = rows().flatMap((r) => r.pts.map(([, v]) => Math.abs(v)));
     const peak = Math.max(0, ...fromBots);
-    const cap = props.strategy ? 5_000 : 15_000;
+    const cap = Math.max(3_000, ...rows().map((r) => r.maxPos));
     return Math.max(cap, peak * 1.1);
   });
   const coinClass = (coin: string) => (coin === 'BTC' ? 'mm-c0' : coin === 'ETH' ? 'mm-c1' : 'mm-c2');
@@ -265,12 +323,10 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
           <span class="tr-mm-pill" classList={{ on: data()?.on === true }}>
             {data()?.on ? tl('Paper live') : tl('Off')}
           </span>
-          <Show when={(data()?.dailyLossLimitUsd ?? 0) > 0}>
-            <span class="dim">
-              {tl('Daily stop')} {usd(data()!.dailyLossLimitUsd)}/{tl('strategy')} · {tl('Max pos')} $5,000/{tl('coin')}
-            </span>
-          </Show>
-          <span class="dim">{tl('Retail maker fee 0.02% · fills through quote only')}</span>
+          <span class="dim">
+            {tl('Ref eq')} {usd(data()?.equityUsd ?? 10_000)}/{tl('strategy')} · {((data()?.refreshMs ?? 1_500) / 1_000).toFixed(1)}s {tl('refresh')}
+          </span>
+          <span class="dim">{tl('VIP-0 0.02% maker / 0.05% unwind taker · 0-fee shown side-by-side')}</span>
         </div>
         <div class="tr-mm-controls">
           <div class="chips">
@@ -307,13 +363,27 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
                 {(s) => {
                   const stratBots = () => d().bots.filter((b) => b.strategy === s.strategy);
                   const warming = () => stratBots().some((b) => b.warmingUp);
+                  const badge = () => riskBadge(s.riskState, s.stopped, warming(), d().on);
+                  const zfPnl = () => s.zeroFeePnl ?? s.pnl + s.fees;
+                  const zfDay = () => s.dayZeroFeePnl ?? s.dayPnl;
+                  const betaDelta = () => s.betaDeltaUsd ?? s.posUsd;
+                  const betaHard = () => s.betaHardUsd ?? s.maxPosUsd;
+                  const betaSoft = () => s.betaSoftUsd ?? betaHard() * 0.7;
+                  const betaTone = () => {
+                    const a = Math.abs(betaDelta());
+                    return a >= betaHard() ? 'bear' : a >= betaSoft() ? 'warn' : betaDelta() > 1 ? 'bull' : betaDelta() < -1 ? 'bear' : '';
+                  };
                   const lossPct = () => (s.dailyLossLimitUsd > 0 && s.dayPnl < 0 ? Math.min(100, (-s.dayPnl / s.dailyLossLimitUsd) * 100) : 0);
                   const mo = () => s.window?.markoutBps;
                   const winFills = () => s.window?.fills ?? 0;
                   return (
                     <div
                       class="tr-mm-card"
-                      classList={{ on: selected() === s.strategy, stopped: s.stopped }}
+                      classList={{
+                        on: selected() === s.strategy,
+                        stopped: s.stopped,
+                        warn: s.riskState === 'soft_throttle' || s.riskState === 'unwind_passive',
+                      }}
                       onClick={() => setSelected((cur) => (cur === s.strategy ? 'all' : s.strategy))}
                     >
                       <div class="tr-mm-card-top">
@@ -321,24 +391,28 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
                           <b>{STRATEGY_LABEL[s.strategy] ?? s.strategy}</b>
                           <span class="dim tr-mm-sub">{STRATEGY_DESC[s.strategy] ?? ''}</span>
                         </div>
-                        <span class="tr-mm-badge" classList={{ bear: s.stopped, bull: !s.stopped && !warming() && d().on, warn: warming() }}>
-                          {s.stopped ? tl('STOPPED') : warming() ? tl('Warming') : d().on ? tl('Live') : tl('Off')}
-                        </span>
+                        <span class={`tr-mm-badge ${badge().cls}`}>{tl(badge().label)}</span>
                       </div>
 
                       <div class="tr-mm-pnl-row">
                         <div>
-                          <span class="dim">{tl('Net PnL')}</span>
-                          <b classList={{ bull: s.pnl > 0, bear: s.pnl < 0 }}>{money(s.pnl)}</b>
-                        </div>
-                        <div>
-                          <span class="dim">{tl('UTC day')}</span>
-                          <b classList={{ bull: s.dayPnl > 0, bear: s.dayPnl < 0 }}>{money(s.dayPnl)}</b>
-                        </div>
-                        <div>
-                          <span class="dim">{tl('Inv (net / gross)')}</span>
+                          <span class="dim">{tl('VIP-0 / 0-Fee')}</span>
                           <span>
-                            <b classList={{ bull: s.posUsd > 1, bear: s.posUsd < -1 }}>{money(s.posUsd)}</b>{' '}
+                            <b classList={{ bull: s.pnl > 0, bear: s.pnl < 0 }}>{money(s.pnl)}</b>{' '}
+                            <span classList={{ bull: zfPnl() > 0, bear: zfPnl() < 0, dim: zfPnl() === 0 }}>({money(zfPnl())})</span>
+                          </span>
+                        </div>
+                        <div>
+                          <span class="dim">{tl('UTC day (0-fee)')}</span>
+                          <span>
+                            <b classList={{ bull: s.dayPnl > 0, bear: s.dayPnl < 0 }}>{money(s.dayPnl)}</b>{' '}
+                            <span class="dim">({money(zfDay())})</span>
+                          </span>
+                        </div>
+                        <div>
+                          <span class="dim">{tl('βΔ / Gross')}</span>
+                          <span>
+                            <b class={betaTone()}>{money(betaDelta())}</b>{' '}
                             <span class="dim">/ {usd(s.grossPosUsd)}</span>
                           </span>
                         </div>
@@ -366,20 +440,32 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
                           <span class="dim">{tl('Vol')}</span> <b>{volFmt(s.window?.volumeUsd ?? 0)}</b>
                         </span>
                         <span>
+                          <span class="dim">{tl('β cap')}</span>{' '}
+                          <span class="dim">±{usd(betaSoft())}/{usd(betaHard())}</span>
+                        </span>
+                      </div>
+
+                      <div class="tr-mm-split">
+                        <span>
                           <span class="dim">{tl('MO 1/10/60s')}</span>{' '}
                           <b class={bpTone(mo()?.['1s'])}>{bp(mo()?.['1s'])}</b>/
                           <b class={bpTone(mo()?.['10s'])}>{bp(mo()?.['10s'])}</b>/
                           <b class={bpTone(mo()?.['60s'])}>{bp(mo()?.['60s'])}</b>
                         </span>
+                        <Show when={(s.hwmDdUsd ?? 0) < -1}>
+                          <span class="dim">
+                            {tl('HWM DD')} <b class="bear">{money(s.hwmDdUsd ?? 0)}</b>
+                          </span>
+                        </Show>
                       </div>
 
                       <Show when={s.dailyLossLimitUsd > 0}>
-                        <div class="tr-mm-cap" title={`Daily loss ${money(s.dayPnl)} / -${usd(s.dailyLossLimitUsd)}`}>
+                        <div class="tr-mm-cap" title={`Daily loss ${money(s.dayPnl)} / hard -${usd(s.dailyLossLimitUsd)}`}>
                           <div class="tr-mm-cap-bar" classList={{ bear: lossPct() >= 80 }} style={{ width: `${lossPct().toFixed(1)}%` }} />
                         </div>
                       </Show>
 
-                      <StrategySpark series={s.inventorySeries} maxPos={s.maxPosUsd} hours={d().hours} now={d().now} />
+                      <StrategySpark series={s.inventorySeries} maxPos={s.maxGrossUsd ?? s.maxPosUsd} hours={d().hours} now={d().now} />
                     </div>
                   );
                 }}
@@ -398,7 +484,7 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
                     <th>{tl('Half / Vol1m')}</th>
                     <th>{tl('Bid / Ask')}</th>
                     <th>{tl('Inventory')}</th>
-                    <th>{tl('Net PnL')}</th>
+                    <th>{tl('VIP-0 / 0-Fee')}</th>
                     <th>{tl('Edge / Inv / Fees')}</th>
                     <th>{tl('Fills')}</th>
                     <th>{tl('MO 1s / 10s / 60s')}</th>
@@ -408,13 +494,32 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
                   <For each={visibleBots()}>
                     {(b) => {
                       const dec = () => props.decimals(b.symbol);
-                      const capPct = () => (b.params.maxPosUsd > 0 ? Math.min(100, (Math.abs(b.posUsd) / b.params.maxPosUsd) * 100) : 0);
+                      const effCap = () => b.effectiveCapUsd ?? b.params.maxPosUsd;
+                      const capPct = () => (effCap() > 0 ? Math.min(100, (Math.abs(b.posUsd) / effCap()) * 100) : 0);
+                      const zf = () => b.zeroFeePnl ?? b.pnl + b.fees;
                       const mo = () => b.window?.markoutBps;
                       const stateTag = () => {
+                        if (b.riskState && b.riskState !== 'normal') {
+                          const rb = RISK_BADGE[b.riskState];
+                          return { text: rb.label, cls: rb.cls };
+                        }
                         if (b.stopped) return { text: 'STOPPED', cls: 'bear' };
                         if (b.warmingUp) return { text: 'Warming', cls: 'warn' };
-                        if (b.whale?.pulledSide) return { text: `🐋 ${b.whale.bias.slice(0, 1).toUpperCase()}${b.whale.score > 0 ? '+' : ''}${b.whale.score} pull ${b.whale.pulledSide}`, cls: 'warn' };
-                        if (b.whale) return { text: `🐋 ${b.whale.bias.slice(0, 1).toUpperCase()}${b.whale.score > 0 ? '+' : ''}${b.whale.score} wide`, cls: 'dim' };
+                        if (b.volPaused) return { text: 'Vol Pause', cls: 'warn' };
+                        if (Math.abs(b.invUtil ?? 0) >= 0.85) return { text: 'Reduce-Only', cls: 'warn' };
+                        if (b.whale?.pulledSide) {
+                          return {
+                            text: `🐋 ${b.whale.bias.slice(0, 1).toUpperCase()}${b.whale.score > 0 ? '+' : ''}${b.whale.score} pull ${b.whale.pulledSide}`,
+                            cls: 'warn',
+                          };
+                        }
+                        if (b.btcWhaleContagion) return { text: 'BTC 🐋 wide', cls: 'warn' };
+                        if (b.whale) {
+                          return {
+                            text: `🐋 ${b.whale.bias.slice(0, 1).toUpperCase()}${b.whale.score > 0 ? '+' : ''}${b.whale.score} wide`,
+                            cls: 'dim',
+                          };
+                        }
                         return { text: d().on ? 'Quoting' : 'Off', cls: d().on ? 'bull' : 'dim' };
                       };
                       return (
@@ -438,8 +543,9 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
                             <span classList={{ bull: b.posUsd > 1, bear: b.posUsd < -1 }}>{money(b.posUsd)}</span>{' '}
                             <span class="dim">({capPct().toFixed(0)}%)</span>
                           </td>
-                          <td classList={{ bull: b.pnl > 0, bear: b.pnl < 0 }}>
-                            {money(b.pnl)} <span class="dim">({money(b.dayPnl)})</span>
+                          <td>
+                            <span classList={{ bull: b.pnl > 0, bear: b.pnl < 0 }}>{money(b.pnl)}</span>{' '}
+                            <span classList={{ bull: zf() > 0, bear: zf() < 0, dim: zf() === 0 }}>({money(zf())})</span>
                           </td>
                           <td>
                             <span classList={{ bull: b.edge > 0, bear: b.edge < 0 }}>{money(b.edge)}</span> /{' '}
