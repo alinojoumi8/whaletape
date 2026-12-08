@@ -541,7 +541,8 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
         }
         if let Some(ref pt) = opened_paper {
             note_parts.push(format!(
-                "Paper Trade: {} @ {} · Stop {} ({:.2}%, {}) · 2R {}",
+                "Paper Trade (12h, {:.2}x): {} @ {} · Stop {} ({:.2}%, {}) · 2R {}",
+                pt.risk_mult,
                 pt.side.to_uppercase(),
                 fmt_alert_price(pt.entry_price),
                 fmt_alert_price(pt.stop_price),

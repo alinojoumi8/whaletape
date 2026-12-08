@@ -22,7 +22,7 @@ use tradoor_store::now_ms;
 use crate::api::{ApiError, ApiResult, AppState};
 use crate::decisions::{clamp_prob, extract_prob_map};
 use crate::news::{fmt_age, macro_lines, pm_context_lines, recent_stories_for};
-use crate::paper_trades::{compute_paper_report, load_paper_trades, select_structural_stop, EXPIRY_MS};
+use crate::paper_trades::{compute_paper_report, load_paper_trades, load_portfolio_risk_snapshot, open_ai_paper_trade, select_structural_stop};
 use crate::whale_brief::{build_coin_brief, render_brief_markdown};
 
 const MINUTE: i64 = 60_000;
@@ -43,7 +43,7 @@ const RULE_B_EACH_EDGE_MIN: f64 = 0.45;
 const RULE_B_AVG_EDGE_MIN: f64 = 0.55;
 const RULE_B_LEAN_EDGE_MIN: f64 = 0.25;
 
-const Q_ACTION: &str = "You are a disciplined crypto trader deciding on ONE paper trade for this coin right now, held up to 24 hours. \
+const Q_ACTION: &str = "You are a disciplined crypto trader deciding on ONE paper trade for this coin right now, held up to 12 hours. \
 The sheet states the exact candidate structural stop and 2R take-profit for both long and short. \
 A 2R target with a 1R stop breaks even at a 33.3% win rate. \
 Pick long or short whenever expected value is clearly positive — roughly a 42% or better chance of reaching 2R before the stated stop, \
@@ -635,34 +635,8 @@ pub async fn check(state: &AppState, coin: &str, trigger: &str) -> Option<Value>
 }
 
 async fn open_trade(state: &AppState, coin: &str, action: &str, entry: f64, brief: &Value, action_p: f64, trigger: &str) -> Result<i64, String> {
-    let client = state.work.get().await.map_err(|_| "database is busy".to_string())?;
-    let open: i64 = client
-        .query_one("SELECT COUNT(*) FROM whale_paper_trade WHERE coin = $1 AND status = 'open' AND source = $2", &[&coin, &SOURCE])
-        .await
-        .map(|r| r.get(0))
-        .map_err(|_| "database error".to_string())?;
-    if open > 0 {
-        return Err("an AI trade is already open on this coin.".into());
-    }
-    let (stop, risk_pct, reason) = select_structural_stop(action, entry, brief);
-    let risk = (entry - stop).abs();
-    let (t2, t3) = if action == "long" { (entry + 2.0 * risk, entry + 3.0 * risk) } else { (entry - 2.0 * risk, entry - 3.0 * risk) };
-    let trigger_tag = trigger.split(':').next().unwrap_or(trigger);
-    let opened_at = now_ms();
-    let expires_at = opened_at + EXPIRY_MS;
-    client
-        .query_one(
-            "INSERT INTO whale_paper_trade (opened_at, coin, side, source, entry_price, stop_price, target_2r, target_3r,
-                                            risk_pct, stop_reason, archetype, alert_p, models_agreed, status, high_price, low_price, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, TRUE, 'open', $5, $5, $13) RETURNING id",
-            &[&opened_at, &coin, &action, &SOURCE, &entry, &stop, &t2, &t3, &risk_pct, &reason, &format!("ai_{trigger_tag}"), &action_p, &expires_at],
-        )
-        .await
-        .map(|r| r.get(0))
-        .map_err(|e| {
-            tracing::warn!(error = %e, "ai trader: could not open a paper trade");
-            "database error".to_string()
-        })
+    let pt = open_ai_paper_trade(&state.work, coin, action, entry, brief, action_p, trigger).await?;
+    Ok(pt.id)
 }
 
 // ---------------------------------------------------------------- Grading
@@ -878,7 +852,9 @@ pub async fn get_ai_trader(State(state): State<AppState>, Query(q): Query<AiQuer
         .collect::<serde_json::Map<String, Value>>()
         .into();
 
+    let now = now_ms();
     let trades = load_paper_trades(&state.pool, hours, coin.as_deref()).await.map_err(db_error)?;
+    let risk = load_portfolio_risk_snapshot(&state.pool, now).await.ok();
     let mut by_source: HashMap<String, Vec<crate::paper_trades::PaperTradeRow>> = HashMap::new();
     for t in &trades {
         by_source.entry(t.source.clone()).or_default().push(t.clone());
@@ -889,7 +865,7 @@ pub async fn get_ai_trader(State(state): State<AppState>, Query(q): Query<AiQuer
 
     let st = ai.stats.lock().unwrap();
     Ok(Json(json!({
-        "now": now_ms(),
+        "now": now,
         "status": {
             "mode": ai.mode.as_str(),
             "coins": ai.coins,
@@ -905,6 +881,7 @@ pub async fn get_ai_trader(State(state): State<AppState>, Query(q): Query<AiQuer
             "models": leans.iter().map(|(k, (all, strong))| (k.to_string(), json!({ "all": all.json(), "strong": strong.json() }))).collect::<serde_json::Map<String, Value>>(),
         },
         "reports": reports,
+        "risk": risk,
         "open": ai_open,
         "closed": ai_closed,
         "decisions": decisions,

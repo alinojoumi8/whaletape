@@ -176,13 +176,64 @@ fn lean_line(name: &str, m: &Value) -> String {
     )
 }
 
-fn report_line(name: &str, r: &Value) -> String {
+fn track_risk_tag(tr: &Value) -> String {
+    if tr.is_null() {
+        return String::new();
+    }
+    if let Some(lbl) = tr["shadowLabel"].as_str() {
+        return format!(" · [{lbl}]");
+    }
+    if tr["halted"].as_bool().unwrap_or(false) {
+        let reasons: Vec<&str> = tr["haltReasons"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let why = if reasons.is_empty() { "risk".to_string() } else { reasons.join(", ") };
+        return format!(" · HALTED ({why})");
+    }
+    let mult = tr["effectiveMult"].as_f64().unwrap_or(1.0);
+    if mult < 0.999 {
+        let tier = tr["ddTier"].as_str().unwrap_or("throttled");
+        return format!(" · risk {mult:.2}x ({tier})");
+    }
+    String::new()
+}
+
+fn portfolio_risk_line(risk: &Value) -> Option<String> {
+    if risk.is_null() {
+        return None;
+    }
+    let net_dir = risk["netDirectionalR"].as_f64().unwrap_or(0.0);
+    let max_dir = risk["maxNetDirectionalR"].as_f64().unwrap_or(1.75);
+    let day_r = risk["dailyNetR"].as_f64().unwrap_or(0.0);
+    let day_stop = risk["dailyStopR"].as_f64().unwrap_or(-2.0);
+    let dd = risk["currentDrawdownR"].as_f64().unwrap_or(0.0);
+    let mult = risk["ddMult"].as_f64().unwrap_or(1.0);
+    let tier = risk["ddTier"].as_str().unwrap_or("normal");
+    let state = if risk["halted"].as_bool().unwrap_or(false) {
+        let reasons: Vec<&str> = risk["haltReasons"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        format!(" · HALTED ({})", reasons.join(", "))
+    } else {
+        format!(" · mult {mult:.2}x ({tier})")
+    };
+    Some(format!(
+        "  Dir risk: net {net_dir:+.2}R/{max_dir:.2}R cap · day {day_r:+.2}R/{day_stop:.1}R · DD -{dd:.2}R{state}"
+    ))
+}
+
+fn report_line(name: &str, r: &Value, track_risk: &Value) -> String {
+    let net_r = r["netTotalR"].as_f64().unwrap_or_else(|| r["totalR"].as_f64().unwrap_or(0.0));
+    let gross_r = r["grossTotalR"].as_f64().unwrap_or(net_r);
+    let cost_note = r["avgCostR"].as_f64().map_or_else(String::new, |c| format!(" · cost -{c:.2}R/t"));
+    let risk_tag = track_risk_tag(track_risk);
     format!(
-        "  {name}: {} trades ({} open) · win {} · {:+.2}R total · exp {}",
+        "  {name}: {} trades ({} open) · win {} · net {net_r:+.2}R (gross {gross_r:+.2}R{cost_note}) · exp {}{risk_tag}",
         r["totalTrades"].as_u64().unwrap_or(0),
         r["openCount"].as_u64().unwrap_or(0),
         rate(&r["winRate"]),
-        r["totalR"].as_f64().unwrap_or(0.0),
         r["expectancyR"].as_f64().map_or_else(|| "–".to_string(), |x| format!("{x:+.2}R")),
     )
 }
@@ -213,11 +264,14 @@ async fn ai_section(state: &AppState) -> Vec<String> {
         }
     }
     if let Some(reports) = week["reports"].as_object().filter(|r| !r.is_empty()) {
-        out.push("📒 Paper trades, 7 days:".into());
+        out.push("📒 Paper trades, 7 days (net of VIP-0 costs):".into());
+        if let Some(line) = portfolio_risk_line(&week["risk"]) {
+            out.push(line);
+        }
         let mut keys: Vec<&String> = reports.keys().collect();
         keys.sort();
         for k in keys {
-            out.push(report_line(k, &reports[k]));
+            out.push(report_line(k, &reports[k], &week["risk"]["tracks"][k]));
         }
     }
     out
@@ -289,5 +343,28 @@ mod tests {
         let line = mm_line(&mm);
         assert!(line.contains("flow: -$12.50 (day -$12.50 · STOPPED)"), "{line}");
         assert!(line.contains("42 fills (24h) · mo 1/10/60s -0.5/+0.4/+2.3 bp"), "{line}");
+
+        let rep = json!({
+            "totalTrades": 45, "openCount": 2, "winRate": 0.356,
+            "totalR": -2.04, "netTotalR": -2.04, "grossTotalR": 3.00,
+            "avgCostR": 0.112, "expectancyR": -0.045
+        });
+        let tr = json!({ "halted": false, "effectiveMult": 0.5, "ddTier": "halved" });
+        let rl = report_line("gate_alert", &rep, &tr);
+        assert!(rl.contains("net -2.04R (gross +3.00R · cost -0.11R/t)"), "{rl}");
+        assert!(rl.contains("risk 0.50x (halved)"), "{rl}");
+
+        let no_tr = json!({ "shadowLabel": "shadow_do_not_deploy" });
+        let nl = report_line("news_only", &rep, &no_tr);
+        assert!(nl.contains("[shadow_do_not_deploy]"), "{nl}");
+
+        let pr = json!({
+            "netDirectionalR": -1.5, "maxNetDirectionalR": 1.75,
+            "dailyNetR": -0.8, "dailyStopR": -2.0,
+            "currentDrawdownR": 5.2, "ddMult": 0.5, "ddTier": "halved",
+            "halted": false, "haltReasons": []
+        });
+        let pl = portfolio_risk_line(&pr).unwrap();
+        assert!(pl.contains("net -1.50R/1.75R cap · day -0.80R/-2.0R · DD -5.20R · mult 0.50x (halved)"), "{pl}");
     }
 }

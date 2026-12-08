@@ -643,6 +643,8 @@ async fn classify_pending(state: &AppState) {
                         &v.category,
                         v.relevance_p,
                         v.models_agreed,
+                        Some(id),
+                        primary_coin,
                     )
                     .await;
                 }
@@ -779,7 +781,8 @@ async fn check_watches(state: &AppState) {
     }
 }
 
-/// A catalyst-tuned 4h paper trade on a tape-confirmed news event (`source = 'news'`, per-source mutex).
+/// A catalyst-tuned 2h paper trade on a tape-confirmed news event (`source = 'news'`, primary coin only,
+/// max 1 position per story, 60% partial limit TP at +1.0R -> stop +0.15R -> 40% at +1.75R / 2h).
 async fn open_paper_trade(state: &AppState, w: &WatchRow, entry: f64, brief: &Value) -> Option<String> {
     let side = match w.direction.as_str() {
         "bullish" => "long",
@@ -796,16 +799,20 @@ async fn open_paper_trade(state: &AppState, w: &WatchRow, entry: f64, brief: &Va
         &w.category,
         w.relevance_p,
         w.models_agreed,
+        Some(w.story_id),
+        w.primary_coin,
     )
     .await?;
     Some(format!(
-        "Paper Trade (4h): {} @ {} · Stop {} ({:.2}%, {}) · 1.5R {}",
+        "Paper Trade (2h, {:.2}x): {} @ {} · Stop {} ({:.2}%, {}) · TP1(60%) {} / TP2 {}",
+        pt.risk_mult,
         side.to_uppercase(),
         fmt_price(pt.entry_price),
         fmt_price(pt.stop_price),
         pt.risk_pct,
         pt.stop_reason,
-        fmt_price(pt.target_2r)
+        fmt_price(pt.target_2r),
+        fmt_price(pt.target_3r),
     ))
 }
 
