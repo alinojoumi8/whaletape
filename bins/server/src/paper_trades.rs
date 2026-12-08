@@ -464,10 +464,24 @@ pub struct OpenRiskPosition {
 pub struct ClosedRiskTrade {
     pub id: i64,
     pub source: String,
+    pub opened_at: i64,
     pub exit_at: i64,
     pub net_r: f64,
     pub risk_mult: f64,
     pub alert_p: Option<f64>,
+}
+
+/// Optional risk-epoch floor in epoch milliseconds (`TRADOOR_PAPER_RISK_EPOCH_MS`, default `0`).
+/// Closed trades opened or exited before this timestamp remain in scorecards but do not
+/// poison post-epoch DD/daily/calibration risk clocks; open positions always count.
+pub fn paper_risk_epoch_ms() -> i64 {
+    parse_risk_epoch_ms(std::env::var("TRADOOR_PAPER_RISK_EPOCH_MS").ok().as_deref())
+}
+
+fn parse_risk_epoch_ms(raw: Option<&str>) -> i64 {
+    raw.and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(0)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -510,6 +524,7 @@ pub struct TrackRiskStatus {
 pub struct PortfolioRiskSnapshot {
     pub as_of: i64,
     pub utc_day_start: i64,
+    pub risk_epoch_ms: i64,
     pub open_live_count: usize,
     pub open_long_r: f64,
     pub open_short_r: f64,
@@ -531,12 +546,26 @@ pub struct PortfolioRiskSnapshot {
 }
 
 /// Compute portfolio + per-track live exposure, UTC daily stops, stepped DD throttle, and AI calibration state.
+#[cfg(test)]
 pub fn compute_portfolio_risk_snapshot(
     open_positions: &[OpenRiskPosition],
     closed_trades: &[ClosedRiskTrade],
     now: i64,
 ) -> PortfolioRiskSnapshot {
+    compute_portfolio_risk_snapshot_with_epoch(open_positions, closed_trades, now, 0)
+}
+
+/// Compute portfolio + per-track risk snapshot anchored to an optional `risk_epoch_ms` floor.
+/// Closed trades opened or exited before `risk_epoch_ms` are excluded from DD/daily/calibration
+/// replay, while all open positions always count toward live directional exposure caps.
+pub fn compute_portfolio_risk_snapshot_with_epoch(
+    open_positions: &[OpenRiskPosition],
+    closed_trades: &[ClosedRiskTrade],
+    now: i64,
+    risk_epoch_ms: i64,
+) -> PortfolioRiskSnapshot {
     let utc_day_start = now.div_euclid(DAY_MS) * DAY_MS;
+    let epoch = risk_epoch_ms.max(0);
 
     // 1. Live-eligible open exposure (`news_only` and `risk_mult <= 0` are strictly excluded).
     let mut open_live_count = 0usize;
@@ -561,8 +590,11 @@ pub fn compute_portfolio_risk_snapshot(
     }
     let net_directional_r = open_long_r - open_short_r;
 
-    // 2. Sort closed trades chronologically for exact HWM DD replay.
-    let mut chrono: Vec<&ClosedRiskTrade> = closed_trades.iter().collect();
+    // 2. Sort post-epoch closed trades chronologically for exact HWM DD replay.
+    let mut chrono: Vec<&ClosedRiskTrade> = closed_trades
+        .iter()
+        .filter(|t| epoch == 0 || (t.exit_at >= epoch && t.opened_at >= epoch))
+        .collect();
     chrono.sort_by_key(|t| (t.exit_at, t.id));
 
     // Portfolio equity curve uses risk-mult-weighted net R of live-eligible tracks only.
@@ -602,9 +634,10 @@ pub fn compute_portfolio_risk_snapshot(
         let mut unit_rs = Vec::with_capacity(rows.len());
         let mut ai_cal_samples = Vec::new();
         for t in rows {
-            unit_rs.push(t.net_r);
+            let track_r = if live_eligible { t.net_r * t.risk_mult } else { t.net_r };
+            unit_rs.push(track_r);
             if t.exit_at >= utc_day_start {
-                daily_net_r += t.net_r;
+                daily_net_r += track_r;
                 if t.net_r <= 0.0 {
                     daily_losses += 1;
                 }
@@ -716,6 +749,7 @@ pub fn compute_portfolio_risk_snapshot(
     PortfolioRiskSnapshot {
         as_of: now,
         utc_day_start,
+        risk_epoch_ms: epoch,
         open_live_count,
         open_long_r,
         open_short_r,
@@ -1402,17 +1436,19 @@ async fn load_risk_inputs(
         })
         .collect();
 
-    let since = now - 90 * DAY_MS;
+    let risk_epoch_ms = paper_risk_epoch_ms();
+    let since = (now - 90 * DAY_MS).max(risk_epoch_ms);
     let closed_rows = client
         .query(
-            "SELECT id, source, COALESCE(exit_at, opened_at), COALESCE(net_r, realized_r, 0.0),
+            "SELECT id, source, opened_at, COALESCE(exit_at, opened_at), COALESCE(net_r, realized_r, 0.0),
                     COALESCE(risk_mult, 1.0), alert_p
              FROM whale_paper_trade
              WHERE status NOT IN ('open', 'superseded')
                AND COALESCE(exit_at, opened_at) >= $1
+               AND opened_at >= $2
              ORDER BY COALESCE(exit_at, opened_at) ASC, id ASC
              LIMIT 2000",
-            &[&since],
+            &[&since, &risk_epoch_ms],
         )
         .await?;
     let closed_trades: Vec<ClosedRiskTrade> = closed_rows
@@ -1420,14 +1456,15 @@ async fn load_risk_inputs(
         .map(|r| ClosedRiskTrade {
             id: r.get(0),
             source: r.get(1),
-            exit_at: r.get(2),
-            net_r: r.get(3),
-            risk_mult: r.get(4),
-            alert_p: r.get(5),
+            opened_at: r.get(2),
+            exit_at: r.get(3),
+            net_r: r.get(4),
+            risk_mult: r.get(5),
+            alert_p: r.get(6),
         })
         .collect();
 
-    let snap = compute_portfolio_risk_snapshot(&open_positions, &closed_trades, now);
+    let snap = compute_portfolio_risk_snapshot_with_epoch(&open_positions, &closed_trades, now, risk_epoch_ms);
     Ok((snap, open_positions))
 }
 
@@ -2863,8 +2900,8 @@ mod tests {
         let day = 20 * DAY_MS;
         // 1. News max 2 losses/day halts news even if total daily R > -1.5R (e.g. -0.6R - 0.6R = -1.2R).
         let closed_news = vec![
-            ClosedRiskTrade { id: 1, source: "news".into(), exit_at: day + 1_000, net_r: -0.6, risk_mult: 1.0, alert_p: Some(0.6) },
-            ClosedRiskTrade { id: 2, source: "news".into(), exit_at: day + 2_000, net_r: -0.6, risk_mult: 1.0, alert_p: Some(0.6) },
+            ClosedRiskTrade { id: 1, source: "news".into(), opened_at: day + 500, exit_at: day + 1_000, net_r: -0.6, risk_mult: 1.0, alert_p: Some(0.6) },
+            ClosedRiskTrade { id: 2, source: "news".into(), opened_at: day + 1_500, exit_at: day + 2_000, net_r: -0.6, risk_mult: 1.0, alert_p: Some(0.6) },
         ];
         let snap = compute_portfolio_risk_snapshot(&[], &closed_news, day + 3_000);
         assert!(snap.tracks["news"].daily_halted);
@@ -2876,8 +2913,8 @@ mod tests {
 
         // 2. Portfolio daily stop at -2.0R halts ALL live tracks.
         let closed_port = vec![
-            ClosedRiskTrade { id: 1, source: "gate_alert".into(), exit_at: day + 1_000, net_r: -1.1, risk_mult: 1.0, alert_p: Some(0.6) },
-            ClosedRiskTrade { id: 2, source: "gate_alert".into(), exit_at: day + 2_000, net_r: -1.0, risk_mult: 1.0, alert_p: Some(0.6) },
+            ClosedRiskTrade { id: 1, source: "gate_alert".into(), opened_at: day + 500, exit_at: day + 1_000, net_r: -1.1, risk_mult: 1.0, alert_p: Some(0.6) },
+            ClosedRiskTrade { id: 2, source: "gate_alert".into(), opened_at: day + 1_500, exit_at: day + 2_000, net_r: -1.0, risk_mult: 1.0, alert_p: Some(0.6) },
         ];
         let snap2 = compute_portfolio_risk_snapshot(&[], &closed_port, day + 3_000);
         assert!(snap2.daily_halted);
@@ -2890,10 +2927,12 @@ mod tests {
         let mut closed_ai = Vec::new();
         for i in 0..12i64 {
             let win = i % 3 == 0; // 4 wins (+1.9R), 8 losses (-1.1R) -> net = -1.2R (DD < 4R!)
+            let exit_at = day - (15 - i) * DAY_MS;
             closed_ai.push(ClosedRiskTrade {
                 id: 10 + i,
                 source: "ai".into(),
-                exit_at: day - (15 - i) * DAY_MS,
+                opened_at: exit_at - 3_600_000,
+                exit_at,
                 net_r: if win { 1.9 } else { -1.1 },
                 risk_mult: 1.0,
                 alert_p: Some(0.75),
@@ -2911,8 +2950,8 @@ mod tests {
         // 4. Effective multiplier = min(correlation_mult, dd_mult).
         // Portfolio DD = -4.5R (previous days) -> dd_mult = 0.50x; 3rd correlated coin -> corr_mult = 0.25x -> min = 0.25x!
         let closed_dd = vec![
-            ClosedRiskTrade { id: 1, source: "gate_alert".into(), exit_at: day - 3 * DAY_MS, net_r: -2.5, risk_mult: 1.0, alert_p: None },
-            ClosedRiskTrade { id: 2, source: "gate_alert".into(), exit_at: day - 2 * DAY_MS, net_r: -2.0, risk_mult: 1.0, alert_p: None },
+            ClosedRiskTrade { id: 1, source: "gate_alert".into(), opened_at: day - 3 * DAY_MS - 3_600_000, exit_at: day - 3 * DAY_MS, net_r: -2.5, risk_mult: 1.0, alert_p: None },
+            ClosedRiskTrade { id: 2, source: "gate_alert".into(), opened_at: day - 2 * DAY_MS - 3_600_000, exit_at: day - 2 * DAY_MS, net_r: -2.0, risk_mult: 1.0, alert_p: None },
         ];
         let open_two = vec![
             OpenRiskPosition { id: 100, coin: "BTC".into(), side: "long".into(), source: "gate_alert".into(), risk_mult: 0.50, story_id: None },
@@ -3163,5 +3202,132 @@ mod tests {
         assert_eq!(recovered.sample_count, 30);
         assert!(!recovered.killed);
         assert!((recovered.overconfidence_gap.unwrap() - 0.10).abs() < 1e-9);
+    }
+
+    #[test]
+    fn per_track_drawdown_and_daily_stop_scale_by_risk_mult() {
+        let day = 40 * DAY_MS;
+        // Two live-eligible gate_alert stop-outs sized at 0.50x and 0.25x:
+        // unweighted would be -2.20R (breaching -2.0R daily stop!), weighted is -0.55R - 0.275R = -0.825R.
+        // Plus shadow `news_only` with risk_mult=0.0 stays unweighted on its own telemetry and excluded from portfolio.
+        let closed = vec![
+            ClosedRiskTrade { id: 1, source: "gate_alert".into(), opened_at: day + 100, exit_at: day + 1_000, net_r: -1.10, risk_mult: 0.50, alert_p: None },
+            ClosedRiskTrade { id: 2, source: "gate_alert".into(), opened_at: day + 200, exit_at: day + 2_000, net_r: -1.10, risk_mult: 0.25, alert_p: None },
+            ClosedRiskTrade { id: 3, source: "news_only".into(), opened_at: day + 300, exit_at: day + 3_000, net_r: -1.20, risk_mult: 0.0, alert_p: None },
+            // Prior-day 0.50x losses on ai: 6 * (-1.10 * 0.50) = -3.30R (< 3.5R AI DD throttle, whereas unweighted -6.6R would DD-kill!).
+            ClosedRiskTrade { id: 4, source: "ai".into(), opened_at: day - 3 * DAY_MS, exit_at: day - 3 * DAY_MS + 1_000, net_r: -1.10, risk_mult: 0.50, alert_p: Some(0.55) },
+            ClosedRiskTrade { id: 5, source: "ai".into(), opened_at: day - 2 * DAY_MS, exit_at: day - 2 * DAY_MS + 1_000, net_r: -1.10, risk_mult: 0.50, alert_p: Some(0.55) },
+            ClosedRiskTrade { id: 6, source: "ai".into(), opened_at: day - DAY_MS, exit_at: day - DAY_MS + 1_000, net_r: -1.10, risk_mult: 0.50, alert_p: Some(0.55) },
+            ClosedRiskTrade { id: 7, source: "ai".into(), opened_at: day - DAY_MS + 2_000, exit_at: day - DAY_MS + 3_000, net_r: -1.10, risk_mult: 0.50, alert_p: Some(0.55) },
+            ClosedRiskTrade { id: 8, source: "ai".into(), opened_at: day - DAY_MS + 4_000, exit_at: day - DAY_MS + 5_000, net_r: -1.10, risk_mult: 0.50, alert_p: Some(0.55) },
+            ClosedRiskTrade { id: 9, source: "ai".into(), opened_at: day - DAY_MS + 6_000, exit_at: day - DAY_MS + 7_000, net_r: -1.10, risk_mult: 0.50, alert_p: Some(0.55) },
+        ];
+        let snap = compute_portfolio_risk_snapshot(&[], &closed, day + 5_000);
+
+        let ga = &snap.tracks["gate_alert"];
+        assert!((ga.daily_net_r + 0.825).abs() < 1e-9, "got {}", ga.daily_net_r);
+        assert!((ga.current_drawdown_r - 0.825).abs() < 1e-9, "got {}", ga.current_drawdown_r);
+        assert_eq!(ga.daily_losses, 2);
+        assert!(!ga.daily_halted);
+        assert!(!ga.halted);
+
+        let ai = &snap.tracks["ai"];
+        assert!((ai.current_drawdown_r - 3.30).abs() < 1e-9, "got {}", ai.current_drawdown_r);
+        assert!((ai.dd_mult - 1.0).abs() < 1e-9, "0.50x scaled DD (-3.30R) should stay normal, got {}", ai.dd_mult);
+        assert!(!ai.halted);
+
+        let no = &snap.tracks["news_only"];
+        assert!((no.daily_net_r + 1.20).abs() < 1e-9, "shadow track stays unweighted, got {}", no.daily_net_r);
+        assert!((no.current_drawdown_r - 1.20).abs() < 1e-9);
+        // Portfolio daily excludes shadow `news_only` and matches weighted `gate_alert` (-0.825R).
+        assert!((snap.daily_net_r + 0.825).abs() < 1e-9, "got {}", snap.daily_net_r);
+        assert!(!snap.daily_halted);
+    }
+
+    #[test]
+    fn risk_epoch_ms_anchors_closed_dd_daily_calibration_while_keeping_open_exposure() {
+        assert_eq!(parse_risk_epoch_ms(None), 0);
+        assert_eq!(parse_risk_epoch_ms(Some("")), 0);
+        assert_eq!(parse_risk_epoch_ms(Some("0")), 0);
+        assert_eq!(parse_risk_epoch_ms(Some("-100")), 0);
+        assert_eq!(parse_risk_epoch_ms(Some("bad")), 0);
+        assert_eq!(parse_risk_epoch_ms(Some(" 1796751500000 ")), 1_796_751_500_000);
+
+        let day = 50 * DAY_MS;
+        let epoch = day + 10_000;
+        let now = day + 60_000;
+
+        // Pre-epoch legacy carnage (-14R portfolio DD kill + bad AI calibration) PLUS a legacy
+        // position opened before `epoch` that closes AFTER `epoch` — none may poison the post-epoch clock.
+        let mut closed = Vec::new();
+        for i in 0..14i64 {
+            closed.push(ClosedRiskTrade {
+                id: 1 + i,
+                source: "ai".into(),
+                opened_at: day - 2 * DAY_MS + i * 1_000,
+                exit_at: day - DAY_MS + i * 1_000,
+                net_r: -1.10,
+                risk_mult: 1.0,
+                alert_p: Some(0.85),
+            });
+        }
+        // Legacy open trade that closed after epoch (opened_at < epoch <= exit_at): excluded.
+        closed.push(ClosedRiskTrade {
+            id: 100,
+            source: "gate_alert".into(),
+            opened_at: epoch - 5_000,
+            exit_at: epoch + 5_000,
+            net_r: -2.50,
+            risk_mult: 1.0,
+            alert_p: Some(0.70),
+        });
+        // Post-epoch trade (opened_at >= epoch && exit_at >= epoch): included.
+        closed.push(ClosedRiskTrade {
+            id: 101,
+            source: "gate_alert".into(),
+            opened_at: epoch + 1_000,
+            exit_at: epoch + 20_000,
+            net_r: -0.50,
+            risk_mult: 1.0,
+            alert_p: Some(0.60),
+        });
+
+        // 4 legacy open shorts (-4.0R) stay live in `open_positions` so 1.75R cap still blocks new shorts.
+        let open_legacy = vec![
+            OpenRiskPosition { id: 63, coin: "SOL".into(), side: "short".into(), source: "gate_alert".into(), risk_mult: 1.0, story_id: None },
+            OpenRiskPosition { id: 77, coin: "ETH".into(), side: "short".into(), source: "gate_alert".into(), risk_mult: 1.0, story_id: None },
+            OpenRiskPosition { id: 78, coin: "BTC".into(), side: "short".into(), source: "gate_alert".into(), risk_mult: 1.0, story_id: None },
+            OpenRiskPosition { id: 83, coin: "ETH".into(), side: "short".into(), source: "ai".into(), risk_mult: 1.0, story_id: None },
+        ];
+
+        // Without epoch, portfolio is DD-killed (`dd_mult == 0.0`).
+        let unanchored = compute_portfolio_risk_snapshot(&open_legacy, &closed, now);
+        assert!(unanchored.halted);
+        assert_eq!(unanchored.dd_mult, 0.0);
+        assert_eq!(unanchored.risk_epoch_ms, 0);
+
+        // With epoch anchor, only trade #101 (-0.50R) enters closed DD/daily; open exposure remains -4.0R!
+        let anchored = compute_portfolio_risk_snapshot_with_epoch(&open_legacy, &closed, now, epoch);
+        assert_eq!(anchored.risk_epoch_ms, epoch);
+        assert_eq!(serde_json::to_value(&anchored).unwrap()["riskEpochMs"].as_i64(), Some(epoch));
+        assert!(!anchored.halted, "unexpected halt: {:?}", anchored.halt_reasons);
+        assert_eq!(anchored.dd_tier, "normal");
+        assert!((anchored.dd_mult - 1.0).abs() < 1e-9);
+        assert!((anchored.daily_net_r + 0.50).abs() < 1e-9, "got {}", anchored.daily_net_r);
+        assert!((anchored.current_drawdown_r - 0.50).abs() < 1e-9, "got {}", anchored.current_drawdown_r);
+        assert_eq!(anchored.tracks["ai"].calibration.as_ref().unwrap().sample_count, 0);
+        assert!(!anchored.tracks["ai"].halted);
+        assert_eq!(anchored.open_live_count, 4);
+        assert!((anchored.net_directional_r + 4.0).abs() < 1e-9);
+
+        // New correlated short is still blocked by the -4.0R live exposure cap, while a risk-reducing long is allowed.
+        match evaluate_entry_risk(&anchored, &open_legacy, "gate_alert", "AVAX", "short", 1.0, None, false) {
+            EntryRiskDecision::Skip { reason } => assert!(reason.contains("correlated_portfolio_cap"), "{reason}"),
+            other => panic!("expected cap block on new short, got {other:?}"),
+        }
+        match evaluate_entry_risk(&anchored, &open_legacy, "gate_alert", "AVAX", "long", 1.0, None, false) {
+            EntryRiskDecision::Allow { risk_mult, .. } => assert!((risk_mult - 1.0).abs() < 1e-9),
+            other => panic!("expected risk-reducing long allow, got {other:?}"),
+        }
     }
 }

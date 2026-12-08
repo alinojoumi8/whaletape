@@ -2029,8 +2029,7 @@ pub async fn get_market_maker(State(state): State<AppState>, Query(q): Query<MmQ
     let (mut bots, risk_snap, beta_snap): (Vec<Value>, HashMap<&'static str, StrategyRisk>, HashMap<&'static str, f64>) = mm
         .engine
         .lock()
-        .map(|mut eng| {
-            let _ = eng.eval_risk(now);
+        .map(|eng| {
             let risks = eng.risk.clone();
             let mut betas = HashMap::new();
             for &s in &STRATEGIES {
