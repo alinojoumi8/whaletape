@@ -38,8 +38,12 @@ export interface MmWhale {
 
 export interface MmWindow {
   fills: number;
+  makerFills?: number;
+  unwindFills?: number;
   volumeUsd: number;
+  makerVolumeUsd?: number;
   edge: number;
+  vwEdgeBps?: number | null;
   fees: number;
   markoutBps: { '1s': number | null; '10s': number | null; '60s': number | null };
   graded60s: number;
@@ -84,6 +88,8 @@ export interface MmBot {
   dayPnl: number;
   dayZeroFeePnl?: number;
   edge: number;
+  vwEdgeBps?: number;
+  breakevenFeeBps?: number;
   fees: number;
   inventoryPnl: number;
   fills: number;
@@ -100,6 +106,8 @@ export interface MmStrategy {
   dayPnl: number;
   dayZeroFeePnl?: number;
   edge: number;
+  vwEdgeBps?: number;
+  breakevenFeeBps?: number;
   fees: number;
   inventoryPnl: number;
   fills: number;
@@ -128,6 +136,7 @@ export interface MmResponse {
   on: boolean;
   hours: number;
   now: number;
+  mmEpochMs?: number;
   equityUsd?: number;
   refreshMs?: number;
   takerFee?: number;
@@ -376,6 +385,8 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
                   const lossPct = () => (s.dailyLossLimitUsd > 0 && s.dayPnl < 0 ? Math.min(100, (-s.dayPnl / s.dailyLossLimitUsd) * 100) : 0);
                   const mo = () => s.window?.markoutBps;
                   const winFills = () => s.window?.fills ?? 0;
+                  const beFee = () => (s.volumeUsd > 0 ? (s.breakevenFeeBps ?? (zfPnl() / s.volumeUsd) * 1e4) : null);
+                  const beTone = () => (beFee() == null ? 'dim' : beFee()! >= 2 ? 'bull' : beFee()! > 0 ? 'warn' : 'bear');
                   return (
                     <div
                       class="tr-mm-card"
@@ -447,10 +458,15 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
 
                       <div class="tr-mm-split">
                         <span>
-                          <span class="dim">{tl('MO 1/10/60s')}</span>{' '}
-                          <b class={bpTone(mo()?.['1s'])}>{bp(mo()?.['1s'])}</b>/
-                          <b class={bpTone(mo()?.['10s'])}>{bp(mo()?.['10s'])}</b>/
-                          <b class={bpTone(mo()?.['60s'])}>{bp(mo()?.['60s'])}</b>
+                          <span class="dim">{tl('BE fee')}</span>{' '}
+                          <b class={beTone()}>{beFee() == null ? '—' : `${bp(beFee())}bp`}</b>
+                        </span>
+                        <span>
+                          <span class="dim">{tl('MO60')}</span>{' '}
+                          <b class={bpTone(mo()?.['60s'])}>{bp(mo()?.['60s'])}</b>{' '}
+                          <span class="dim">
+                            ({bp(mo()?.['1s'])}/{bp(mo()?.['10s'])})
+                          </span>
                         </span>
                         <Show when={(s.hwmDdUsd ?? 0) < -1}>
                           <span class="dim">

@@ -108,13 +108,20 @@ fn mm_line(s: &Value) -> String {
     let day = s["dayPnl"].as_f64().unwrap_or(0.0);
     let edge = s["edge"].as_f64().unwrap_or(0.0);
     let inv = s["inventoryPnl"].as_f64().unwrap_or(0.0);
+    let vol = s["volumeUsd"].as_f64().unwrap_or(0.0);
     let state_tag = mm_state_tag(s);
     let beta_note = s["betaDeltaUsd"].as_f64().map_or_else(String::new, |bd| format!(" · βΔ {}", signed_usd(bd)));
+    let be_note = if vol > 0.0 {
+        let be = s["breakevenFeeBps"].as_f64().unwrap_or(zero_fee / vol * 1e4);
+        format!(" · BE {be:+.1}bp")
+    } else {
+        String::new()
+    };
     let w = &s["window"];
     let fills_24h = w["fills"].as_u64().unwrap_or(0);
     let mo = &w["markoutBps"];
     format!(
-        "  {name}: {} [0-fee {}] (day {}{state_tag}){beta_note} · edge {} · inv {} · fees -${fees:.2} · {fills_24h} fills (24h) · mo 1/10/60s {}/{}/{} bp",
+        "  {name}: {} [0-fee {}] (day {}{state_tag}){beta_note} · edge {} · inv {} · fees -${fees:.2} · {fills_24h} fills (24h) · mo 1/10/60s {}/{}/{} bp{be_note}",
         signed_usd(pnl),
         signed_usd(zero_fee),
         signed_usd(day),
@@ -369,6 +376,16 @@ mod tests {
         let line = mm_line(&mm);
         assert!(line.contains("flow: -$12.50 [0-fee -$2.50] (day -$12.50 · UNWIND-TWAP) · βΔ +$1200.00"), "{line}");
         assert!(line.contains("42 fills (24h) · mo 1/10/60s -0.5/+0.4/+2.3 bp"), "{line}");
+        assert!(!line.contains("BE "), "zero-volume line should omit BE tag: {line}");
+        let mm_vol = json!({
+            "strategy": "stoikov", "pnl": 2.0, "zeroFeePnl": 12.0, "dayPnl": 2.0,
+            "edge": 15.0, "inventoryPnl": -3.0, "fees": 10.0,
+            "volumeUsd": 50_000.0, "breakevenFeeBps": 2.4,
+            "riskState": "normal", "stopped": false,
+            "window": { "fills": 10, "markoutBps": { "1s": 0.2, "10s": 0.5, "60s": 1.1 } }
+        });
+        let line_be = mm_line(&mm_vol);
+        assert!(line_be.ends_with(" · BE +2.4bp"), "{line_be}");
 
         let rep = json!({
             "totalTrades": 45, "openCount": 2, "winRate": 0.356,

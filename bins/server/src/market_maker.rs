@@ -326,6 +326,30 @@ fn resolve_limits(cfg: StrategyConfig, equity_usd: f64, daily_loss_override_usd:
     ResolvedLimits { soft_daily_usd, hard_daily_usd, emerg_daily_usd, hwm_kill_usd }
 }
 
+/// Exact maker fee (in bp) at which a bot or strategy breaks even (`zero_fee_pnl / volume * 1e4`).
+/// `> 0` indicates gross alpha for 0%-maker venues; `>= 2.0` clears Binance VIP-0 maker fees.
+fn breakeven_fee_bps(zero_fee_pnl: f64, volume_usd: f64) -> f64 {
+    if volume_usd.is_finite() && volume_usd > 0.0 && zero_fee_pnl.is_finite() {
+        zero_fee_pnl / volume_usd * 1e4
+    } else {
+        0.0
+    }
+}
+
+/// Volume-weighted realized edge vs mid, in bp (`edge / volume * 1e4`).
+fn vw_edge_bps(edge: f64, volume_usd: f64) -> f64 {
+    if volume_usd.is_finite() && volume_usd > 0.0 && edge.is_finite() {
+        edge / volume_usd * 1e4
+    } else {
+        0.0
+    }
+}
+
+/// Effective query lower bound for `mm_fill`, clamped to `TRADOOR_MM_EPOCH_MS`.
+fn effective_since(since: i64, epoch_ms: i64) -> i64 {
+    since.max(epoch_ms)
+}
+
 /// Cross-bot strategy context passed into a bot when computing target quotes.
 #[derive(Clone, Copy, Debug)]
 pub struct StrategyCtx {
@@ -1236,6 +1260,8 @@ impl Bot {
             "dayPnl": day_pnl,
             "dayZeroFeePnl": day_zero_fee_pnl,
             "edge": self.edge,
+            "vwEdgeBps": vw_edge_bps(self.edge, self.volume),
+            "breakevenFeeBps": breakeven_fee_bps(zero_fee_pnl, self.volume),
             "fees": self.fees,
             "inventoryPnl": equity + self.fees - self.edge,
             "fills": self.fills,
@@ -1633,12 +1659,48 @@ impl Engine {
     }
 }
 
+/// Restores persisted `mm_risk_state` for one strategy, ignoring pre-epoch rows
+/// (`updated_at < epoch_ms`) so a fresh `TRADOOR_MM_EPOCH_MS` re-anchors HWM cleanly
+/// and never inherits stale HWM/kill state.
+fn restore_strategy_risk(
+    entry: &mut StrategyRisk,
+    saved: Option<(f64, Option<i64>, i64)>,
+    cur_eq: f64,
+    today: i64,
+    now: i64,
+    epoch_ms: i64,
+) {
+    entry.day_id = today;
+    if let Some((hwm, killed, _updated_at)) = saved.filter(|&(_, _, updated_at)| updated_at >= epoch_ms) {
+        entry.hwm_equity = hwm.max(cur_eq);
+        entry.hwm_initialized = true;
+        entry.hwm_killed_at = killed;
+        if cur_eq > hwm + 1e-6 {
+            entry.dirty = true;
+        }
+        if let Some(killed_at) = killed {
+            entry.state = RiskState::HwmKilled;
+            entry.state_since = killed_at;
+        }
+    } else {
+        // First boot with risk engine or fresh MM epoch: re-anchor HWM cleanly and clear stale kill state.
+        entry.hwm_equity = cur_eq;
+        entry.hwm_initialized = true;
+        entry.hwm_killed_at = None;
+        entry.kill_pending = false;
+        entry.state = RiskState::Normal;
+        entry.state_since = now;
+        entry.dirty = true;
+    }
+}
+
 pub struct MarketMaker {
     engine: Mutex<Engine>,
     on: bool,
     equity_usd: f64,
     refresh_ms: i64,
     daily_loss_limit_usd: f64,
+    epoch_ms: i64,
 }
 
 impl MarketMaker {
@@ -1646,6 +1708,7 @@ impl MarketMaker {
         let on = matches!(mode.trim().to_ascii_lowercase().as_str(), "paper" | "on" | "true" | "1");
         let equity_usd = env_f64("TRADOOR_MM_EQUITY_USD", DEFAULT_EQUITY_USD);
         let refresh_ms = env_i64("TRADOOR_MM_REFRESH_MS", DEFAULT_REFRESH_MS, 100);
+        let epoch_ms = env_i64("TRADOOR_MM_EPOCH_MS", 0, 0);
         let limit = if daily_loss_limit_usd.is_finite() && daily_loss_limit_usd > 0.0 {
             daily_loss_limit_usd
         } else {
@@ -1658,6 +1721,7 @@ impl MarketMaker {
             equity_usd,
             refresh_ms,
             daily_loss_limit_usd: limit,
+            epoch_ms,
         })
     }
 
@@ -1721,9 +1785,9 @@ impl MarketMaker {
                         COALESCE(SUM(CASE WHEN side = 'buy' THEN qty ELSE -qty END), 0),
                         COALESCE(SUM(CASE WHEN side = 'buy' THEN -qty * price ELSE qty * price END) - SUM(fee), 0),
                         COALESCE(SUM(fee), 0), COALESCE(SUM(edge), 0), COUNT(*), COALESCE(SUM(qty * price), 0),
-                        (SELECT f2.mid FROM mm_fill f2 WHERE f2.strategy = mm_fill.strategy AND f2.symbol = mm_fill.symbol ORDER BY f2.at DESC LIMIT 1)
-                 FROM mm_fill GROUP BY strategy, symbol",
-                &[],
+                        (SELECT f2.mid FROM mm_fill f2 WHERE f2.strategy = mm_fill.strategy AND f2.symbol = mm_fill.symbol AND f2.at >= $1 ORDER BY f2.at DESC LIMIT 1)
+                 FROM mm_fill WHERE at >= $1 GROUP BY strategy, symbol",
+                &[&self.epoch_ms],
             )
             .await
             .unwrap_or_default();
@@ -1733,14 +1797,14 @@ impl MarketMaker {
                         COALESCE(SUM(CASE WHEN side = 'buy' THEN qty ELSE -qty END), 0),
                         COALESCE(SUM(CASE WHEN side = 'buy' THEN -qty * price ELSE qty * price END) - SUM(fee), 0),
                         COALESCE(SUM(fee), 0),
-                        (SELECT f2.mid FROM mm_fill f2 WHERE f2.strategy = mm_fill.strategy AND f2.symbol = mm_fill.symbol AND f2.at < $1 ORDER BY f2.at DESC LIMIT 1)
-                 FROM mm_fill WHERE at < $1 GROUP BY strategy, symbol",
-                &[&day_start],
+                        (SELECT f2.mid FROM mm_fill f2 WHERE f2.strategy = mm_fill.strategy AND f2.symbol = mm_fill.symbol AND f2.at >= $1 AND f2.at < $2 ORDER BY f2.at DESC LIMIT 1)
+                 FROM mm_fill WHERE at >= $1 AND at < $2 GROUP BY strategy, symbol",
+                &[&self.epoch_ms, &day_start],
             )
             .await
             .unwrap_or_default();
         let risk_rows = c
-            .query("SELECT strategy, hwm_equity, hwm_killed_at FROM mm_risk_state", &[])
+            .query("SELECT strategy, hwm_equity, hwm_killed_at, updated_at FROM mm_risk_state", &[])
             .await
             .unwrap_or_default();
 
@@ -1751,12 +1815,13 @@ impl MarketMaker {
             prev_state.insert((s, sym), (cash + pos * mid.unwrap_or(0.0), fees));
         }
 
-        let mut saved_risk: HashMap<String, (f64, Option<i64>)> = HashMap::new();
+        let mut saved_risk: HashMap<String, (f64, Option<i64>, i64)> = HashMap::new();
         for r in risk_rows {
             let s: String = r.get(0);
             let hwm: f64 = r.get(1);
             let killed: Option<i64> = r.get(2);
-            saved_risk.insert(s, (hwm, killed));
+            let updated_at: i64 = r.get(3);
+            saved_risk.insert(s, (hwm, killed, updated_at));
         }
 
         let Ok(mut eng) = self.engine.lock() else { return };
@@ -1784,21 +1849,7 @@ impl MarketMaker {
         for &s in &STRATEGIES {
             let cur_eq: f64 = eng.bots.iter().filter(|b| b.p.strategy == s).map(Bot::equity).sum();
             let entry = eng.risk.entry(s).or_default();
-            entry.day_id = today;
-            if let Some(&(hwm, killed)) = saved_risk.get(s) {
-                entry.hwm_equity = hwm.max(cur_eq);
-                entry.hwm_initialized = true;
-                entry.hwm_killed_at = killed;
-                if killed.is_some() {
-                    entry.state = RiskState::HwmKilled;
-                    entry.state_since = killed.unwrap_or(now);
-                }
-            } else {
-                // First boot with risk engine: anchor HWM to current equity so legacy fills do not false-kill.
-                entry.hwm_equity = cur_eq;
-                entry.hwm_initialized = true;
-                entry.dirty = true;
-            }
+            restore_strategy_risk(entry, saved_risk.get(s).copied(), cur_eq, today, now, self.epoch_ms);
         }
         let (fills, persists) = eng.eval_risk(now);
         for f in fills {
@@ -1812,6 +1863,7 @@ impl MarketMaker {
             equity_usd = self.equity_usd,
             refresh_ms = self.refresh_ms,
             daily_loss_override_usd = self.daily_loss_limit_usd,
+            epoch_ms = self.epoch_ms,
             "market maker loaded"
         );
     }
@@ -2018,14 +2070,57 @@ fn merge_strategy_inventory(coin_series: &[&Vec<(i64, f64)>], now: i64, cur_net:
     out
 }
 
+/// Shared `mm_fill` window aggregate projection: total fills/volume/edge/fees + maker-only
+/// fill breakdown, maker `vwEdgeBps`, and volume-weighted maker markouts (`1s`/`10s`/`60s`).
+macro_rules! window_agg_cols {
+    () => {
+        "COUNT(*),
+         COALESCE(SUM(qty * price), 0.0)::double precision,
+         COALESCE(SUM(edge), 0.0)::double precision,
+         COALESCE(SUM(fee), 0.0)::double precision,
+         COUNT(*) FILTER (WHERE kind = 'maker'),
+         COUNT(*) FILTER (WHERE kind <> 'maker'),
+         COALESCE(SUM(qty * price) FILTER (WHERE kind = 'maker'), 0.0)::double precision,
+         (SUM(edge) FILTER (WHERE kind = 'maker')
+             / NULLIF(SUM(qty * price) FILTER (WHERE kind = 'maker'), 0.0) * 10000.0)::double precision,
+         (SUM(mo_1s * qty * price) FILTER (WHERE kind = 'maker' AND mo_1s IS NOT NULL)
+             / NULLIF(SUM(qty * price) FILTER (WHERE kind = 'maker' AND mo_1s IS NOT NULL), 0.0))::double precision,
+         (SUM(mo_10s * qty * price) FILTER (WHERE kind = 'maker' AND mo_10s IS NOT NULL)
+             / NULLIF(SUM(qty * price) FILTER (WHERE kind = 'maker' AND mo_10s IS NOT NULL), 0.0))::double precision,
+         (SUM(mo_60s * qty * price) FILTER (WHERE kind = 'maker' AND mo_60s IS NOT NULL)
+             / NULLIF(SUM(qty * price) FILTER (WHERE kind = 'maker' AND mo_60s IS NOT NULL), 0.0))::double precision,
+         COUNT(mo_60s) FILTER (WHERE kind = 'maker')"
+    };
+}
+
+fn window_json_from_row(r: &deadpool_postgres::tokio_postgres::Row, off: usize) -> Value {
+    json!({
+        "fills": r.get::<_, i64>(off),
+        "makerFills": r.get::<_, i64>(off + 4),
+        "unwindFills": r.get::<_, i64>(off + 5),
+        "volumeUsd": r.get::<_, f64>(off + 1),
+        "makerVolumeUsd": r.get::<_, f64>(off + 6),
+        "edge": r.get::<_, f64>(off + 2),
+        "vwEdgeBps": r.get::<_, Option<f64>>(off + 7),
+        "fees": r.get::<_, f64>(off + 3),
+        "markoutBps": {
+            "1s": r.get::<_, Option<f64>>(off + 8),
+            "10s": r.get::<_, Option<f64>>(off + 9),
+            "60s": r.get::<_, Option<f64>>(off + 10),
+        },
+        "graded60s": r.get::<_, i64>(off + 11),
+    })
+}
+
 /// `GET /api/market-maker?hours=24`: each strategy and bot now, with dual VIP-0/Zero-Fee PnL,
 /// risk/unwind state, beta-delta exposure, fills, markouts and inventory history over the window.
 pub async fn get_market_maker(State(state): State<AppState>, Query(q): Query<MmQuery>) -> ApiResult<Json<Value>> {
     let hours = q.hours.unwrap_or(24).clamp(1, 24 * 90);
     let now = now_ms();
     let since = now - hours * 3_600_000;
-    let bucket_ms = ((hours * 3_600_000) / 60).max(10_000);
     let mm = &state.market_maker;
+    let eff_since = effective_since(since, mm.epoch_ms);
+    let bucket_ms = ((now - eff_since).max(1) / 60).max(10_000);
     let (mut bots, risk_snap, beta_snap): (Vec<Value>, HashMap<&'static str, StrategyRisk>, HashMap<&'static str, f64>) = mm
         .engine
         .lock()
@@ -2050,43 +2145,33 @@ pub async fn get_market_maker(State(state): State<AppState>, Query(q): Query<MmQ
     let c = state.pool.get().await.map_err(db_error)?;
     let rows = c
         .query(
-            "SELECT strategy, symbol, COUNT(*), COALESCE(SUM(qty * price), 0), COALESCE(SUM(edge), 0), COALESCE(SUM(fee), 0),
-                    AVG(mo_1s), AVG(mo_10s), AVG(mo_60s), COUNT(mo_60s)
-             FROM mm_fill WHERE at >= $1 GROUP BY strategy, symbol",
-            &[&since],
+            concat!(
+                "SELECT strategy, symbol, ",
+                window_agg_cols!(),
+                " FROM mm_fill WHERE at >= $1 GROUP BY strategy, symbol"
+            ),
+            &[&eff_since],
         )
         .await
         .map_err(db_error)?;
     let mut window: HashMap<(String, String), Value> = HashMap::new();
     for r in rows {
-        window.insert(
-            (r.get(0), r.get(1)),
-            json!({
-                "fills": r.get::<_, i64>(2), "volumeUsd": r.get::<_, f64>(3), "edge": r.get::<_, f64>(4), "fees": r.get::<_, f64>(5),
-                "markoutBps": { "1s": r.get::<_, Option<f64>>(6), "10s": r.get::<_, Option<f64>>(7), "60s": r.get::<_, Option<f64>>(8) },
-                "graded60s": r.get::<_, i64>(9),
-            }),
-        );
+        window.insert((r.get(0), r.get(1)), window_json_from_row(&r, 2));
     }
     let strat_rows = c
         .query(
-            "SELECT strategy, COUNT(*), COALESCE(SUM(qty * price), 0), COALESCE(SUM(edge), 0), COALESCE(SUM(fee), 0),
-                    AVG(mo_1s), AVG(mo_10s), AVG(mo_60s), COUNT(mo_60s)
-             FROM mm_fill WHERE at >= $1 GROUP BY strategy",
-            &[&since],
+            concat!(
+                "SELECT strategy, ",
+                window_agg_cols!(),
+                " FROM mm_fill WHERE at >= $1 GROUP BY strategy"
+            ),
+            &[&eff_since],
         )
         .await
         .map_err(db_error)?;
     let mut strat_window: HashMap<String, Value> = HashMap::new();
     for r in strat_rows {
-        strat_window.insert(
-            r.get(0),
-            json!({
-                "fills": r.get::<_, i64>(1), "volumeUsd": r.get::<_, f64>(2), "edge": r.get::<_, f64>(3), "fees": r.get::<_, f64>(4),
-                "markoutBps": { "1s": r.get::<_, Option<f64>>(5), "10s": r.get::<_, Option<f64>>(6), "60s": r.get::<_, Option<f64>>(7) },
-                "graded60s": r.get::<_, i64>(8),
-            }),
-        );
+        strat_window.insert(r.get(0), window_json_from_row(&r, 1));
     }
     let inv_rows = c
         .query(
@@ -2099,7 +2184,7 @@ pub async fn get_market_maker(State(state): State<AppState>, Query(q): Query<MmQ
                  ORDER BY strategy, symbol, at / $2, at DESC
              ) s
              ORDER BY strategy, symbol, at ASC",
-            &[&since, &bucket_ms],
+            &[&eff_since, &bucket_ms],
         )
         .await
         .map_err(db_error)?;
@@ -2127,6 +2212,8 @@ pub async fn get_market_maker(State(state): State<AppState>, Query(q): Query<MmQ
             let pnl = sum_f("pnl");
             let fees = sum_f("fees");
             let zero_fee_pnl = pnl + fees;
+            let edge = sum_f("edge");
+            let volume_usd = sum_f("volumeUsd");
             let day_pnl = sum_f("dayPnl");
             let day_zero_fee_pnl = sum_f("dayZeroFeePnl");
             let pos_usd = sum_f("posUsd");
@@ -2151,11 +2238,13 @@ pub async fn get_market_maker(State(state): State<AppState>, Query(q): Query<MmQ
                 "zeroFeePnl": zero_fee_pnl,
                 "dayPnl": day_pnl,
                 "dayZeroFeePnl": day_zero_fee_pnl,
-                "edge": sum_f("edge"),
+                "edge": edge,
+                "vwEdgeBps": vw_edge_bps(edge, volume_usd),
+                "breakevenFeeBps": breakeven_fee_bps(zero_fee_pnl, volume_usd),
                 "fees": fees,
                 "inventoryPnl": sum_f("inventoryPnl"),
                 "fills": fills,
-                "volumeUsd": sum_f("volumeUsd"),
+                "volumeUsd": volume_usd,
                 "posUsd": pos_usd,
                 "grossPosUsd": gross_pos_usd,
                 "maxPosUsd": max_pos_usd,
@@ -2186,6 +2275,7 @@ pub async fn get_market_maker(State(state): State<AppState>, Query(q): Query<MmQ
         "on": mm.on,
         "hours": hours,
         "now": now,
+        "mmEpochMs": mm.epoch_ms,
         "equityUsd": mm.equity_usd,
         "refreshMs": mm.refresh_ms,
         "takerFee": TAKER_FEE,
@@ -2834,5 +2924,100 @@ mod tests {
                 json!([400, 1_500.0, 2_500.0]),
             ]
         );
+    }
+
+    #[test]
+    fn breakeven_fee_bps_and_vw_edge_bps_math() {
+        assert_eq!(breakeven_fee_bps(10.0, 0.0), 0.0);
+        assert_eq!(breakeven_fee_bps(10.0, -100.0), 0.0);
+        assert_eq!(breakeven_fee_bps(f64::NAN, 10_000.0), 0.0);
+        assert!((breakeven_fee_bps(25.0, 100_000.0) - 2.5).abs() < 1e-9);
+        assert!((breakeven_fee_bps(10.0, 100_000.0) - 1.0).abs() < 1e-9);
+        assert!((breakeven_fee_bps(-15.0, 100_000.0) - (-1.5)).abs() < 1e-9);
+
+        assert_eq!(vw_edge_bps(50.0, 0.0), 0.0);
+        assert!((vw_edge_bps(120.0, 100_000.0) - 12.0).abs() < 1e-9);
+
+        // Verify Bot::json exposes matching breakevenFeeBps & vwEdgeBps on live fills.
+        let mut b = bot_for("fixed", "BTCUSDT");
+        let day1 = 10 * DAY_MS + 1_000;
+        b.roll_day(day1);
+        b.on_book(bk(100_000.0, 100_000.1), day1);
+        let (bid, ask) = (b.bid.unwrap().price, b.ask.unwrap().price);
+        b.on_trade(bid - 1.0, 0.005, false, day1 + 1_000).unwrap();
+        b.on_trade(ask + 1.0, 0.005, true, day1 + 1_000).unwrap();
+        let v = b.json(day1 + 1_000, &StrategyRisk::default());
+        let vol = v["volumeUsd"].as_f64().unwrap();
+        let zf = v["zeroFeePnl"].as_f64().unwrap();
+        let edge = v["edge"].as_f64().unwrap();
+        assert!(vol > 0.0);
+        assert!((v["breakevenFeeBps"].as_f64().unwrap() - zf / vol * 1e4).abs() < 1e-9);
+        assert!((v["vwEdgeBps"].as_f64().unwrap() - edge / vol * 1e4).abs() < 1e-9);
+        assert!(v["breakevenFeeBps"].as_f64().unwrap() >= 2.0, "10 bp round-trip clears VIP-0 2 bp fee");
+    }
+
+    #[test]
+    fn mm_risk_state_reanchors_when_updated_at_before_epoch_ms() {
+        let epoch_ms = 1_770_000_000_000_i64;
+        let now = epoch_ms + 5_000;
+        let today = now.div_euclid(DAY_MS);
+
+        // 1. Pre-epoch saved row (updated_at < epoch_ms) with stale HWM & kill -> ignored and re-anchored cleanly.
+        let mut stale = StrategyRisk {
+            state: RiskState::HwmKilled,
+            hwm_equity: 900.0,
+            hwm_killed_at: Some(epoch_ms - 60_000),
+            kill_pending: true,
+            ..Default::default()
+        };
+        restore_strategy_risk(&mut stale, Some((900.0, Some(epoch_ms - 60_000), epoch_ms - 1)), 0.0, today, now, epoch_ms);
+        assert_eq!(stale.state, RiskState::Normal);
+        assert_eq!(stale.hwm_equity, 0.0);
+        assert!(stale.hwm_initialized);
+        assert_eq!(stale.hwm_killed_at, None);
+        assert!(!stale.kill_pending);
+        assert!(stale.dirty, "re-anchored clean epoch must persist fresh risk row");
+
+        // 2. Post-epoch saved row (updated_at >= epoch_ms) -> honored (including HwmKilled).
+        let mut killed = StrategyRisk::default();
+        restore_strategy_risk(&mut killed, Some((250.0, Some(epoch_ms + 1_000), epoch_ms + 1_000)), -600.0, today, now, epoch_ms);
+        assert_eq!(killed.state, RiskState::HwmKilled);
+        assert_eq!(killed.hwm_equity, 250.0);
+        assert_eq!(killed.hwm_killed_at, Some(epoch_ms + 1_000));
+        assert_eq!(killed.state_since, epoch_ms + 1_000);
+        assert!(!killed.dirty);
+
+        // 3. Post-epoch healthy row at exact boundary (updated_at == epoch_ms) -> honored.
+        let mut active = StrategyRisk::default();
+        restore_strategy_risk(&mut active, Some((120.0, None, epoch_ms)), 80.0, today, now, epoch_ms);
+        assert_eq!(active.state, RiskState::Normal);
+        assert_eq!(active.hwm_equity, 120.0);
+        assert_eq!(active.hwm_killed_at, None);
+        assert!(!active.dirty);
+
+        // 4. End-to-end Engine::eval_risk after clean-slate re-anchor persists fresh HWM=0 and stays Normal.
+        let mut eng = Engine::new(default_bots().into_iter().map(Bot::new).collect(), DEFAULT_EQUITY_USD, 0.0);
+        for &s in &STRATEGIES {
+            let entry = eng.risk.entry(s).or_default();
+            restore_strategy_risk(entry, Some((500.0, Some(epoch_ms - 10_000), epoch_ms - 10)), 0.0, today, now, epoch_ms);
+        }
+        let (fills, persists) = eng.eval_risk(now);
+        assert!(fills.is_empty());
+        assert_eq!(persists.len(), STRATEGIES.len());
+        for p in &persists {
+            assert_eq!(p.hwm_equity, 0.0);
+            assert_eq!(p.hwm_killed_at, None);
+            assert_eq!(p.updated_at, now);
+            assert_eq!(eng.risk[p.strategy].state, RiskState::Normal);
+        }
+    }
+
+    #[test]
+    fn effective_since_clamps_window_to_epoch_ms() {
+        let epoch_ms = 1_770_000_000_000_i64;
+        assert_eq!(effective_since(epoch_ms - 86_400_000, 0), epoch_ms - 86_400_000);
+        assert_eq!(effective_since(epoch_ms - 86_400_000, epoch_ms), epoch_ms);
+        assert_eq!(effective_since(epoch_ms, epoch_ms), epoch_ms);
+        assert_eq!(effective_since(epoch_ms + 3_600_000, epoch_ms), epoch_ms + 3_600_000);
     }
 }
