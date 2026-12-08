@@ -22,7 +22,10 @@ use tradoor_store::now_ms;
 use crate::api::{ApiError, ApiResult, AppState};
 use crate::decisions::{clamp_prob, extract_prob_map};
 use crate::news::{fmt_age, macro_lines, pm_context_lines, recent_stories_for};
-use crate::paper_trades::{compute_paper_report, load_paper_trades, load_portfolio_risk_snapshot, open_ai_paper_trade, select_structural_stop};
+use crate::paper_trades::{
+    ai_live_budget, compute_paper_report, load_paper_trades, load_portfolio_risk_snapshot,
+    open_ai_paper_trade, select_structural_stop,
+};
 use crate::whale_brief::{build_coin_brief, render_brief_markdown};
 
 const MINUTE: i64 = 60_000;
@@ -250,25 +253,29 @@ fn fmt_sheet_px(p: f64) -> String {
     }
 }
 
+fn candidate_stop_lines(coin: &str, price: f64, brief: &Value) -> String {
+    let (l_stop, l_risk, l_why) = select_structural_stop("long", coin, price, brief);
+    let l_t2 = price + 2.0 * (price - l_stop).abs();
+    let (s_stop, s_risk, s_why) = select_structural_stop("short", coin, price, brief);
+    let s_t2 = price - 2.0 * (s_stop - price).abs();
+    format!(
+        "Price now: {}\n\
+         Candidate long: stop {} (-{l_risk:.2}%, {l_why}), 2R target {} (breakeven 33.3%)\n\
+         Candidate short: stop {} (+{s_risk:.2}%, {s_why}), 2R target {} (breakeven 33.3%)\n",
+        fmt_sheet_px(price),
+        fmt_sheet_px(l_stop),
+        fmt_sheet_px(l_t2),
+        fmt_sheet_px(s_stop),
+        fmt_sheet_px(s_t2),
+    )
+}
+
 /// Everything the models see about one coin, as markdown.
 pub async fn build_sheet(state: &AppState, coin: &str, brief: &Value) -> String {
     let now = now_ms();
     let mut out = format!("# Trade check: {coin}\n");
     if let Some(p) = brief["price"].as_f64().filter(|p| p.is_finite() && *p > 0.0) {
-        let (l_stop, l_risk, l_why) = select_structural_stop("long", p, brief);
-        let l_t2 = p + 2.0 * (p - l_stop).abs();
-        let (s_stop, s_risk, s_why) = select_structural_stop("short", p, brief);
-        let s_t2 = p - 2.0 * (s_stop - p).abs();
-        out.push_str(&format!(
-            "Price now: {}\n\
-             Candidate long: stop {} (-{l_risk:.2}%, {l_why}), 2R target {} (breakeven 33.3%)\n\
-             Candidate short: stop {} (+{s_risk:.2}%, {s_why}), 2R target {} (breakeven 33.3%)\n",
-            fmt_sheet_px(p),
-            fmt_sheet_px(l_stop),
-            fmt_sheet_px(l_t2),
-            fmt_sheet_px(s_stop),
-            fmt_sheet_px(s_t2),
-        ));
+        out.push_str(&candidate_stop_lines(coin, p, brief));
     }
     out.push('\n');
     out.push_str(&render_brief_markdown(brief));
@@ -868,6 +875,7 @@ pub async fn get_ai_trader(State(state): State<AppState>, Query(q): Query<AiQuer
         "now": now,
         "status": {
             "mode": ai.mode.as_str(),
+            "aiLiveBudget": risk.as_ref().map_or_else(ai_live_budget, |r| r.ai_live_budget),
             "coins": ai.coins,
             "minP": ai.min_p,
             "everyMin": ai.every.as_secs() / 60,
@@ -1064,5 +1072,35 @@ mod tests {
         assert_eq!(signed_ret("short", Some(-1.5)), Some(1.5));
         assert_eq!(signed_ret("long", Some(-1.5)), Some(-1.5));
         assert_eq!(signed_ret("skip", Some(2.0)), None);
+    }
+
+    #[test]
+    fn candidate_stop_lines_enforces_coin_min_stop_floor_and_recomputes_2r() {
+        // SOL sub-noise wall at 0.39% (buffered 0.49% < 1.00% alt floor) is ignored -> falls back to 1.25% stop and 2.50% 2R target.
+        let sol_brief = json!({
+            "confluence": {
+                "keyLevels": [
+                    { "kind": "l2_wall", "side": "buy", "price": 99.61 },
+                    { "kind": "l2_wall", "side": "sell", "price": 100.39 }
+                ]
+            }
+        });
+        let sol_lines = candidate_stop_lines("SOL", 100.0, &sol_brief);
+        assert!(sol_lines.contains("Candidate long: stop 98.750 (-1.25%, Default 1.25% stop), 2R target 102.500"), "{sol_lines}");
+        assert!(sol_lines.contains("Candidate short: stop 101.250 (+1.25%, Default 1.25% stop), 2R target 97.500"), "{sol_lines}");
+
+        // BTC major: 0.50% wall (buffered ~0.60% < 0.75% floor) ignored; 0.70% wall (buffered ~0.80%) accepted with matching 2R target.
+        let btc_brief = json!({
+            "confluence": {
+                "keyLevels": [
+                    { "kind": "l2_wall", "side": "buy", "price": 49_750.0 },
+                    { "kind": "l2_wall", "side": "sell", "price": 50_350.0 }
+                ]
+            }
+        });
+        let btc_lines = candidate_stop_lines("BTC", 50_000.0, &btc_brief);
+        assert!(btc_lines.contains("Candidate long: stop 49375.0 (-1.25%, Default 1.25% stop), 2R target 51250.0"), "{btc_lines}");
+        assert!(btc_lines.contains("Ask Wall"), "{btc_lines}");
+        assert!(btc_lines.contains("+0.80%"), "{btc_lines}");
     }
 }
